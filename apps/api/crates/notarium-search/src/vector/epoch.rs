@@ -678,9 +678,13 @@ impl VectorSnapshot {
                 }
                 selected.and_inplace(&folder_slots);
             }
-            if class_count < 4 {
-                let class_mask = union_classes(data, &class_indices[..class_count]);
-                selected.and_inplace(&class_mask);
+            if !selected.is_empty() && class_count < 4 {
+                if class_count == 1 {
+                    selected.and_inplace(data.class_bitmap(class_indices[0]));
+                } else {
+                    let class_mask = union_classes(data, &class_indices[..class_count]);
+                    selected.and_inplace(&class_mask);
+                }
             }
             selected
         } else if let Some(folders) = filter.folders {
@@ -693,9 +697,13 @@ impl VectorSnapshot {
                     selected.or_inplace(&slots);
                 }
             }
-            if class_count < 4 {
-                let class_mask = union_classes(data, &class_indices[..class_count]);
-                selected.and_inplace(&class_mask);
+            if !selected.is_empty() && class_count < 4 {
+                if class_count == 1 {
+                    selected.and_inplace(data.class_bitmap(class_indices[0]));
+                } else {
+                    let class_mask = union_classes(data, &class_indices[..class_count]);
+                    selected.and_inplace(&class_mask);
+                }
             }
             selected
         } else if class_count == 4 {
@@ -703,6 +711,10 @@ impl VectorSnapshot {
         } else {
             union_classes(data, &class_indices[..class_count])
         };
+
+        if allowed.is_empty() {
+            return Ok(SlotMask::Owned(allowed));
+        }
 
         if !segment.tombstones.bitmap().is_empty() {
             allowed.andnot_inplace(segment.tombstones.bitmap());

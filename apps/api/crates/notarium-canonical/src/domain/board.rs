@@ -1697,6 +1697,7 @@ impl CanonicalStore {
                             rev_id: new_rev.clone(),
                             lifecycle: Lifecycle::Active,
                             doc_class: Some(head.doc_class),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         });
                         new_rev
                     } else {
@@ -1763,6 +1764,7 @@ impl CanonicalStore {
                             rev_id: nbr_rank_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         });
                     }
 
@@ -1799,6 +1801,7 @@ impl CanonicalStore {
                         rev_id: target_rank_rev.clone(),
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     });
 
                     // 4. Build receipt & change effect payload.
@@ -1886,6 +1889,7 @@ impl CanonicalStore {
                         receipt_sanitized_blob: sanitized,
                         receipt_owner_note_ids: vec![input.note, input.view.note],
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     })
                 })
             }),

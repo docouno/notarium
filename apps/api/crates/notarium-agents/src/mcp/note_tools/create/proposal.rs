@@ -8,7 +8,7 @@ use notarium_core::{
     ids::{ContentDigest, FolderId, NoteId},
     model::HistoryScope,
     patch::CarrierPatchPlan,
-    ports::{LinkTarget, Mutation, Preconditions},
+    ports::{FolderEgressScope, LinkTarget, Mutation, Preconditions},
     receipt::{CausalBasis, ReceiptSet},
 };
 use serde::{Deserialize, Serialize};
@@ -220,53 +220,21 @@ pub(in crate::mcp::note_tools) async fn prepare(
         }
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
-    let required_project = if project.space_metadata_probed {
-        crate::mcp::RequiredProjectScope::SpaceWide
-    } else {
-        crate::mcp::RequiredProjectScope::Project(&project.reference.folder_id)
-    };
-    let required_scope = (
-        &project.scope,
-        Some(DocClass::UserDoc),
-        Some(required_project),
-    );
-    let batch_checkpoint = provider.egress_checkpoint();
     let provider_scope = provider
         .confined_space(project.scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
-    let place = match project_placement(
-        owner,
-        Some((provider, &provider_scope)),
-        project.clone(),
-        false,
-    )
-    .await
-    {
-        Ok(place) => place,
-        Err(error) => {
-            let settled = provider
-                .settle_proposal_fatal_error(
-                    batch_checkpoint,
-                    Some(required_scope),
-                    &[],
-                    &[],
-                    std::collections::BTreeMap::new(),
-                    error,
-                )
-                .await;
-            return Err(settled);
-        }
-    };
+    let place = project_placement(owner, Some((provider, &provider_scope)), project, false).await?;
     let provider_scope = provider
         .confined_space(place.project.scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
-    let mut invalid_deltas: Vec<crate::mcp::RejectedProposalDelta> = Vec::new();
+    provider.record_folder_scope(FolderEgressScope {
+        space_id: place.project.scope.space_id.clone(),
+        project: Some(place.project.reference.folder_id.clone()),
+    })?;
     let mut steps = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
-        let item_checkpoint = provider.egress_checkpoint();
-        let mut item_target_scopes = super::LinkTargetScopes::new();
         let proposed = async {
             let draft = PreparedDraft::new(owner, &place, draft?, folder_page, index as u16, None)?;
             assert_absent_id(
@@ -291,18 +259,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 Some(place.project.reference.folder_id.clone()),
                 &relative_path,
                 DocClass::UserDoc,
-                Some(&mut item_target_scopes),
             )
             .await?;
             if draft.folder_page {
-                super::check_cover_destination_with_witness(
-                    provider,
-                    &provider_scope,
-                    &anchor,
-                    &tail,
-                    None,
-                )
-                .await?;
+                super::check_cover_destination(&anchor, &tail, None)?;
             }
             let destination = Destination::new(anchor, tail);
             // Approval governs these exact create bytes. A title reference
@@ -313,7 +273,6 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &place.read_scope,
                 Some(&place.project.reference.folder_id),
                 &draft,
-                Some(&mut item_target_scopes),
             )
             .await?;
             let mut link_targets = BTreeMap::new();
@@ -322,7 +281,6 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     && let Some(previous) = link_targets.insert(note, project.clone())
                     && previous != project
                 {
-                    provider.rollback_egress(item_checkpoint.clone());
                     return Err(DomainError::ResourceNotFound.into());
                 }
             }
@@ -338,10 +296,6 @@ pub(in crate::mcp::note_tools) async fn prepare(
             })
         }
         .await;
-        let item_required_scopes: Vec<_> = item_target_scopes
-            .into_iter()
-            .map(|(project, class)| (place.project.scope.clone(), class, project))
-            .collect();
         steps.push(match proposed {
             Ok(draft) => CreateStep::Ready(Box::new(draft)),
             Err(PortError::Domain(error))
@@ -349,143 +303,17 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     && !provider.egress_overflowed()
                     && PendingTaint::commits_on_error(&PortError::Domain(error.clone())) =>
             {
-                let delta = provider.take_egress_since(item_checkpoint);
-                let hidden = corpus::provider_hidden(&PortError::Domain(error.clone()));
-                let required_scopes = if hidden {
-                    Vec::new()
-                } else {
-                    item_required_scopes
-                };
-                if provider.is_in_app() && (!delta.is_empty() || !required_scopes.is_empty()) {
-                    invalid_deltas.push(crate::mcp::RejectedProposalDelta {
-                        index,
-                        delta,
-                        foreign: std::collections::BTreeMap::new(),
-                        shared_collision: None,
-                        required_scopes,
-                        known_notes: None,
-                        observed_histories: std::sync::Arc::from([]),
-                    });
-                }
                 let code = provider.batch_domain_error_code(&error);
                 CreateStep::Invalid {
                     code: code.to_owned(),
                 }
             }
-            Err(error) => {
-                let extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> = item_required_scopes
-                    .iter()
-                    .map(
-                        |(history, class, project)| crate::mcp::RejectedKnownScope::Boundary {
-                            history,
-                            class: Some(*class),
-                            project: Some(crate::mcp::RequiredProjectScope::from_option(
-                                project.as_ref(),
-                            )),
-                        },
-                    )
-                    .collect();
-                let settled = provider
-                    .settle_proposal_fatal_error(
-                        batch_checkpoint,
-                        Some(required_scope),
-                        &extra_known,
-                        &invalid_deltas,
-                        std::collections::BTreeMap::new(),
-                        error,
-                    )
-                    .await;
-                return Err(settled);
-            }
+            Err(error) => return Err(error),
         });
     }
     let has_ready = steps
         .iter()
         .any(|step| matches!(step, CreateStep::Ready(_)));
-    let folder_witnesses: Result<(), PortError> = async {
-        let project_id = &place.project.reference.folder_id;
-        corpus::record_folder_origin_checking_drift(
-            provider,
-            &provider_scope,
-            &place.project.reference,
-            Some(project_id),
-        )
-        .await?;
-        if has_ready && provider.is_in_app() {
-            let mut witnessed_anchors =
-                std::collections::BTreeSet::from([place.project.reference.clone()]);
-            let mut extra_anchors = Vec::new();
-            for step in &steps {
-                if let CreateStep::Ready(draft) = step
-                    && witnessed_anchors.insert(draft.destination.anchor.clone())
-                {
-                    extra_anchors.push(draft.destination.anchor.clone());
-                }
-            }
-            if !extra_anchors.is_empty() {
-                let project_pin = crate::mcp::note_tools::hidden_note_project_pin(
-                    &provider_scope,
-                    provider
-                        .provider_selection(&provider_scope)
-                        .await
-                        .map_err(|err| provider.collapse_hidden(err))?
-                        .as_ref(),
-                );
-                corpus::preload_folder_origins(
-                    provider,
-                    &provider_scope,
-                    &project_pin,
-                    &extra_anchors,
-                )
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
-                for anchor in &extra_anchors {
-                    let live_project = crate::mcp::note_tools::witness_cached_folder(
-                        provider,
-                        &provider_scope,
-                        &project_pin,
-                        anchor,
-                    )
-                    .await
-                    .map_err(|err| provider.collapse_hidden(err))?;
-                    if live_project.as_ref() != Some(project_id) {
-                        corpus::witness_folder_project_change(provider, &provider_scope)
-                            .map_err(|err| provider.collapse_hidden(err))?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(error) = folder_witnesses {
-        let settled = provider
-            .settle_proposal_fatal_error(
-                batch_checkpoint,
-                Some(required_scope),
-                &[],
-                &invalid_deltas,
-                std::collections::BTreeMap::new(),
-                error,
-            )
-            .await;
-        return Err(settled);
-    }
-    let (collapse_indices, _) = provider
-        .settle_batch_proposal_egress(
-            batch_checkpoint,
-            Some(required_scope),
-            &[],
-            invalid_deltas,
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::new(),
-        )
-        .await?;
-    for index in collapse_indices {
-        steps[index] = CreateStep::Invalid {
-            code: DomainError::ResourceNotFound.code().to_owned(),
-        };
-    }
     if !has_ready {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
@@ -584,17 +412,8 @@ async fn apply_one(
         class: DocClass::UserDoc,
         project: Some(project.reference.folder_id.clone()),
     };
-    let cp = owner.egress_checkpoint();
-    let mut result = receipt_result(
-        owner,
-        check_scope,
-        &created_route,
-        committed,
-        "created",
-        super::super::SpaceWitness::None,
-        &cp,
-    )
-    .await?;
+    let mut result =
+        receipt_result(owner, check_scope, &created_route, committed, "created").await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(draft.body_bytes);
         result["bodyHash"] = json!(draft.body_hash);

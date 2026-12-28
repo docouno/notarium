@@ -108,17 +108,17 @@ impl NoteWritePort for RejectingPorts {
             &self,
             ctx: SpaceContext,
             request: Mutation<MoveFolder>,
-        ) -> PortFuture<'_, Committed<FolderRevision>>;
+        ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_folder(
             &self,
             ctx: SpaceContext,
             request: Mutation<RenameFolder>,
-        ) -> PortFuture<'_, Committed<FolderRevision>>;
+        ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_project(
             &self,
             ctx: SpaceContext,
             request: Mutation<RenameProject>,
-        ) -> PortFuture<'_, Committed<FolderRevision>>;
+        ) -> PortFuture<'_, FolderWriteOutcome>;
     fn mark_project(&self, ctx: SpaceContext, request: Mutation<MarkProject>) -> PortFuture<'_, Committed<FolderRevision>>;
     fn set_project_archived(&self, ctx: SpaceContext, request: Mutation<SetProjectArchived>) -> PortFuture<'_, Committed<FolderRevision>>;
     fn accept_batch(

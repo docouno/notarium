@@ -55,6 +55,8 @@ pub struct SearchNotesSeedPage {
     pub cutoff: ChangeCursor,
     pub notes: Vec<SearchIndexedNote>,
     pub next_after: Option<NoteId>,
+    pub examined_keys: usize,
+    pub truncated_by_budget: bool,
 }
 
 #[derive(Clone)]
@@ -737,7 +739,7 @@ impl CanonicalStore {
         if after_note.is_some() && cutoff.is_none() {
             return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
         }
-        let (cutoff, rows, next_after) = self
+        let (cutoff, rows, next_after, truncated_by_budget) = self
             .read_search_notes(
                 budget,
                 scope,
@@ -748,10 +750,13 @@ impl CanonicalStore {
                 },
             )
             .await?;
+        let examined_keys = rows.len();
         Ok(SearchNotesSeedPage {
             cutoff,
             notes: rows.into_iter().filter_map(|(_, row)| row).collect(),
             next_after,
+            examined_keys,
+            truncated_by_budget,
         })
     }
 
@@ -767,7 +772,7 @@ impl CanonicalStore {
         if notes.len() > 200 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
-        let (_, rows, _) = self
+        let (_, rows, _, _) = self
             .read_search_notes(budget, scope, Some(cutoff), Notes::Selected(notes))
             .await?;
         Ok(rows)
@@ -784,6 +789,7 @@ impl CanonicalStore {
             ChangeCursor,
             Vec<(NoteId, Option<SearchIndexedNote>)>,
             Option<NoteId>,
+            bool,
         ),
         PortError,
     > {
@@ -942,6 +948,7 @@ impl CanonicalStore {
         }
         let keys = bounded_keys;
         let pending = bounded_pending;
+        let truncated_by_budget = truncated_at.is_some();
         let next_after = if seed {
             truncated_at.or(next_after)
         } else {
@@ -1019,6 +1026,7 @@ impl CanonicalStore {
             },
             rows,
             next_after,
+            truncated_by_budget,
         ))
     }
 

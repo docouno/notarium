@@ -2,12 +2,12 @@ use notarium_core::{
     DomainError,
     classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
-    ids::{FolderId, NoteId, RevisionId},
+    ids::RevisionId,
     model::{HistoryScope, NoteRef},
     ports::{
-        AccountContext, AppendMemory, Committed, ControlPort, GetNote, MemoryAppendResult,
-        MemoryTarget, MemoryTargetSnapshot, MemoryWriteMode, Mutation, Preconditions,
-        ResolvedMemoryTarget, SpaceContext,
+        AccountContext, AppendMemory, ClassEgressScope, Committed, ControlPort, FolderEgressScope,
+        GetNote, MemoryAppendResult, MemoryTarget, MemoryTargetSnapshot, MemoryWriteMode, Mutation,
+        Preconditions, ResolvedMemoryTarget, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
 };
@@ -25,11 +25,6 @@ pub(super) struct MemoryArgs {
     category: String,
     summary: Option<String>,
     version_token: Option<RevisionId>,
-}
-
-enum ObservedMemoryScope {
-    SpaceOnly(HistoryScope),
-    Target(HistoryScope, Option<FolderId>),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -78,23 +73,17 @@ impl MemoryArgs {
         call: &ToolCallContext<'_>,
         target: &MemoryTarget,
         expected: Option<&HistoryScope>,
-        observed_scope: Option<&mut Option<ObservedMemoryScope>>,
-        static_space_readonly: &mut bool,
     ) -> Result<MemoryTargetSnapshot, PortError> {
         let read = self.has_version_token().then_some(DocClass::AgentMemory);
         let boundary_scope = match target {
             MemoryTarget::Project { folder } => {
                 let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                 let confined = call.confined_space(scope.clone()).await?;
-                *static_space_readonly = true;
                 confined.auth().authorize_memory_write_static(
                     &confined.scope().space_id,
                     self.has_version_token(),
                 )?;
-                *static_space_readonly = false;
                 if call.is_in_app() {
-                    // The catalog checks that this exact folder is a live
-                    // project as part of the authorized slot lookup.
                     corpus::admit_folder_boundary(
                         call,
                         &confined,
@@ -103,68 +92,47 @@ impl MemoryArgs {
                         read,
                     )
                     .await?;
+                    call.record_folder_scope(FolderEgressScope {
+                        space_id: folder.space_id.clone(),
+                        project: Some(folder.folder_id.clone()),
+                    })?;
+                    if self.has_version_token() {
+                        call.record_class_scope(ClassEgressScope {
+                            space_id: folder.space_id.clone(),
+                            project: Some(folder.folder_id.clone()),
+                            class: DocClass::AgentMemory,
+                        })?;
+                    }
                 }
                 Some(confined)
             }
             MemoryTarget::User { .. } if call.is_in_app() => Some(
-                admit_user_boundary(
-                    call,
-                    self.has_version_token(),
-                    UserMemoryAccess::Direct(static_space_readonly),
-                )
-                .await?,
+                admit_user_boundary(call, self.has_version_token(), UserMemoryAccess::Direct)
+                    .await?,
             ),
             MemoryTarget::User { .. } => None,
         };
-        if let (Some(slot), Some(scope)) = (observed_scope, &boundary_scope) {
-            *slot = Some(ObservedMemoryScope::Target(
-                scope.scope().clone(),
-                match target {
-                    MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
-                    MemoryTarget::User { .. } => None,
-                },
-            ));
-        }
-        let snapshot = match call
+        let snapshot = call
             .registry
             .control
             .inspect_memory_target(call.account(), target.clone(), self.category.clone())
             .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                if call.is_in_app() {
-                    if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
-                        && let Some(scope) = &boundary_scope
-                    {
-                        witness_memory_readonly(
-                            call,
-                            scope,
-                            scope,
-                            target,
-                            self.has_version_token(),
-                        )
-                        .await?;
-                        return Err(error);
-                    }
-                    if corpus::provider_hidden(&error) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
-                return Err(error);
-            }
-        };
+            .map_err(|err| call.collapse_hidden(err))?;
         if let Some(history) = expected.or_else(|| boundary_scope.as_ref().map(|s| s.scope())) {
             history.check(&snapshot.scope)?;
         }
         call.check_personal_source(&snapshot.scope)?;
         if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
-            corpus::admit_space_root_boundary(
-                call,
-                &call.confined_space(snapshot.scope.clone()).await?,
-                read,
-            )
-            .await?;
+            let user_scope = call.confined_space(snapshot.scope.clone()).await?;
+            corpus::admit_space_root_boundary(call, &user_scope, read).await?;
+            call.record_space_metadata(&snapshot.scope.space_id)?;
+            if self.has_version_token() {
+                call.record_class_scope(ClassEgressScope {
+                    space_id: snapshot.scope.space_id.clone(),
+                    project: None,
+                    class: DocClass::AgentMemory,
+                })?;
+            }
         }
         Ok(snapshot)
     }
@@ -240,167 +208,16 @@ impl MemoryInput {
     }
 }
 
-pub(super) async fn witness_memory_revision(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    target: &MemoryTarget,
-    note: &NoteId,
-) -> Result<(), PortError> {
-    let read = Some(DocClass::AgentMemory);
-    match target {
-        MemoryTarget::Project { folder } => {
-            corpus::admit_folder_boundary(call, scope, folder, Some(&folder.folder_id), read).await
-        }
-        MemoryTarget::User { .. } => corpus::admit_space_root_boundary(call, scope, read).await,
-    }
-    .map_err(|err| call.collapse_hidden(err))?;
-    let live_project = corpus::record_note_origin_scope_by_id(call, scope, note)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?
-        .and_then(|(project, _)| project);
-    let expected_project = match target {
-        MemoryTarget::Project { folder } => Some(&folder.folder_id),
-        MemoryTarget::User { .. } => None,
-    };
-    if call.is_in_app() && live_project.as_ref() != expected_project {
-        corpus::witness_folder_project_change(call, scope)
-            .map_err(|err| call.collapse_hidden(err))?;
-    }
-    Ok(())
-}
-
-async fn admit_memory_target_boundary(
-    witness_call: &ToolCallContext<'_>,
-    witness_scope: &SpaceContext,
-    target: &MemoryTarget,
-    required_read: Option<DocClass>,
-) -> Result<SpaceContext, PortError> {
-    let space_id = &witness_scope.scope().space_id;
-    witness_call.invalidate_provider_selection(space_id);
-    let fresh_scope = witness_call
-        .confine_scope(witness_scope.clone())
-        .await
-        .map_err(|err| witness_call.collapse_hidden(err))?;
-    match target {
-        MemoryTarget::Project { folder } => {
-            corpus::admit_folder_boundary(
-                witness_call,
-                &fresh_scope,
-                folder,
-                Some(&folder.folder_id),
-                required_read,
-            )
-            .await
-            .map_err(|err| witness_call.collapse_hidden(err))?;
-        }
-        MemoryTarget::User { .. } => {
-            // `MemoryTarget::User` is a Space-wide service even when the Space root
-            // is a root project. Re-check live Space-wide provider consent so
-            // narrowing to `project_only = Some(root)` cannot bypass `admit_provider_egress`.
-            corpus::admit_space_root_boundary(witness_call, &fresh_scope, required_read)
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
-        }
-    }
-    Ok(fresh_scope)
-}
-
-async fn record_memory_target_origin(
-    witness_call: &ToolCallContext<'_>,
-    fresh_scope: &SpaceContext,
-    target: &MemoryTarget,
-) -> Result<(), PortError> {
-    match target {
-        MemoryTarget::Project { folder } => {
-            if let Some(origin) =
-                corpus::record_folder_origin_info(witness_call, fresh_scope, folder)
-                    .await
-                    .map_err(|err| witness_call.collapse_hidden(err))?
-                && origin.project.as_ref() != Some(&folder.folder_id)
-            {
-                corpus::witness_folder_project_change(witness_call, fresh_scope)
-                    .map_err(|err| witness_call.collapse_hidden(err))?;
-            }
-        }
-        MemoryTarget::User { .. } => {
-            corpus::record_nearest_live_folder_origin(witness_call, fresh_scope, None, "").await?;
-            witness_call.record_space_metadata_witness(&fresh_scope.scope().space_id)?;
-        }
-    }
-    Ok(())
-}
-
-async fn witness_memory_target_origin(
-    witness_call: &ToolCallContext<'_>,
-    witness_scope: &SpaceContext,
-    target: &MemoryTarget,
-    required_read: Option<DocClass>,
-) -> Result<(), PortError> {
-    let fresh_scope =
-        admit_memory_target_boundary(witness_call, witness_scope, target, required_read).await?;
-    record_memory_target_origin(witness_call, &fresh_scope, target).await
-}
-
-pub(super) async fn witness_memory_readonly(
-    witness_call: &ToolCallContext<'_>,
-    witness_scope: &SpaceContext,
-    write_scope: &SpaceContext,
-    target: &MemoryTarget,
-    conditional: bool,
-) -> Result<(), PortError> {
-    if !witness_call.is_in_app() {
-        return Ok(());
-    }
-    let cp = witness_call.egress_checkpoint();
-    let required_read = conditional.then_some(DocClass::AgentMemory);
-    let outcome: Result<(), PortError> = async {
-        let fresh_scope =
-            admit_memory_target_boundary(witness_call, witness_scope, target, required_read)
-                .await?;
-        let space = witness_call
-            .registry
-            .catalog
-            .space(witness_call.budget(), fresh_scope.scope().space_id.clone())
-            .await
-            .map_err(|err| witness_call.collapse_hidden(err))?;
-        let can_write_memory_space = write_scope
-            .auth()
-            .authorize_space_write(&space.space)
-            .is_ok()
-            && write_scope
-                .auth()
-                .spaces()
-                .get(&space.space.id)
-                .is_some_and(|grant| grant.write_classes.contains(&DocClass::AgentMemory));
-        if can_write_memory_space {
-            record_memory_target_origin(witness_call, &fresh_scope, target).await?;
-        }
-        let post_scope =
-            admit_memory_target_boundary(witness_call, &fresh_scope, target, required_read).await?;
-        if !crate::mcp::egress_allowed_under_scope(
-            &post_scope,
-            &witness_call.egress_delta_since(&cp),
-        ) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        Ok(())
-    }
-    .await;
-    if outcome.is_err() && !witness_call.has_real_commit() {
-        witness_call.rollback_egress(cp);
-    }
-    outcome
-}
-
-pub(super) enum UserMemoryAccess<'a> {
-    Direct(&'a mut bool),
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum UserMemoryAccess {
+    Direct,
     Proposal,
 }
 
 pub(super) async fn admit_user_boundary(
     call: &ToolCallContext<'_>,
     has_version_token: bool,
-    access: UserMemoryAccess<'_>,
+    access: UserMemoryAccess,
 ) -> Result<SpaceContext, PortError> {
     let pin = call
         .auth
@@ -419,13 +236,10 @@ pub(super) async fn admit_user_boundary(
     if !scope.auth().can_access_space_wide(&scope.scope().space_id) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    // Proposals check write authority on the detached human account.
-    if let UserMemoryAccess::Direct(static_space_readonly) = access {
-        *static_space_readonly = true;
+    if access == UserMemoryAccess::Direct {
         scope
             .auth()
             .authorize_memory_write_static(&scope.scope().space_id, has_version_token)?;
-        *static_space_readonly = false;
     }
     corpus::admit_space_root_boundary(
         call,
@@ -433,34 +247,13 @@ pub(super) async fn admit_user_boundary(
         has_version_token.then_some(DocClass::AgentMemory),
     )
     .await?;
-    Ok(scope)
-}
-
-async fn confine_memory_error_scope(
-    call: &ToolCallContext<'_>,
-    provider_scope: &SpaceContext,
-    target: &MemoryTarget,
-    conditional: bool,
-) -> Result<SpaceContext, PortError> {
-    let scope = call
-        .confine_post_write_scope(provider_scope.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let space_id = &scope.scope().space_id;
-    let target_allowed = match target {
-        MemoryTarget::User { .. } => scope.auth().can_access_space_wide(space_id),
-        MemoryTarget::Project { folder } => {
-            scope.auth().can_access_project(space_id, &folder.folder_id)
-        }
-    };
-    let class_allowed = !conditional
-        || scope
-            .auth()
-            .spaces()
-            .get(space_id)
-            .is_some_and(|grant| grant.read_classes.contains(&DocClass::AgentMemory));
-    if !target_allowed || !class_allowed {
-        return Err(DomainError::ResourceNotFound.into());
+    call.record_space_metadata(&scope.scope().space_id)?;
+    if has_version_token {
+        call.record_class_scope(ClassEgressScope {
+            space_id: scope.scope().space_id.clone(),
+            project: None,
+            class: DocClass::AgentMemory,
+        })?;
     }
     Ok(scope)
 }
@@ -470,17 +263,10 @@ pub(super) async fn handle(
     name: ToolName,
     args: Value,
 ) -> Result<Value, PortError> {
-    let pre_commit = call.egress_checkpoint();
     let args = MemoryArgs::parse(args)?;
-    // Keep the authorized resolution only for a newly journaled route. A
-    // concurrent winner or retry must recheck the saved target by identity.
     let mut resolved = None;
     let conditional = args.has_version_token();
-    let mut observed_scope: Option<ObservedMemoryScope> = None;
-    let mut static_space_readonly = false;
-    let observed_slot = &mut observed_scope;
-    let static_ro_slot = &mut static_space_readonly;
-    let (route, replayed): (MemoryRoute, bool) = match call
+    let (route, replayed): (MemoryRoute, bool) = call
         .journal_plan("memory_route", || async {
             let (target, history) = match (name, args.project.as_deref()) {
                 (ToolName::RememberAboutUser, _) => (args.user_target(call)?, None),
@@ -494,13 +280,8 @@ pub(super) async fn handle(
                         },
                     )
                     .await?;
-                    *observed_slot = Some(ObservedMemoryScope::SpaceOnly(scope.scope().clone()));
                     let project = session::resolve_project_in(call, &scope, project_slug).await?;
                     let scope = call.confine_scope(scope).await?;
-                    *observed_slot = Some(ObservedMemoryScope::Target(
-                        scope.scope().clone(),
-                        Some(project.folder.folder_id.clone()),
-                    ));
                     (
                         MemoryTarget::Project {
                             folder: project.folder,
@@ -510,54 +291,14 @@ pub(super) async fn handle(
                 }
                 _ => return Err(invalid(ValidationReason::InvalidQuery)),
             };
-            let snapshot = args
-                .inspect_direct(
-                    call,
-                    &target,
-                    history.as_ref(),
-                    Some(observed_slot),
-                    static_ro_slot,
-                )
-                .await?;
-            *observed_slot = Some(ObservedMemoryScope::Target(
-                snapshot.scope.clone(),
-                match &target {
-                    MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
-                    MemoryTarget::User { .. } => None,
-                },
-            ));
+            let snapshot = args.inspect_direct(call, &target, history.as_ref()).await?;
             resolved = Some(snapshot.resolved);
             Ok(MemoryRoute {
                 scope: snapshot.scope,
                 target,
             })
         })
-        .await
-    {
-        Ok(ok) => ok,
-        Err(err) => {
-            let required = observed_scope.as_ref().map(|obs| match obs {
-                ObservedMemoryScope::SpaceOnly(history) => (history, None, None),
-                ObservedMemoryScope::Target(history, project) => {
-                    let req_proj = super::RequiredProjectScope::from_option(project.as_ref());
-                    if static_space_readonly
-                        && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
-                    {
-                        (history, None, None)
-                    } else {
-                        (
-                            history,
-                            conditional.then_some(DocClass::AgentMemory),
-                            Some(req_proj),
-                        )
-                    }
-                }
-            });
-            return Err(call
-                .settle_pre_commit_error_delta(pre_commit, required, err)
-                .await);
-        }
-    };
+        .await?;
     if replayed {
         let replayed_project = match (name, &route.target) {
             (ToolName::RememberAboutUser, MemoryTarget::User { owner }) => {
@@ -567,375 +308,58 @@ pub(super) async fn handle(
                     .is_some_and(|expected| expected == route.target)
                     && owner == call.auth.principal();
                 if !valid {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            None,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                        .await);
+                    return Err(invalid(ValidationReason::InvalidState));
                 }
                 None
             }
             (ToolName::RememberAboutProject, MemoryTarget::Project { folder }) => {
                 let Some(handle) = args.project.as_deref() else {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            None,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                        .await);
+                    return Err(invalid(ValidationReason::InvalidState));
                 };
-                let Ok((space_slug, project_slug)) = session::project_handle(handle) else {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            None,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                        .await);
-                };
-                if folder.space_id != route.scope.space_id {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            None,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                        .await);
+                if session::project_handle(handle).is_err()
+                    || folder.space_id != route.scope.space_id
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
                 }
-                Some((space_slug, project_slug, folder.clone()))
+                Some(folder.clone())
             }
-            _ => {
-                return Err(call
-                    .settle_pre_commit_error_delta(
-                        pre_commit,
-                        None,
-                        invalid(ValidationReason::InvalidState),
-                    )
-                    .await);
-            }
+            _ => return Err(invalid(ValidationReason::InvalidState)),
         };
         if !call.auth.spaces().contains_key(&route.scope.space_id) {
-            return Err(call
-                .settle_pre_commit_error_delta(
-                    pre_commit,
-                    None,
-                    DomainError::ResourceNotFound.into(),
-                )
-                .await);
+            return Err(DomainError::ResourceNotFound.into());
         }
-        if let Some((space_slug, project_slug, folder)) = replayed_project {
+        if replayed_project.is_some() {
             if let Some(pin) = call.auth.pinned_write_space()
                 && pin != &route.scope.space_id
             {
-                return Err(call
-                    .settle_pre_commit_error_delta(
-                        pre_commit,
-                        None,
-                        invalid(ValidationReason::InvalidState),
-                    )
-                    .await);
+                return Err(invalid(ValidationReason::InvalidState));
             }
-            if let Err(err) = call
-                .auth
-                .authorize_memory_write_static(&route.scope.space_id, conditional)
-            {
-                let scope_check = if matches!(err, DomainError::SpaceReadOnly) {
-                    (&route.scope, None, None)
-                } else {
-                    (
-                        &route.scope,
-                        conditional.then_some(DocClass::AgentMemory),
-                        Some(super::RequiredProjectScope::Project(&folder.folder_id)),
-                    )
-                };
-                return Err(call
-                    .settle_pre_commit_error_delta(pre_commit, Some(scope_check), err.into())
-                    .await);
-            }
-            let required_project_scope = (
-                &route.scope,
-                conditional.then_some(DocClass::AgentMemory),
-                Some(super::RequiredProjectScope::Project(&folder.folder_id)),
-            );
-            // Verify that the journaled `(HistoryScope, FolderRef)` still binds
-            // to the caller's requested `(space_slug, project_slug)` before
-            // inspecting or writing so a corrupted journal entry cannot redirect
-            // an uncommitted write into another accessible project.
-            if call.auth.pinned_write_space().is_none() {
-                let live_space = match call
-                    .registry
-                    .catalog
-                    .space(call.budget(), route.scope.space_id.clone())
-                    .await
-                {
-                    Ok(space) => space,
-                    Err(err) => {
-                        return Err(call
-                            .settle_pre_commit_error_delta(
-                                pre_commit,
-                                Some(required_project_scope),
-                                err,
-                            )
-                            .await);
-                    }
-                };
-                if live_space.space.kind == notarium_core::auth::SpaceKind::Instance {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            None,
-                            DomainError::ResourceNotFound.into(),
-                        )
-                        .await);
-                }
-                if let Err(err) = route.scope.check(&live_space.history) {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            Some(required_project_scope),
-                            err.into(),
-                        )
-                        .await);
-                }
-                if notarium_syntax::unicode::lookup_key(&live_space.slug)
-                    != notarium_syntax::unicode::lookup_key(space_slug)
-                {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            None,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                        .await);
-                }
-            }
-            let confined_check = match call.confined_space(route.scope.clone()).await {
-                Ok(scope) => scope,
-                Err(err) => {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            Some(required_project_scope),
-                            err,
-                        )
-                        .await);
-                }
-            };
-            let live_project = match project_slug {
-                Some(slug) => {
-                    call.registry
-                        .catalog
-                        .project_by_slug(confined_check.with_preflight_taint(), slug.to_owned())
-                        .await
-                }
-                None => {
-                    call.registry
-                        .catalog
-                        .root_project(confined_check.with_preflight_taint())
-                        .await
-                }
-            };
-            match live_project {
-                Ok(project) if project.folder == folder => {}
-                Ok(_) => {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            None,
-                            invalid(ValidationReason::InvalidState),
-                        )
-                        .await);
-                }
-                Err(err) => {
-                    return Err(call
-                        .settle_pre_commit_error_delta(
-                            pre_commit,
-                            Some(required_project_scope),
-                            err,
-                        )
-                        .await);
-                }
-            }
+            call.auth
+                .authorize_memory_write_static(&route.scope.space_id, conditional)?;
         }
     }
-    let required_project = match &route.target {
-        MemoryTarget::User { .. } => super::RequiredProjectScope::SpaceWide,
-        MemoryTarget::Project { folder } => super::RequiredProjectScope::Project(&folder.folder_id),
-    };
-    let required_scope = (
-        &route.scope,
-        conditional.then_some(DocClass::AgentMemory),
-        Some(required_project),
-    );
     let resolved = if replayed {
-        let mut replay_static_ro = false;
-        match args
-            .inspect_direct(
-                call,
-                &route.target,
-                Some(&route.scope),
-                None,
-                &mut replay_static_ro,
-            )
-            .await
-        {
-            Ok(snapshot) => snapshot.resolved,
-            Err(err) => {
-                let scope_check = if replay_static_ro
-                    && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
-                {
-                    (&route.scope, None, None)
-                } else {
-                    required_scope
-                };
-                return Err(call
-                    .settle_pre_commit_error_delta(pre_commit, Some(scope_check), err)
-                    .await);
-            }
-        }
+        args.inspect_direct(call, &route.target, Some(&route.scope))
+            .await?
+            .resolved
     } else {
         resolved.ok_or_else(|| invalid(ValidationReason::InvalidState))?
     };
-    let scope = match call.confined_space(route.scope.clone()).await {
-        Ok(scope) => scope,
-        Err(err) => {
-            return Err(call
-                .settle_pre_commit_error_delta(pre_commit, Some(required_scope), err)
-                .await);
-        }
-    };
+    let scope = call.confined_space(route.scope.clone()).await?;
     let category = resolved.category.clone();
     let note = resolved.note.clone();
     let identity = call.command_identity(&route.scope, "append_memory", 0);
-    let mutation = match args.into_input(route.target.clone()).into_mutation(
+    let mutation = args.into_input(route.target.clone()).into_mutation(
         resolved,
         identity,
         MemoryWriteMode::CreateIfMissing,
-    ) {
-        Ok(mutation) => mutation,
-        Err(err) => {
-            return Err(call
-                .settle_pre_commit_error_delta(pre_commit, Some(required_scope), err)
-                .await);
-        }
-    };
-    let writer = call
-        .settled_corpus_writer(
-            scope,
-            pre_commit.clone(),
-            conditional.then_some(DocClass::AgentMemory),
-            Some(required_project),
-        )
-        .await?;
+    )?;
+    let writer = call.corpus_writer(scope).await?;
     let post_scope = call
         .is_in_app()
         .then(|| call.post_write_scope(&writer))
         .transpose()?;
-    let committed = match call.registry.engine.append_memory(writer, mutation).await {
-        Ok(committed) => committed,
-        Err(error) => {
-            if call.is_in_app() && corpus::provider_hidden(&error) {
-                let collapsed = call.collapse_hidden(error);
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(collapsed);
-            }
-            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(error);
-            }
-            if let Some(provider_scope) = post_scope {
-                let witness_result: Result<(), PortError> = async {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit.clone());
-                    }
-                    match &error {
-                        PortError::Domain(DomainError::RevisionConflict { .. }) => {
-                            let scope = confine_memory_error_scope(
-                                call,
-                                &provider_scope,
-                                &route.target,
-                                conditional,
-                            )
-                            .await?;
-                            witness_memory_revision(call, &scope, &route.target, &note.note_id)
-                                .await?;
-                        }
-                        PortError::Domain(DomainError::SpaceReadOnly) => {
-                            let scope = confine_memory_error_scope(
-                                call,
-                                &provider_scope,
-                                &route.target,
-                                conditional,
-                            )
-                            .await?;
-                            witness_memory_readonly(
-                                call,
-                                &scope,
-                                &scope,
-                                &route.target,
-                                conditional,
-                            )
-                            .await?;
-                        }
-                        PortError::Domain(
-                            DomainError::PathConflict { .. } | DomainError::ValidationFailed { .. },
-                        ) if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
-                            let scope = confine_memory_error_scope(
-                                call,
-                                &provider_scope,
-                                &route.target,
-                                conditional,
-                            )
-                            .await?;
-                            witness_memory_target_origin(
-                                call,
-                                &scope,
-                                &route.target,
-                                conditional.then_some(DocClass::AgentMemory),
-                            )
-                            .await?;
-                            if conditional {
-                                witness_memory_revision(call, &scope, &route.target, &note.note_id)
-                                    .await?;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                        let post_scope = confine_memory_error_scope(
-                            call,
-                            &provider_scope,
-                            &route.target,
-                            conditional,
-                        )
-                        .await?;
-                        if !crate::mcp::egress_allowed_under_scope(
-                            &post_scope,
-                            &call.egress_delta_since(&pre_commit),
-                        ) {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(err) = witness_result {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit);
-                    }
-                    return Err(call.collapse_hidden(err));
-                }
-            }
-            return Err(error);
-        }
-    };
+    let committed = call.registry.engine.append_memory(writer, mutation).await?;
     call.mark_write_outcome(committed.replayed);
     const LABEL: &str = "notarium.mcp.memory-receipt.v1";
     note_tools::check_note_receipt(
@@ -947,37 +371,20 @@ pub(super) async fn handle(
     )?;
     if let Some(provider_scope) = post_scope {
         let receipt_error = |error| {
-            let mapped = note_tools::finish_commit_receipt_error(
+            note_tools::finish_commit_receipt_error(
                 LABEL,
                 committed.replayed,
                 call.collapse_hidden(error),
-            );
-            if !call.has_real_commit() {
-                call.rollback_egress(pre_commit.clone());
-            }
-            mapped
+            )
         };
         let confined = call
-            .confine_post_write_scope(provider_scope.clone())
+            .confine_post_write_scope(provider_scope)
             .await
             .map_err(receipt_error)?;
-        let receipt_check =
-            admit_receipt_metadata(call, &confined, &route.target, &note, &committed).await;
-        if let Err(error) = receipt_check {
+        if let Err(error) =
+            admit_receipt_metadata(call, &confined, &route.target, &note, &committed).await
+        {
             if !conditional && corpus::hidden(&error) {
-                witness_memory_target_origin(call, &confined, &route.target, None)
-                    .await
-                    .map_err(receipt_error)?;
-                let post_confined =
-                    confine_memory_error_scope(call, &provider_scope, &route.target, false)
-                        .await
-                        .map_err(receipt_error)?;
-                if !crate::mcp::egress_allowed_under_scope(
-                    &post_confined,
-                    &call.egress_delta_since(&pre_commit),
-                ) {
-                    return Err(receipt_error(DomainError::ResourceNotFound.into()));
-                }
                 return Ok(json!({
                     "outcome": "recorded",
                     "summaryUpdated": committed.value.summary_updated,

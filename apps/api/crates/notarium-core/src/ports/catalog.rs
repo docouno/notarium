@@ -49,28 +49,6 @@ pub enum FolderWriteCheck {
     Replay,
 }
 
-/// Canonical folder mutation preflight payload evaluated against the same
-/// authorization and structural pipeline as the writer.
-#[derive(Clone, Debug)]
-pub enum FolderChangePreflight {
-    Move {
-        new_parent: Option<FolderId>,
-    },
-    Rename {
-        name: String,
-    },
-    RenameProject {
-        project_slug: Option<String>,
-        display_name: Option<String>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FolderPreflightOutcome {
-    WouldApply { contains_project: bool },
-    Unchanged { contains_project: bool },
-}
-
 #[derive(Clone, Debug)]
 pub enum CatalogDisclosure {
     Folder(FolderRef),
@@ -654,15 +632,6 @@ pub trait ControlCatalogPort: Send + Sync {
         folder: FolderId,
         check: FolderWriteCheck,
     ) -> PortFuture<'_, bool>;
-    /// Preflight a folder move, rename, or project rename against the same
-    /// canonical validation and authorization pipeline as the writer.
-    fn preflight_folder_change(
-        &self,
-        ctx: SpaceContext,
-        folder: FolderId,
-        expected: RevisionId,
-        change: FolderChangePreflight,
-    ) -> PortFuture<'_, FolderPreflightOutcome>;
     fn ensure_space(
         &self,
         budget: CallBudget,

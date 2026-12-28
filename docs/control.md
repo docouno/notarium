@@ -219,9 +219,13 @@ with at most 200 rows and 8 MiB of encoded target rows.
 
 ## Space coordination and revocation
 
-A new shared Space requires a minted v1 Space ID. The catalog uses the ID as
-its slug and compares slugs without case distinctions. Control validates the
-ID before staging a new operation. Import and replay preserve legacy IDs.
+All Control entities, commands, replays, and imports require strict native v1
+IDs (`<prefix><32hex>`). Offline v0-to-v1 remapping belongs to
+`notarium-migrate`. A new shared Space uses its minted v1 Space ID as its slug
+and compares slugs without case distinctions. Plain human chat inputs
+(`CanonicalEffect::ChatInput`) revalidate and subscribe to revocations for the
+target Space only; cross-Space chat appends referencing foreign notes use
+`CanonicalEffect::ChatInputWithSpaces` scoped to the referenced Spaces.
 
 Account/personal-Space and shared-Space creation first commit a pending operation
 and membership, then call the idempotent canonical catalog outside SQL, and finally

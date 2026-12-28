@@ -101,7 +101,7 @@ pub(super) struct PreparedRoomCommand {
 }
 
 pub(super) async fn prepare_room_command_or_replay<
-    T: crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
+    T: serde::de::DeserializeOwned + Send + 'static,
 >(
     store: &CanonicalStore,
     ctx: &mut SpaceContext,
@@ -986,8 +986,8 @@ async fn prepare_create_note_tx(
                 .for_folder(&space.space, folder_class);
         auth.authorize_direct_write(&folder_facts, &folder_facts)?;
     }
-    if planned.missing.is_empty()
-        && active_note_sibling_exists_tx(
+    if planned.missing.is_empty() {
+        if active_note_sibling_exists_tx(
             tx,
             &space.scope.space_id,
             &planned.nearest_folder,
@@ -995,17 +995,29 @@ async fn prepare_create_note_tx(
             None,
         )
         .await?
-    {
-        let conflict_parent = (planned.nearest_folder != space.root_folder_id)
-            .then(|| planned.nearest_folder.clone());
-        return Err(DomainError::PathConflict {
-            target: PathTarget {
-                space_id: space.scope.space_id.clone(),
-                parent: conflict_parent,
-                component: slug.to_owned(),
-            },
+        {
+            let conflict_parent = (planned.nearest_folder != space.root_folder_id)
+                .then(|| planned.nearest_folder.clone());
+            return Err(DomainError::PathConflict {
+                target: PathTarget {
+                    space_id: space.scope.space_id.clone(),
+                    parent: conflict_parent,
+                    component: slug.to_owned(),
+                },
+            }
+            .into());
         }
-        .into());
+        super::common::check_note_portable_folder_collision_tx(
+            tx,
+            &space.space,
+            &space.root_folder_id,
+            Some(auth),
+            &planned.nearest_folder,
+            slug,
+            slug_fold,
+            true,
+        )
+        .await?;
     }
     if planned.missing.is_empty() {
         enforce_abilities_folder_note_cap_tx(tx, space, &anc, class, None).await?;
@@ -1593,6 +1605,7 @@ fn build_create_note_core_intent(
                     rev_id,
                     lifecycle: Lifecycle::Active,
                     doc_class: Some(input.class),
+                    folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                 });
                 if let Some(event) = cover_event {
                     events.push(event);
@@ -1607,6 +1620,7 @@ fn build_create_note_core_intent(
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![input.note],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -1954,7 +1968,7 @@ pub(crate) async fn edit_note_impl(
                             {
                                 let crate::writer::StoredReceiptRow {
                                     status,
-                                    canonical_seq,
+                                    canonical_seq: _,
                                     response_blob,
                                     pending_taint,
                                 } = existing;
@@ -1973,17 +1987,6 @@ pub(crate) async fn edit_note_impl(
                                                 ));
                                             }
                                         };
-                                    if let Err(err) =
-                                        crate::writer::replay::VerifyReplayedOutcome::verify_replayed(
-                                            &decoded,
-                                            &scope_p1,
-                                            canonical_seq,
-                                            &idemp_p1,
-                                        )
-                                    {
-                                        pending_taint.discard();
-                                        return Err(err);
-                                    }
                                     return Ok(EditPhase1Read::Replayed(decoded, pending_taint));
                                 }
                                 pending_taint.discard();
@@ -2471,8 +2474,8 @@ pub(crate) fn build_carrier_replacement_intent(
                     }
                     _ => (head.slug.clone(), head.slug_fold.clone()),
                 };
-                if (restarting || final_slug_fold != head.slug_fold)
-                    && active_note_sibling_exists_tx(
+                if restarting || final_slug_fold != head.slug_fold {
+                    if active_note_sibling_exists_tx(
                         tx,
                         &scope_cl.space_id,
                         &head.parent_folder_id,
@@ -2480,16 +2483,28 @@ pub(crate) fn build_carrier_replacement_intent(
                         Some(&note_id),
                     )
                     .await?
-                {
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: scope_cl.space_id.clone(),
-                            parent: (head.parent_folder_id != item_ctx.root_folder_id)
-                                .then_some(head.parent_folder_id.clone()),
-                            component: final_slug,
-                        },
+                    {
+                        return Err(DomainError::PathConflict {
+                            target: PathTarget {
+                                space_id: scope_cl.space_id.clone(),
+                                parent: (head.parent_folder_id != item_ctx.root_folder_id)
+                                    .then_some(head.parent_folder_id.clone()),
+                                component: final_slug,
+                            },
+                        }
+                        .into());
                     }
-                    .into());
+                    super::common::check_note_portable_folder_collision_tx(
+                        tx,
+                        &item_ctx.space,
+                        &item_ctx.root_folder_id,
+                        Some(&auth),
+                        &head.parent_folder_id,
+                        &final_slug,
+                        &final_slug_fold,
+                        true,
+                    )
+                    .await?;
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;
@@ -2724,12 +2739,14 @@ pub(crate) fn build_carrier_replacement_intent(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![note_id],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -2943,6 +2960,17 @@ fn build_trash_or_restore_intent(
                             }
                             .into());
                         }
+                        super::common::check_note_portable_folder_collision_tx(
+                            tx,
+                            &item_ctx.space,
+                            &item_ctx.root_folder_id,
+                            Some(&auth),
+                            &head.parent_folder_id,
+                            &head.slug,
+                            &head.slug_fold,
+                            true,
+                        )
+                        .await?;
                         enforce_abilities_folder_note_cap_tx(
                             tx,
                             &live_space,
@@ -3188,6 +3216,7 @@ fn build_trash_or_restore_intent(
                     rev_id: new_rev,
                     lifecycle: target_lc,
                     doc_class: Some(head.doc_class),
+                    folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                 });
                 if let Some(event) = cover_event {
                     events.push(event);
@@ -3202,6 +3231,7 @@ fn build_trash_or_restore_intent(
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![note_id],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -3968,7 +3998,8 @@ fn build_move_note_intent(
                 if !creating_folders
                     && (planned.nearest_folder != head.parent_folder_id
                         || new_slug_fold != head.slug_fold)
-                    && active_note_sibling_exists_tx(
+                {
+                    if active_note_sibling_exists_tx(
                         tx,
                         &scope_cl.space_id,
                         &planned.nearest_folder,
@@ -3976,17 +4007,29 @@ fn build_move_note_intent(
                         Some(&note_id),
                     )
                     .await?
-                {
-                    let conflict_parent = (planned.nearest_folder != item_ctx.root_folder_id)
-                        .then(|| planned.nearest_folder.clone());
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: scope_cl.space_id.clone(),
-                            parent: conflict_parent,
-                            component: slug.clone(),
-                        },
+                    {
+                        let conflict_parent = (planned.nearest_folder != item_ctx.root_folder_id)
+                            .then(|| planned.nearest_folder.clone());
+                        return Err(DomainError::PathConflict {
+                            target: PathTarget {
+                                space_id: scope_cl.space_id.clone(),
+                                parent: conflict_parent,
+                                component: slug.clone(),
+                            },
+                        }
+                        .into());
                     }
-                    .into());
+                    super::common::check_note_portable_folder_collision_tx(
+                        tx,
+                        &live_space.space,
+                        &item_ctx.root_folder_id,
+                        Some(&auth),
+                        &planned.nearest_folder,
+                        &slug,
+                        &new_slug_fold,
+                        true,
+                    )
+                    .await?;
                 }
                 if planned.missing.is_empty() && planned.nearest_folder != head.parent_folder_id {
                     enforce_abilities_folder_note_cap_tx(
@@ -4301,6 +4344,7 @@ fn build_move_note_intent(
                     rev_id: new_rev,
                     lifecycle: Lifecycle::Active,
                     doc_class: Some(head.doc_class),
+                    folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                 });
                 events.extend(cover_events);
 
@@ -4313,6 +4357,7 @@ fn build_move_note_intent(
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![note_id],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -5692,12 +5737,14 @@ fn build_batch_edit_intent(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![note_id],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -6646,12 +6693,14 @@ fn build_link_item_intent(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: owner_notes,
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -7586,12 +7635,14 @@ fn build_observation_intent(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: detail,
                     receipt_sanitized_blob: sanitized,
                     receipt_owner_note_ids: vec![obs_input.note],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -7876,8 +7927,8 @@ pub(crate) async fn update_space_schema_impl(
                 let placement_changed = existing_note
                     .as_ref()
                     .is_none_or(|ex| ex.parent_folder_id != parent_id || ex.slug_fold != slug_fold);
-                if placement_changed
-                    && active_note_sibling_exists_tx(
+                if placement_changed {
+                    if active_note_sibling_exists_tx(
                         tx,
                         &scope_cl.space_id,
                         &parent_id,
@@ -7885,15 +7936,27 @@ pub(crate) async fn update_space_schema_impl(
                         existing_note.as_ref().map(|ex| &ex.note_id),
                     )
                     .await?
-                {
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: scope_cl.space_id.clone(),
-                            parent: input.parent.clone(),
-                            component: input.slug.clone(),
-                        },
+                    {
+                        return Err(DomainError::PathConflict {
+                            target: PathTarget {
+                                space_id: scope_cl.space_id.clone(),
+                                parent: input.parent.clone(),
+                                component: input.slug.clone(),
+                            },
+                        }
+                        .into());
                     }
-                    .into());
+                    super::common::check_note_portable_folder_collision_tx(
+                        tx,
+                        &item_ctx.space,
+                        &item_ctx.root_folder_id,
+                        Some(&auth),
+                        &parent_id,
+                        &input.slug,
+                        &slug_fold,
+                        true,
+                    )
+                    .await?;
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;
@@ -8249,12 +8312,14 @@ pub(crate) async fn update_space_schema_impl(
                         rev_id: note_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(DocClass::UserDoc),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![input.schema_note],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -9633,72 +9698,113 @@ pub(crate) async fn hydrate_cards_impl(
         }
     };
 
-    use futures_util::stream::{self, StreamExt};
-    const HYDRATE_CARD_BLOB_CONCURRENCY: usize = 8;
-    const HYDRATE_CARD_MAX_INFLIGHT_KIB: u32 = 32 * 1024;
-    const PREVIEW_ASYNC_THRESHOLD_BYTES: usize = 64 * 1024;
-    let byte_limiter = Arc::new(tokio::sync::Semaphore::new(
-        HYDRATE_CARD_MAX_INFLIGHT_KIB as usize,
-    ));
-    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let scope_for_blobs = ctx.scope().clone();
-    let blob_budget = ctx.budget.clone();
-    let mut loaded_slots: Vec<Option<(NoteId, SearchMetadataPlan, String)>> =
-        Vec::with_capacity(planned_slots.len());
-    let mut fetched = stream::iter(planned_slots.into_iter().map(|slot| {
-        let scope_cl = scope_for_blobs.clone();
-        let budget_cl = blob_budget.clone();
-        let limiter_cl = Arc::clone(&byte_limiter);
-        async move {
-            let Some((nid, plan)) = slot else {
-                return Ok::<_, PortError>(None);
-            };
-            let permits =
-                (plan.byte_size.div_ceil(1024) as u32).clamp(1, HYDRATE_CARD_MAX_INFLIGHT_KIB);
-            let _byte_permit = limiter_cl
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|err| internal_not_committed("hydrate_card_byte_sem", err.to_string()))?;
-            let raw_bytes = match store
-                .read_verified_blob_with_budget(&scope_cl, plan.digest, Some(&budget_cl))
-                .await
-            {
-                Ok(bytes) => bytes,
-                Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let Ok(carrier) = String::from_utf8(raw_bytes) else {
-                return Ok(None);
-            };
-            let preview = if carrier.len() > PREVIEW_ASYNC_THRESHOLD_BYTES {
-                tokio::task::spawn_blocking(move || card_preview(&carrier))
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("hydrate_card_preview_join", err.to_string())
-                    })?
-            } else {
-                card_preview(&carrier)
-            }?;
-            Ok(Some((nid, plan, preview)))
-        }
-    }))
-    .buffered(HYDRATE_CARD_BLOB_CONCURRENCY);
     let mut pending_taint = boundary;
     let post_res: Result<(Vec<Option<NoteCard>>, notarium_core::auth::PendingTaint), PortError> =
         async {
-            while let Some(item) = fetched.next().await {
-                let slot = item?;
-                if let Some((_, _, preview)) = &slot {
-                    // The SQL read already reserved the title and path for this slot.
-                    charge_metadata(&mut output_remaining, preview.len())?;
+            use futures_util::stream::{self, StreamExt};
+            const HYDRATE_CARD_BLOB_CONCURRENCY: usize = 8;
+            const HYDRATE_CARD_MAX_INFLIGHT_KIB: u32 = 32 * 1024;
+            const PREVIEW_ASYNC_THRESHOLD_BYTES: usize = 64 * 1024;
+            let byte_limiter = Arc::new(tokio::sync::Semaphore::new(
+                HYDRATE_CARD_MAX_INFLIGHT_KIB as usize,
+            ));
+            ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
+            let scope_for_blobs = ctx.scope().clone();
+            let base_budget = ctx.budget.clone();
+
+            // Deduplicate CAS reads and preview extraction by `(digest, byte_size)`
+            // while preserving duplicate slot order and per-slot output byte charging.
+            let mut unique_blobs: Vec<(ContentDigest, u64)> = Vec::new();
+            let mut seen_blobs = HashSet::new();
+            for slot in &planned_slots {
+                if let Some((_, plan)) = slot
+                    && seen_blobs.insert((plan.digest, plan.byte_size))
+                {
+                    unique_blobs.push((plan.digest, plan.byte_size));
                 }
-                loaded_slots.push(slot);
+            }
+
+            let mut fetched = stream::iter(unique_blobs.into_iter().map(|(digest, byte_size)| {
+                let scope_cl = scope_for_blobs.clone();
+                let base_budget_cl = base_budget.clone();
+                let limiter_cl = Arc::clone(&byte_limiter);
+                async move {
+                    let mut budget_cl = base_budget_cl.clone();
+                    budget_cl.remaining = deadline.remaining(&base_budget_cl)?;
+                    let permits =
+                        (byte_size.div_ceil(1024) as u32).clamp(1, HYDRATE_CARD_MAX_INFLIGHT_KIB);
+                    let byte_permit = deadline
+                        .wait(&budget_cl, || limiter_cl.acquire_many_owned(permits))
+                        .await?
+                        .map_err(|err| {
+                            internal_not_committed("hydrate_card_byte_sem", err.to_string())
+                        })?;
+                    budget_cl.remaining = deadline.remaining(&base_budget_cl)?;
+                    let raw_bytes = match store
+                        .read_verified_blob_bounded(&scope_cl, digest, Some(&budget_cl), byte_size)
+                        .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                            return Ok::<_, PortError>(((digest, byte_size), None));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let Ok(carrier) = String::from_utf8(raw_bytes) else {
+                        return Ok(((digest, byte_size), None));
+                    };
+                    let preview = if carrier.len() > PREVIEW_ASYNC_THRESHOLD_BYTES {
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = byte_permit;
+                            card_preview(&carrier)
+                        })
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("hydrate_card_preview_join", err.to_string())
+                        })?
+                    } else {
+                        let res = card_preview(&carrier);
+                        drop(byte_permit);
+                        res
+                    }?;
+                    Ok(((digest, byte_size), Some(preview)))
+                }
+            }))
+            .buffered(HYDRATE_CARD_BLOB_CONCURRENCY);
+
+            let mut previews: HashMap<(ContentDigest, u64), Option<String>> =
+                HashMap::with_capacity(seen_blobs.len());
+            while let Some(item) = fetched.next().await {
+                let (key, preview) = item?;
+                previews.insert(key, preview);
+            }
+
+            let mut loaded_slots: Vec<Option<(NoteId, SearchMetadataPlan, String)>> =
+                Vec::with_capacity(planned_slots.len());
+            for slot in planned_slots {
+                let Some((nid, plan)) = slot else {
+                    loaded_slots.push(None);
+                    continue;
+                };
+                let Some(preview) = previews
+                    .get(&(plan.digest, plan.byte_size))
+                    .and_then(|p| p.as_ref())
+                    .cloned()
+                else {
+                    loaded_slots.push(None);
+                    continue;
+                };
+                // The SQL read already reserved the title and path for this slot.
+                charge_metadata(&mut output_remaining, preview.len())?;
+                loaded_slots.push(Some((nid, plan, preview)));
             }
 
             // Batch post-blob live authorization recheck in one read transaction.
             let loaded_ids: Vec<NoteId> = loaded_slots
                 .iter()
                 .filter_map(|slot| slot.as_ref().map(|(nid, _, _)| nid.clone()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
                 .collect();
             if !loaded_ids.is_empty() {
                 ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
@@ -10081,7 +10187,7 @@ pub(super) fn preflight_or_replay_tx<'a, R, P, F>(
     preflight: F,
 ) -> crate::BoxFuture<'a, Result<PreflightOrReplay<R, P>, PortError>>
 where
-    R: crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
+    R: serde::de::DeserializeOwned + Send + 'static,
     P: Send + 'static,
     F: for<'c> FnOnce(
             &'c mut BackendConn<'_>,
@@ -10095,7 +10201,7 @@ where
         let idemp_cl = idemp.clone();
         let inner = std::sync::Arc::clone(&store.inner);
         enum TxOutcome<P> {
-            Replayed(Vec<u8>, SpaceSeq, notarium_core::auth::PendingTaint),
+            Replayed(Vec<u8>, notarium_core::auth::PendingTaint),
             Proceed(P),
         }
         let outcome = store
@@ -10110,16 +10216,12 @@ where
                     {
                         let crate::writer::StoredReceiptRow {
                             status,
-                            canonical_seq,
+                            canonical_seq: _,
                             response_blob,
                             pending_taint,
                         } = existing;
                         if status == "completed" {
-                            return Ok(TxOutcome::Replayed(
-                                response_blob,
-                                canonical_seq,
-                                pending_taint,
-                            ));
+                            return Ok(TxOutcome::Replayed(response_blob, pending_taint));
                         }
                         pending_taint.discard();
                     }
@@ -10129,17 +10231,12 @@ where
             })
             .await?;
         match outcome {
-            TxOutcome::Replayed(bytes, canonical_seq, pending_taint) => {
+            TxOutcome::Replayed(bytes, pending_taint) => {
                 match crate::codec::decode_msgpack_bounded::<R>(
                     &bytes,
                     crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
                 ) {
                     Ok(decoded) => {
-                        if let Err(err) = decoded.verify_replayed(ctx.scope(), canonical_seq, idemp)
-                        {
-                            pending_taint.discard();
-                            return Err(err);
-                        }
                         if let Some(auth) = idemp.authority_auth() {
                             pending_taint.commit(auth);
                         } else {
@@ -10161,9 +10258,7 @@ where
     })
 }
 
-pub(crate) async fn try_replay_completed_receipt_staged<
-    R: crate::writer::replay::VerifyReplayedOutcome,
->(
+pub(crate) async fn try_replay_completed_receipt_staged<R: serde::de::DeserializeOwned>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,
@@ -10174,9 +10269,7 @@ pub(crate) async fn try_replay_completed_receipt_staged<
         .map(|(_, receipt)| receipt)
 }
 
-pub(crate) async fn try_replay_completed_receipt<
-    R: crate::writer::replay::VerifyReplayedOutcome,
->(
+pub(crate) async fn try_replay_completed_receipt<R: serde::de::DeserializeOwned>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,
@@ -10187,7 +10280,7 @@ pub(crate) async fn try_replay_completed_receipt<
         .map(|(_, receipt)| receipt)
 }
 
-pub(super) async fn replay_command<R: crate::writer::replay::VerifyReplayedOutcome>(
+pub(super) async fn replay_command<R: serde::de::DeserializeOwned>(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     deadline: CommandDeadline,
@@ -10210,9 +10303,7 @@ pub(super) async fn replay_command<R: crate::writer::replay::VerifyReplayedOutco
     }))
 }
 
-pub(crate) async fn read_space_and_receipt_staged<
-    R: crate::writer::replay::VerifyReplayedOutcome,
->(
+pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,
@@ -10241,12 +10332,12 @@ pub(crate) async fn read_space_and_receipt_staged<
                 };
                 let crate::writer::StoredReceiptRow {
                     status,
-                    canonical_seq,
+                    canonical_seq: _,
                     response_blob,
                     pending_taint,
                 } = existing;
                 if status == "completed" {
-                    Ok((srec, Some((response_blob, canonical_seq, pending_taint))))
+                    Ok((srec, Some((response_blob, pending_taint))))
                 } else {
                     pending_taint.discard();
                     Ok((srec, None))
@@ -10256,18 +10347,12 @@ pub(crate) async fn read_space_and_receipt_staged<
         .await?;
 
     match blob_opt {
-        Some((bytes, canonical_seq, pending_taint)) => {
+        Some((bytes, pending_taint)) => {
             match crate::codec::decode_msgpack_bounded::<R>(
                 &bytes,
                 crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
             ) {
-                Ok(decoded) => {
-                    if let Err(err) = decoded.verify_replayed(scope, canonical_seq, idemp) {
-                        pending_taint.discard();
-                        return Err(err);
-                    }
-                    Ok((space, Some((decoded, pending_taint))))
-                }
+                Ok(decoded) => Ok((space, Some((decoded, pending_taint)))),
                 Err(err) => {
                     pending_taint.discard();
                     Err(internal_not_committed(
@@ -10281,7 +10366,7 @@ pub(crate) async fn read_space_and_receipt_staged<
     }
 }
 
-pub(crate) async fn read_space_and_receipt<R: crate::writer::replay::VerifyReplayedOutcome>(
+pub(crate) async fn read_space_and_receipt<R: serde::de::DeserializeOwned>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,

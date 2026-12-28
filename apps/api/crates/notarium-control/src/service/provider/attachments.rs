@@ -347,8 +347,8 @@ impl ProviderService {
         request: AccountMutation<RequestProviderAttachment>,
     ) -> Result<ControlCommit<ProviderAttachmentInfo>, PortError> {
         let input = request.input;
-        RequestId::parse_v1(input.id.as_str())?;
-        ProviderResourceId::parse_v1(input.resource.as_str())?;
+        RequestId::parse(input.id.as_str())?;
+        ProviderResourceId::parse(input.resource.as_str())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management_scoped(&ctx).await?;
         let catalog_precheck = self.target_catalog(&ctx, &input.target).await;
@@ -480,7 +480,7 @@ impl ProviderService {
         request: AccountMutation<ApproveProviderAttachment>,
     ) -> Result<ControlCommit<ProviderAttachmentInfo>, PortError> {
         let input = request.input;
-        RequestId::parse_v1(input.id.as_str())?;
+        RequestId::parse(input.id.as_str())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management(&ctx).await?;
         let observed = self
@@ -604,7 +604,7 @@ impl ProviderService {
                     execute!(tx,"UPDATE provider_attachments SET state='approved',revision=$1 WHERE id=$2","UPDATE v1_control.provider_attachments SET state='approved',revision=$1 WHERE id=$2";row.revision,&row.id)?;
                     let resource_rev = bump(tx, &resource).await?;
                     let mut selectors = vec![(
-                        RevocationSelector::ProviderResource(ProviderResourceId::parse_v1(
+                        RevocationSelector::ProviderResource(ProviderResourceId::parse(
                             &resource.id,
                         )?),
                         resource_rev,
@@ -624,7 +624,7 @@ impl ProviderService {
         request: AccountMutation<RevokeProviderAttachment>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
-        RequestId::parse_v1(input.id.as_str())?;
+        RequestId::parse(input.id.as_str())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management(&ctx).await?;
         let prechecked = match self
@@ -710,7 +710,7 @@ impl ProviderService {
                         Ok((
                             replay,
                             vec![(
-                                RevocationSelector::ProviderResource(ProviderResourceId::parse_v1(
+                                RevocationSelector::ProviderResource(ProviderResourceId::parse(
                                     &resource.id,
                                 )?),
                                 resource_rev,

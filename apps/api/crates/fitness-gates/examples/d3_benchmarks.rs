@@ -2515,11 +2515,15 @@ async fn measure_folder_moves(
             } else {
                 sub_folder_ids[(idx - 10) / 4].as_str()
             };
+            let mut rb = [0u8; 16];
+            rb[0] = 0x7a;
+            rb[8..16].copy_from_slice(&(idx as u64).to_be_bytes());
+            let rid = RevisionId::from_bytes(rb);
             sql.push_str(&format!(
                 "('{sid}', '{fid}', '{parent_id}', 0, 'sub-{idx}', 'sub-{idx}', \
                  'Sub {idx}', 0, NULL, NULL, NULL, NULL, NULL, 'active', \
-                 1, 'rev_10000000{:024x}', {seq_cursor}, {seq_cursor}, 1700000000, 0)",
-                idx
+                 1, '{}', {seq_cursor}, {seq_cursor}, 1700000000, 0)",
+                rid.as_str()
             ));
         }
         store
@@ -2554,13 +2558,17 @@ async fn measure_folder_moves(
             nb[0] = 0x79;
             nb[8..16].copy_from_slice(&(idx as u64).to_be_bytes());
             let nid = NoteId::from_bytes(nb);
+            let mut rb = [0u8; 16];
+            rb[0] = 0x7b;
+            rb[8..16].copy_from_slice(&(idx as u64).to_be_bytes());
+            let rid = RevisionId::from_bytes(rb);
             let parent_id = sub_folder_ids[idx % sub_folder_ids.len()].as_str();
             sql.push_str(&format!(
                 "('{sid}', '{}', '{parent_id}', 'n-{idx}', 'n-{idx}', 'Note {idx}', 'note {idx}', \
-                 'user-doc', 'rev_20000000{:024x}', {dummy_digest_lit}, 128, \
+                 'user-doc', '{}', {dummy_digest_lit}, 128, \
                  'active', 0, NULL, {seq_cursor}, {seq_cursor}, 1700000000, 0, 1700000000, 0, '{actor_str}')",
                 nid.as_str(),
-                idx
+                rid.as_str()
             ));
         }
         store
@@ -2591,7 +2599,10 @@ async fn measure_folder_moves(
     let total_notes_db = store
         .execute_diagnostic_read_sql_for_test(
             None,
-            &format!("SELECT COUNT(*) FROM note_heads WHERE space_id = '{sid}'"),
+            &format!(
+                "SELECT COUNT(*) FROM note_heads WHERE space_id = '{sid}' AND parent_folder_id <> '{}'",
+                space.root_folder_id.as_str()
+            ),
         )
         .await
         .map_err(|err| MoveFailure::port("count_notes", None, None, err))?;
@@ -2713,10 +2724,18 @@ async fn measure_folder_moves(
         );
         req.preconditions.revision = Some(moving_revision);
         let t0 = Instant::now();
-        let committed = store
+        let notarium_core::ports::FolderWriteOutcome::Applied(committed) = store
             .move_folder(mctx, req)
             .await
-            .map_err(|err| MoveFailure::port("move_folder", Some(iter + 1), None, err))?;
+            .map_err(|err| MoveFailure::port("move_folder", Some(iter + 1), None, err))?
+        else {
+            return Err(MoveFailure::new(
+                "move_folder",
+                Some(iter + 1),
+                None,
+                "distinct parent move_folder unexpectedly returned Unchanged".into(),
+            ));
+        };
         let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let number = iter + 1;

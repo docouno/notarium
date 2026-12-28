@@ -2788,8 +2788,23 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
 
 #[tokio::test]
 async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
+    Box::pin(supervised_chat_cross_space_egress_and_referenced_notes(
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_supervised_chat_cross_space_egress_and_referenced_notes() {
+    Box::pin(supervised_chat_cross_space_egress_and_referenced_notes(
+        true,
+    ))
+    .await;
+}
+
+async fn supervised_chat_cross_space_egress_and_referenced_notes(pg: bool) {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    let fixture = Box::pin(RuntimeFixture::open_named(false, "supervised_chat_cross")).await;
+    let fixture = Box::pin(RuntimeFixture::open_named(pg, "supervised_chat_cross")).await;
     let actor = fixture.human.auth().principal().clone();
     let personal = fixture
         .control
@@ -2938,15 +2953,15 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
         ..ChatRunOptions::default()
     };
     // 1. Human ChatInput with cross-Space `referenced_notes` through real
-    //    `ControlService::fence_canonical_effect(..., CanonicalEffect::ChatInput)`.
+    //    `ControlService::fence_canonical_effect(..., CanonicalEffect::ChatInputWithSpaces(...))`.
     let fenced_human = ControlPlane::new(local.provider.clone())
         .fence_canonical_effect(
             owner.auth().clone(),
             personal_scope.clone(),
-            CanonicalEffect::ChatInput,
+            CanonicalEffect::ChatInputWithSpaces(vec![shared.history.space_id.clone()]),
         )
         .await
-        .expect("ChatInput fence must preserve foreign Space grants");
+        .expect("ChatInputWithSpaces fence must preserve requested foreign Space grants");
     let human_entry = fixture
         .canonical
         .append_chat(
@@ -3151,10 +3166,13 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
         .egress_scope_arc()
         .expect("committed cross-Space tool entry must carry persisted branch_egress_json");
     assert!(
-        scope.notes.iter().any(|w| {
-            w.reference.space_id == shared.history.space_id && w.reference.note_id == foreign_note
-        }),
-        "persisted branch egress scope must record foreign Space B note witness: {scope:?}"
+        scope
+            .disclosed_notes
+            .contains(&notarium_core::model::NoteRef {
+                space_id: shared.history.space_id.clone(),
+                note_id: foreign_note.clone(),
+            }),
+        "pg={pg}: persisted branch egress scope must record foreign Space B disclosed note: {scope:?}"
     );
 
     // 3. Repeat on a clean untainted thread (no cross-Space referenced_notes)
@@ -3383,10 +3401,13 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
         .egress_scope_arc()
         .expect("clean thread cross-Space tool entry must persist branch_egress_json");
     assert!(
-        clean_scope.notes.iter().any(|w| {
-            w.reference.space_id == shared.history.space_id && w.reference.note_id == foreign_note
-        }),
-        "clean thread persisted branch_egress_json must record foreign Space B note witness: {clean_scope:?}"
+        clean_scope
+            .disclosed_notes
+            .contains(&notarium_core::model::NoteRef {
+                space_id: shared.history.space_id.clone(),
+                note_id: foreign_note.clone(),
+            }),
+        "pg={pg}: clean thread persisted branch_egress_json must record foreign Space B disclosed note: {clean_scope:?}"
     );
     fixture.close().await;
 }

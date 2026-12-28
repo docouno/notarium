@@ -645,13 +645,14 @@ impl fmt::Debug for AuthorityGuard {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CanonicalEffect {
     ExternalCorpusWrite,
     AgentRuntimeWrite,
     AbilityAuthoring,
     ConfirmedProposal,
     ChatInput,
+    ChatInputWithSpaces(Vec<SpaceId>),
     ChatClaim,
     ChatRollback,
     ChatRedaction,

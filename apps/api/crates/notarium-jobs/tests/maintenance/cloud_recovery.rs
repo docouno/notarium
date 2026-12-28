@@ -684,6 +684,11 @@ async fn reject_invalid_receipts(
     let large_diagnostic = "d".repeat(LARGE_DIAGNOSTIC_BYTES);
     let large_resource = ProviderResourceId::from_bytes([0x42; 16]);
     for i in 0..LARGE_ROW_COUNT {
+        let call_id = notarium_core::ids::RequestId::from_bytes([
+            0xB4, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let intent_key =
+            CommandKey::from_bytes([0xB5, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         sqlx::query(
             "INSERT INTO v1_control.provider_call_log(
                 call_id, owner_id, principal, run_id, scope_id, intent_key,
@@ -699,10 +704,10 @@ async fn reject_invalid_receipts(
                 $7, NULL, 1000, 1001
              )",
         )
-        .bind(format!("batch-limit-{i:02}"))
+        .bind(call_id.as_str())
         .bind(owner.as_str())
         .bind(space.as_str())
-        .bind(format!("intent-{i:02}"))
+        .bind(intent_key.as_str())
         .bind([i as u8; 32].as_slice())
         .bind(large_resource.as_str())
         .bind(&large_diagnostic)
@@ -721,7 +726,8 @@ async fn reject_invalid_receipts(
     )
     .await
     .unwrap();
-    sqlx::query("DELETE FROM v1_control.provider_call_log WHERE call_id LIKE 'batch-limit-%'")
+    sqlx::query("DELETE FROM v1_control.provider_call_log WHERE resource_id = $1")
+        .bind(large_resource.as_str())
         .execute(&mut *db)
         .await
         .unwrap();
@@ -866,8 +872,9 @@ async fn reject_invalid_receipts(
     let (restored_rows, restored_bytes): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*)::bigint, COALESCE(SUM(octet_length(diagnostic)), 0)::bigint
          FROM v1_control.provider_call_log
-         WHERE call_id LIKE 'batch-limit-%'",
+         WHERE resource_id = $1",
     )
+    .bind(large_resource.as_str())
     .fetch_one(&mut fresh)
     .await
     .unwrap();

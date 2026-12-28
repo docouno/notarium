@@ -270,7 +270,7 @@ pub(super) fn chat_entry(
 ) -> Result<(), PortError> {
     stored_ids(rev, author, run, None)?;
     if let Some(id) = tool {
-        CommandKey::parse_v1(id).map_err(|_| invalid_history())?;
+        CommandKey::parse(id).map_err(|_| invalid_history())?;
     }
     check_taint(live_mask, 0, tainted)
 }
@@ -613,6 +613,30 @@ pub(super) fn sqlite_folder_tree_and_covers(
         )
         .map_err(sql_error)?;
     if bad_cover {
+        return Err(invalid_history());
+    }
+    // Portable physical namespace: an active folder `<base>.md` cannot coexist
+    // with an active note `<base>` in the same parent.
+    let bad_portable_sibling: bool = db
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM folder_heads f
+                WHERE f.lifecycle_state = 'active' AND f.is_root = 0
+                  AND length(f.slug_fold) > 3
+                  AND substr(f.slug_fold, length(f.slug_fold) - 2) = '.md'
+                  AND EXISTS (
+                      SELECT 1 FROM note_heads n
+                      WHERE n.space_id = f.space_id
+                        AND n.parent_folder_id = f.parent_folder_id
+                        AND n.slug_fold = substr(f.slug_fold, 1, length(f.slug_fold) - 3)
+                        AND n.lifecycle_state = 'active'
+                  )
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if bad_portable_sibling {
         return Err(invalid_history());
     }
     Ok(())
@@ -1512,10 +1536,14 @@ impl Partition<'_> {
             r.opt_text(const { col("chat_entries", "agent_run_id") })?,
             r.opt_int(const { col("chat_entries", "egress_anchor_seq") })?,
         );
+        let own_scope_raw = r
+            .opt_text(const { col("chat_entries", "branch_egress_json") })?
+            .map(|raw| (space, raw));
         self.branches.push(
             key(&[space, thread]),
             seq,
             (links, anchor),
+            own_scope_raw,
             r.opt_int(const { col("chat_entries", "compacts_through") })?,
             check,
             |_| Ok(None),
@@ -1793,6 +1821,7 @@ impl Partition<'_> {
                     r.opt_text(const { col("chat_entries", "branch_egress_json") })?,
                     change.consume,
                     change.keeper,
+                    human_origin,
                 )?;
                 // The queue follows entries in the spool. Keep the command
                 // requirement in this partition until its input arrives.
@@ -2370,10 +2399,10 @@ mod tests {
                 (space_id,thread_id,entry_seq,parent_seq,revision_id,kind,author_id,inline_text,
                  referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,
                  anc_16_seq,anc_256_seq,created_space_seq,human_origin)
-             SELECT 's','t',i,nullif(i-1,0),'legacyEntry1','human','legacyActor1','text','[]',0,1,
+             SELECT 's','t',i,nullif(i-1,0),'rev_00000000000000000000000000000001','human','principal_00000000000000000000000000000001','text','[]',0,1,
                     i-1,CASE WHEN i>16 THEN i-16 END,CASE WHEN i>256 THEN i-256 END,i+1,1 FROM seq
-             UNION ALL SELECT 's','t',258,16,'legacyEntry1','human','legacyActor1','text','[]',0,1,16,1,NULL,259,1
-             UNION ALL SELECT 's','t',258+i,nullif(257+i,258),'legacyEntry1','human','legacyActor1','text','[]',0,1,
+             UNION ALL SELECT 's','t',258,16,'rev_00000000000000000000000000000001','human','principal_00000000000000000000000000000001','text','[]',0,1,16,1,NULL,259,1
+             UNION ALL SELECT 's','t',258+i,nullif(257+i,258),'rev_00000000000000000000000000000001','human','principal_00000000000000000000000000000001','text','[]',0,1,
                     i-1,CASE WHEN i>16 THEN 258+i-16 END,CASE WHEN i>256 THEN 258+i-256 END,259+i,1 FROM seq;
              INSERT INTO revisions
                 (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
@@ -2384,7 +2413,7 @@ mod tests {
              SELECT 's',zeroblob(16),'c'||space_seq,space_seq,space_seq,'append_chat',NULL,0 FROM revisions;
              INSERT INTO change_log
              SELECT 's',space_seq,zeroblob(16),'c'||space_seq,space_seq,space_seq,'thread','t','edit',
-                    rev_id,'active',NULL,NULL,0 FROM revisions;",
+                    rev_id,'active',NULL,NULL,0,0 FROM revisions;",
         )
         .unwrap();
         let check = |valid, case: &str| {
@@ -2478,9 +2507,9 @@ mod tests {
             let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
                 passes += 1;
                 let mut row = vec![Null; 25];
-                row[0] = Text("legacySpace1".into());
+                row[0] = Text("sp_00000000000000000000000000000001".into());
                 row[1] = Text("t".into());
-                row[8] = Text("legacyRun001".into());
+                row[8] = Text("run_00000000000000000000000000000001".into());
                 let last = branches::WINDOW as i64 + 17;
                 for seq in 1..=last {
                     row[2] = Int(seq);
@@ -2512,14 +2541,107 @@ mod tests {
                     keys.chat_branch(&row)?;
                     if keys.replay == ReplayMode::None {
                         let scope = (seq == 16).then_some(empty_scope.as_str());
-                        keys.branches
-                            .check_scope("legacySpace1", scope, false, true)?;
+                        keys.branches.check_scope(
+                            "sp_00000000000000000000000000000001",
+                            scope,
+                            false,
+                            true,
+                            0,
+                        )?;
                     }
                 }
                 Ok(())
             });
             assert_eq!(passes, 2);
             assert_eq!(result.is_ok(), valid);
+        }
+
+        // Distant fork beyond WINDOW where child writes its OWN branch_egress_json
+        // dropping a witness from an old ancestor anchor (both direct parent=16 and
+        // indirect parent=17 -> anchor=16) must fail closed on replay passes.
+        let parent_scope = notarium_core::ports::BranchEgressScope {
+            system_ability: true,
+            ..Default::default()
+        };
+        let parent_json = serde_json::to_string(&parent_scope).unwrap();
+        for (parent_seq, child_json, expected_ok) in [
+            (16_i64, empty_scope.as_str(), false),
+            (17_i64, empty_scope.as_str(), false),
+            (17_i64, parent_json.as_str(), true),
+        ] {
+            let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+                let mut row = vec![Null; 25];
+                row[0] = Text("sp_00000000000000000000000000000001".into());
+                row[1] = Text("t".into());
+                row[8] = Text("run_00000000000000000000000000000001".into());
+                row[20] = Int(0);
+                let last = branches::WINDOW as i64 + 20;
+                for seq in 1..=last {
+                    row[2] = Int(seq);
+                    row[17] = Int(seq + 1);
+                    row[3] = if seq == last {
+                        Int(parent_seq)
+                    } else if seq > 1 && seq <= 17 {
+                        Int(seq - 1)
+                    } else {
+                        Null
+                    };
+                    row[14] = Int(if seq == last {
+                        parent_seq
+                    } else if seq <= 17 {
+                        seq - 1
+                    } else {
+                        0
+                    });
+                    row[15] = if seq == last && parent_seq == 16 {
+                        Int(1)
+                    } else if seq == last && parent_seq == 17 {
+                        Int(2)
+                    } else if seq == 17 {
+                        Int(1)
+                    } else {
+                        Null
+                    };
+                    row[23] = if seq == 16 {
+                        Text(parent_json.clone())
+                    } else if seq == last {
+                        Text(child_json.to_owned())
+                    } else {
+                        Null
+                    };
+                    row[24] = if seq == 16 || seq == 17 {
+                        Int(16)
+                    } else if seq == last {
+                        Int(last)
+                    } else {
+                        Null
+                    };
+                    keys.chat_branch(&row)?;
+                    if keys.replay == ReplayMode::None {
+                        let scope = if seq == 16 {
+                            Some(parent_json.as_str())
+                        } else if seq == last {
+                            Some(child_json)
+                        } else {
+                            None
+                        };
+                        keys.branches.check_scope(
+                            "sp_00000000000000000000000000000001",
+                            scope,
+                            false,
+                            false,
+                            0,
+                        )?;
+                    }
+                }
+                Ok(())
+            });
+            let ok = result.is_ok();
+            let err = result.err();
+            assert_eq!(
+                ok, expected_ok,
+                "distant own-scope parent={parent_seq} expected_ok={expected_ok}: {err:?}"
+            );
         }
     }
 
@@ -2539,6 +2661,7 @@ mod tests {
                         [1; 32],
                         seq,
                         ([parent, None, None], egress::Anchor::default()),
+                        None,
                         (seq == last).then_some(target),
                         keys.replay == ReplayMode::None,
                         |_| Ok(None),
@@ -2912,6 +3035,7 @@ mod tests {
                 row[const { col("change_log", "rev_id") }] = Text(rev.as_str().into());
                 row[const { col("change_log", "lifecycle_state") }] = Text("active".into());
                 row[const { col("change_log", "committed_at_ms") }] = Int(1);
+                row[const { col("change_log", "folder_effects") }] = Int(0);
                 if etype == "note" {
                     row[const { col("change_log", "doc_class") }] = Text("user-doc".into());
                 }

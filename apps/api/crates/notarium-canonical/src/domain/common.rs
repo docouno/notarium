@@ -115,9 +115,7 @@ impl CommandDeadline {
         first
     }
 
-    pub(crate) async fn submit<
-        T: Serialize + crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
-    >(
+    pub(crate) async fn submit<T: Serialize + serde::de::DeserializeOwned + Send + 'static>(
         &self,
         store: &crate::CanonicalStore,
         budget: &notarium_core::ports::CallBudget,
@@ -129,7 +127,7 @@ impl CommandDeadline {
     }
 
     pub(crate) async fn submit_with_replay<
-        T: Serialize + crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
+        T: Serialize + serde::de::DeserializeOwned + Send + 'static,
     >(
         &self,
         store: &crate::CanonicalStore,
@@ -142,7 +140,7 @@ impl CommandDeadline {
     }
 
     pub(crate) async fn submit_with_effect<
-        T: Serialize + crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
+        T: Serialize + serde::de::DeserializeOwned + Send + 'static,
     >(
         &self,
         store: &crate::CanonicalStore,
@@ -999,7 +997,7 @@ pub(crate) fn validate_confirmable_mutation_identity(
     identity: &CommandIdentity,
 ) -> Result<(), PortError> {
     ctx.scope().check(&identity.scope)?;
-    notarium_core::ids::CommandKey::parse_v1(identity.key.as_str())?;
+    notarium_core::ids::CommandKey::parse(identity.key.as_str())?;
     if identity.actor != *ctx.auth().principal() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
@@ -3426,6 +3424,81 @@ pub(crate) async fn active_note_sibling_exists_tx(
     Ok(found.is_some())
 }
 
+/// Rejects an active note `<base>` when writing an active folder `<base>.md`
+/// in the same parent (portable physical namespace invariant).
+pub(crate) async fn check_folder_portable_note_collision_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    root_folder_id: &FolderId,
+    parent: &FolderId,
+    slug: &str,
+    slug_fold: &str,
+    report_root_as_none: bool,
+) -> Result<(), PortError> {
+    let Some(note_fold) = slug_fold.strip_suffix(".md") else {
+        return Ok(());
+    };
+    if note_fold.is_empty() {
+        return Ok(());
+    }
+    if active_note_sibling_exists_tx(tx, space_id, parent, note_fold, None).await? {
+        return Err(DomainError::PathConflict {
+            target: notarium_core::model::PathTarget {
+                space_id: space_id.clone(),
+                parent: if report_root_as_none && parent == root_folder_id {
+                    None
+                } else {
+                    Some(parent.clone())
+                },
+                component: slug.to_owned(),
+            },
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Rejects an active folder `<note_slug_fold>.md` when writing an active note
+/// `<note_slug_fold>` in the same parent. When the colliding folder is a
+/// project hidden from `auth`, fails with `ResourceNotFound` instead of
+/// leaking its existence via `PathConflict`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_note_portable_folder_collision_tx(
+    tx: &mut BackendConn<'_>,
+    space: &Space,
+    root_folder_id: &FolderId,
+    auth: Option<&EngineAuthContext>,
+    parent: &FolderId,
+    slug: &str,
+    slug_fold: &str,
+    report_root_as_none: bool,
+) -> Result<(), PortError> {
+    let folder_fold = format!("{slug_fold}.md");
+    let Some((sibling, is_project)) =
+        crate::runtime::active_folder_sibling_info(tx, &space.id, parent, &folder_fold).await?
+    else {
+        return Ok(());
+    };
+    if is_project
+        && let Some(auth) = auth
+        && auth.can_view_folder(space, Some(&sibling)).is_err()
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Err(DomainError::PathConflict {
+        target: notarium_core::model::PathTarget {
+            space_id: space.id.clone(),
+            parent: if report_root_as_none && parent == root_folder_id {
+                None
+            } else {
+                Some(parent.clone())
+            },
+            component: slug.to_owned(),
+        },
+    }
+    .into())
+}
+
 /// `container_id` is the proposed parent of the ability directory. Only the
 /// Space root can host the separate directory for its own project.
 pub(crate) async fn is_abilities_container_tx(
@@ -4197,6 +4270,40 @@ impl StoredCommittedFolderRevV1 {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum StoredFolderWriteOutcomeV1 {
+    Applied(StoredCommittedFolderRevV1),
+    Unchanged(notarium_core::ports::FolderRevision),
+}
+
+impl StoredFolderWriteOutcomeV1 {
+    pub fn value(&self) -> &notarium_core::ports::FolderRevision {
+        match self {
+            Self::Applied(committed) => &committed.value,
+            Self::Unchanged(value) => value,
+        }
+    }
+
+    pub fn value_mut(&mut self) -> &mut notarium_core::ports::FolderRevision {
+        match self {
+            Self::Applied(committed) => &mut committed.value,
+            Self::Unchanged(value) => value,
+        }
+    }
+
+    pub fn into_outcome(self, replayed: bool) -> notarium_core::ports::FolderWriteOutcome {
+        match self {
+            Self::Applied(committed) => notarium_core::ports::FolderWriteOutcome::Applied(
+                committed.into_committed(replayed),
+            ),
+            Self::Unchanged(value) => {
+                notarium_core::ports::FolderWriteOutcome::Unchanged { value, replayed }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedMintAndPurgeV1 {
@@ -4334,160 +4441,6 @@ pub(crate) struct StoredExternalObsReceiptV1 {
     pub vault_binding: Option<(ContentDigest, ContentDigest)>,
     #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub originating_grant: Option<notarium_core::ids::GrantId>,
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedNoteRevV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_note_target(&self.value.note) {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed note receipt does not match target note",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedNotePlacementV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_note_target(&self.value.note)
-            || !idemp.matches_explicit_placement_parent(&self.value.parent)
-        {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed note placement receipt does not match target note or parent",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedFolderRefV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        _idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if self.value.space_id != scope.space_id {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed folder ref receipt space mismatch",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedFolderRevV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if self.value.folder.space_id != scope.space_id
-            || !idemp.matches_folder_target(&self.value.folder.folder_id)
-        {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed folder revision receipt does not match target folder",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedMintAndPurgeV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_note_target(&self.old_note)
-            || !idemp.matches_mint_new_note(&self.new_note.note)
-            || self.new_note.note == self.old_note
-        {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed mint_and_purge receipt does not match source or target note",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedBoardMoveV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_note_target(&self.revision.note) {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed board move receipt does not match target note",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedRollbackV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        _idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedSchemaRevV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_schema_note(&self.value.schema_note) {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed schema receipt does not match target schema note",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredExternalObsReceiptV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_note_target(&self.value.note) {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed external observation receipt does not match target note",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

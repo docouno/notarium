@@ -24,7 +24,7 @@ use notarium_core::{
     classes::{ClassEgressFence, DocClass, ProviderCurrentContent, ProviderMessage},
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
-    model::FolderRef,
+    model::{FolderRef, NoteRef},
     ports::*,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,7 +163,7 @@ fn parse_logged_disclosure_row(
     }
     let epochs_cred = match &credential {
         Some((cred_id, cred_consent, cred_runtime)) => {
-            if notarium_core::ids::CredentialId::parse_v1(cred_id).is_err()
+            if notarium_core::ids::CredentialId::parse(cred_id).is_err()
                 || *cred_consent <= 0
                 || *cred_runtime <= 0
             {
@@ -219,6 +219,7 @@ pub(super) struct DispatchAuthority<'a> {
     pub selection: Option<&'a EmbeddingSelection>,
     pub current: &'a [ProviderCurrentContent],
     pub verified_spaces: &'a [Space],
+    pub verified_disclosed_notes: &'a BTreeMap<NoteRef, ResolvedDisclosedNote>,
     pub keeper: Option<&'a crate::service::schedules::PrecheckedKeeper>,
     pub allow_search_indexing: bool,
 }
@@ -304,6 +305,7 @@ impl ProviderService {
             selection,
             current,
             verified_spaces,
+            verified_disclosed_notes,
             keeper,
             allow_search_indexing,
         } = authority;
@@ -622,110 +624,69 @@ impl ProviderService {
                     .ok_or_else(|| invalid(ValidationReason::SourceMismatch))
             };
 
-            // Union witnesses across all distinct chat branch anchors so each
-            // unique witness is policy-checked once (`O(W_unique)`) under the
-            // Control write lock rather than `O(K * W)`.
+            // Union scopes and disclosed notes across all distinct chat branch
+            // anchors so each unique entry is policy-checked once under the
+            // Control write lock.
             let mut any_system_ability = false;
-            let mut union_notes = BTreeSet::new();
-            let mut union_note_buckets = BTreeSet::new();
-            let mut union_folders = BTreeSet::new();
-            let mut union_folder_buckets = BTreeSet::new();
-            let mut union_space_wide = BTreeSet::new();
-            let mut union_skill_spaces = BTreeSet::new();
+            let mut union_class_scopes = BTreeSet::new();
+            let mut union_folder_scopes = BTreeSet::new();
+            let mut union_disclosed_notes = BTreeSet::new();
             for scope in chat_scopes {
                 any_system_ability |= scope.system_ability;
-                union_notes.extend(scope.notes.iter());
-                union_note_buckets.extend(scope.note_buckets.iter());
-                union_folders.extend(scope.folders.iter());
-                union_folder_buckets.extend(scope.folder_buckets.iter());
-                union_space_wide.extend(scope.space_metadata.iter());
-                union_space_wide.extend(scope.space_projects.iter());
-                union_skill_spaces.extend(scope.skill_spaces.iter());
+                union_class_scopes.extend(scope.class_scopes.iter());
+                union_folder_scopes.extend(scope.folder_scopes.iter());
+                union_disclosed_notes.extend(scope.disclosed_notes.iter());
             }
             if any_system_ability {
                 ClassEgressFence::validate_system_ability(&auth, &primary_policy.policy)?;
             }
-            for witness in union_notes {
-                let space = lookup_space(&witness.reference.space_id)?;
+            for scope in union_class_scopes {
+                let space = lookup_space(&scope.space_id)?;
                 let admitted = policy_for_space(Some(space))?;
                 if space.kind != notarium_core::auth::SpaceKind::Instance
                     && admitted
                         .project_only
                         .as_ref()
-                        .is_some_and(|proj| !witness.matches_project(proj))
+                        .is_some_and(|proj| !scope.matches_project(proj))
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_note_witness(&auth, space, witness, &admitted.policy)?;
+                ClassEgressFence::validate_class_scope(&auth, space, scope, &admitted.policy)?;
             }
-            for bucket in union_note_buckets {
-                let space = lookup_space(&bucket.space_id)?;
+            for scope in union_folder_scopes {
+                let space = lookup_space(&scope.space_id)?;
                 let admitted = policy_for_space(Some(space))?;
                 if space.kind != notarium_core::auth::SpaceKind::Instance
                     && admitted
                         .project_only
                         .as_ref()
-                        .is_some_and(|proj| !bucket.matches_project(proj))
+                        .is_some_and(|proj| !scope.matches_project(proj))
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_note_bucket_witness(
+                ClassEgressFence::validate_folder_scope(&auth, space, scope, &admitted.policy)?;
+            }
+            for note_ref in union_disclosed_notes {
+                let resolved = verified_disclosed_notes
+                    .get(note_ref)
+                    .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+                let space = lookup_space(&note_ref.space_id)?;
+                let admitted = policy_for_space(Some(space))?;
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && admitted
+                        .project_only
+                        .as_ref()
+                        .is_some_and(|proj| !resolved.matches_project(&note_ref.space_id, proj))
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                ClassEgressFence::validate_disclosed_note(
                     &auth,
                     space,
-                    bucket,
+                    note_ref,
+                    resolved,
                     &admitted.policy,
                 )?;
-            }
-            for witness in union_folders {
-                let space = lookup_space(&witness.reference.space_id)?;
-                let admitted = policy_for_space(Some(space))?;
-                if space.kind != notarium_core::auth::SpaceKind::Instance
-                    && admitted
-                        .project_only
-                        .as_ref()
-                        .is_some_and(|proj| !witness.matches_project(proj))
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                ClassEgressFence::validate_folder_witness(&auth, space, witness, &admitted.policy)?;
-            }
-            for bucket in union_folder_buckets {
-                let space = lookup_space(&bucket.space_id)?;
-                let admitted = policy_for_space(Some(space))?;
-                if space.kind != notarium_core::auth::SpaceKind::Instance
-                    && admitted
-                        .project_only
-                        .as_ref()
-                        .is_some_and(|proj| !bucket.matches_project(proj))
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                ClassEgressFence::validate_folder_bucket_witness(
-                    &auth,
-                    space,
-                    bucket,
-                    &admitted.policy,
-                )?;
-            }
-            for space_id in union_space_wide {
-                let space = lookup_space(space_id)?;
-                let admitted = policy_for_space(Some(space))?;
-                if space.kind != notarium_core::auth::SpaceKind::Instance
-                    && admitted.project_only.is_some()
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                ClassEgressFence::validate_space_wide_witness(&auth, space, &admitted.policy)?;
-            }
-            for space_id in union_skill_spaces {
-                let space = lookup_space(space_id)?;
-                let admitted = policy_for_space(Some(space))?;
-                if space.kind != notarium_core::auth::SpaceKind::Instance
-                    && admitted.project_only.is_some()
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                ClassEgressFence::validate_skill_space_witness(&auth, space, &admitted.policy)?;
             }
         }
         if used.len() != metadata.len() {
@@ -782,11 +743,11 @@ impl ProviderService {
             credential: snapshot
                 .credential
                 .as_ref()
-                .map(|row| CredentialId::parse_v1(&row.id))
+                .map(|row| CredentialId::parse(&row.id))
                 .transpose()?,
             credential_version,
         };
-        selectors.extend(revocation_scope.selectors(&ProviderResourceId::parse_v1(&resource.id)?));
+        selectors.extend(revocation_scope.selectors(&ProviderResourceId::parse(&resource.id)?));
         let expires_at_ms = crate::service::sessions::credential_expiry(
             tx,
             auth.credential().ok_or(DomainError::AuthenticationFailed)?,
@@ -832,7 +793,7 @@ impl ProviderService {
         if encrypted.len() > 16 {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
-        let id = ProviderResourceId::parse_v1(&snapshot.resource.id)?;
+        let id = ProviderResourceId::parse(&snapshot.resource.id)?;
         let mut names = Vec::with_capacity(encrypted.len());
         let mut batch = Vec::with_capacity(encrypted.len() + 1);
         for (name, ciphertext) in encrypted {
@@ -847,7 +808,7 @@ impl ProviderService {
             let mut inject: CredentialInjection = parse_closed(&credential.injection)?;
             injection(&mut inject)?;
             batch.push((
-                EnvelopeAddress::credential(&CredentialId::parse_v1(&credential.id)?),
+                EnvelopeAddress::credential(&CredentialId::parse(&credential.id)?),
                 credential.secret.clone(),
             ));
             Some(inject)

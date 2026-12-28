@@ -2,7 +2,7 @@
 use super::*;
 use notarium_canonical::{
     EFFECT_CODEC_V1, EffectBodyV1, EffectEnvelopeV1,
-    changes::decode_change_event,
+    changes::{decode_change_event, decode_folder_effects},
     codec::{MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded},
     peers::{archive_import::PinnedImportPlan, verify_retained_job_payload},
 };
@@ -189,8 +189,10 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
 
     let mut events = db.prepare(
         "SELECT l.entity_type,l.entity_id,l.op_kind,l.rev_id,l.lifecycle_state,l.doc_class,
+            l.folder_effects,
             typeof(l.space_seq)<>'integer' OR typeof(l.command_first_seq)<>'integer'
-            OR typeof(l.command_last_seq)<>'integer' OR c.command_id IS NOT l.command_id
+            OR typeof(l.command_last_seq)<>'integer' OR typeof(l.folder_effects)<>'integer'
+            OR c.command_id IS NOT l.command_id
             OR c.first_seq IS NOT l.command_first_seq OR c.payload_id IS NOT l.payload_id
             OR (l.space_seq>1 AND p.command_last_seq IS NOT
                 CASE WHEN l.space_seq=l.command_first_seq THEN l.space_seq-1 ELSE l.command_last_seq END)
@@ -203,11 +205,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
     let mut rows = events.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
-        if row.get::<_, bool>(6).map_err(sql_error)? {
+        if row.get::<_, bool>(7).map_err(sql_error)? {
             return Err(invalid_history());
         }
+        let entity_type = sqlite_text(row, 0)?;
         decode_change_event(
-            sqlite_text(row, 0)?,
+            entity_type,
             sqlite_text(row, 1)?,
             sqlite_text(row, 2)?,
             sqlite_text(row, 3)?,
@@ -215,6 +218,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             sqlite_optional_text(row.get_ref(5).map_err(sql_error)?)?,
         )
         .map_err(|_| invalid_history())?;
+        decode_folder_effects(entity_type, row.get::<_, i64>(6).map_err(sql_error)?)
+            .map_err(|_| invalid_history())?;
     }
 
     // Check the reverse link and decode each referenced effect once per
@@ -300,13 +305,19 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
 
 pub(super) fn check_event(row: &[PostgresSpoolValue]) -> Result<(), PortError> {
     let row = SpoolRow(row);
+    let entity_type = row.text(const { col("change_log", "entity_type") })?;
     decode_change_event(
-        row.text(const { col("change_log", "entity_type") })?,
+        entity_type,
         row.text(const { col("change_log", "entity_id") })?,
         row.text(const { col("change_log", "op_kind") })?,
         row.text(const { col("change_log", "rev_id") })?,
         row.text(const { col("change_log", "lifecycle_state") })?,
         row.opt_text(const { col("change_log", "doc_class") })?,
+    )
+    .map_err(|_| invalid_history())?;
+    decode_folder_effects(
+        entity_type,
+        row.int(const { col("change_log", "folder_effects") })?,
     )
     .map_err(|_| invalid_history())?;
     Ok(())
@@ -545,7 +556,10 @@ mod tests {
              WITH seq(i) AS (VALUES(1),(2),(3),(4))
              INSERT INTO change_log SELECT space_id,i,history_incarnation,command_id,first_seq,last_seq,
                 CASE i WHEN 3 THEN 'folder' WHEN 4 THEN 'job' ELSE 'note' END,
-                'legacyItem01','edit','legacyRev001','active',NULL,payload_id,0 FROM change_commands
+                CASE i WHEN 3 THEN 'fld_00000000000000000000000000000001'
+                       WHEN 4 THEN 'job_00000000000000000000000000000001'
+                       ELSE 'nt_00000000000000000000000000000001' END,
+                'edit','rev_00000000000000000000000000000001','active',NULL,payload_id,0,0 FROM change_commands
                 JOIN seq ON i BETWEEN first_seq AND last_seq;",
         ).unwrap();
         let check = || sqlite(&db, &Cancellation::default());
@@ -567,6 +581,9 @@ mod tests {
             "UPDATE payload_owners SET payload_kind='command_receipt'
              WHERE note_id=(SELECT min(note_id) FROM payload_owners)",
             "DELETE FROM payload_owners WHERE note_id=(SELECT min(note_id) FROM payload_owners)",
+            "PRAGMA ignore_check_constraints = ON; UPDATE change_log SET folder_effects=1 WHERE space_seq=1; PRAGMA ignore_check_constraints = OFF",
+            "PRAGMA ignore_check_constraints = ON; UPDATE change_log SET folder_effects=8 WHERE space_seq=3; PRAGMA ignore_check_constraints = OFF",
+            "PRAGMA ignore_check_constraints = ON; UPDATE change_log SET folder_effects=-1 WHERE space_seq=3; PRAGMA ignore_check_constraints = OFF",
         ] {
             db.execute_batch("SAVEPOINT change").unwrap();
             db.execute_batch(change).unwrap();
@@ -594,18 +611,18 @@ mod tests {
 
         let db = trusted(true).unwrap();
         db.execute_batch(
-            "INSERT INTO spaces VALUES ('legacySp0001',zeroblob(16),'root','s','s','shared','owner','active',1,1,0,'{}',0,0);
+            "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',zeroblob(16),'root','s','s','shared','owner','active',1,1,0,'{}',0,0);
              INSERT INTO change_commands SELECT space_id,history_incarnation,'a',1,1,'create_job',NULL,0 FROM spaces;
-             INSERT INTO change_log SELECT space_id,1,history_incarnation,'a',1,1,'job','legacyItem01',
-               'create','legacyRev001','active',NULL,NULL,0 FROM spaces;",
+             INSERT INTO change_log SELECT space_id,1,history_incarnation,'a',1,1,'job','job_00000000000000000000000000000001',
+               'create','rev_00000000000000000000000000000001','active',NULL,NULL,0,0 FROM spaces;",
         )
         .unwrap();
         const USER: i64 = 1;
         const ENCRYPTED: i64 = 2;
         const ALL: i64 = 31;
         let valid_delegation = encode_msgpack(&json!({
-            "scope": {"space_id":"legacySp0001","incarnation":HistoryIncarnation::from_bytes([0;16])},
-            "principal":"legacyUser01","grant":"legacyGrnt01","role":"Owner",
+            "scope": {"space_id":"sp_00000000000000000000000000000001","incarnation":HistoryIncarnation::from_bytes([0;16])},
+            "principal":"principal_00000000000000000000000000000001","grant":"grant_00000000000000000000000000000001","role":"Owner",
             "credential":{"kind":"trusted_none"},"read_classes":DocClass::all(),"write_classes":[]
         }))
         .unwrap();
@@ -637,7 +654,7 @@ mod tests {
                  (space_id,job_id,job_kind,payload_msgpack,delegation_msgpack,import_plan_digest,
                   import_plan_msgpack,payload_erased_by_purge,required_classes_mask,state,
                   lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq,claim_space_epoch)
-                 VALUES ('legacySp0001','legacyItem01',?1,?2,?3,?4,?5,?6,?7,?8,1,'stale',x'C1',1,1,?9)",
+                 VALUES ('sp_00000000000000000000000000000001','job_00000000000000000000000000000001',?1,?2,?3,?4,?5,?6,?7,?8,1,'stale',x'C1',1,1,?9)",
                 params![
                     kind,
                     wire,
@@ -662,8 +679,8 @@ mod tests {
             );
             db.pragma_update(None, "query_only", false).unwrap();
             let row = [
-                Text("legacySp0001".into()),
-                Text("legacyItem01".into()),
+                Text("sp_00000000000000000000000000000001".into()),
+                Text("job_00000000000000000000000000000001".into()),
                 Text(kind.into()),
                 wire.map_or(Null, |v| Bytes(v.to_vec())),
                 delegation.map_or(Null, |v| Bytes(v.to_vec())),
@@ -722,7 +739,7 @@ mod tests {
             );
         };
         let del = Some(valid_delegation.as_slice());
-        let input = json!({"kind":"import","data":{"artifact":"legacyUpload"}});
+        let input = json!({"kind":"import","data":{"artifact":"artifact_00000000000000000000000000000001"}});
         let plain = encode_msgpack(&input).unwrap();
         let invalid_id = encode_msgpack(&json!({"kind":"import","data":{"artifact":"?"}})).unwrap();
         verify("import", false, 0, Some(&plain), del, &[], true);
@@ -879,20 +896,20 @@ mod tests {
             verify("export", false, ENCRYPTED, Some(&empty), del, &[], true);
         }
         let selected = json!({"kind":"export","data":{
-            "notes":["legacyNote01","legacyNote02","legacyNote01"], "encrypted":false
+            "notes":["nt_00000000000000000000000000000001","nt_00000000000000000000000000000002","nt_00000000000000000000000000000001"], "encrypted":false
         }});
         let wire = encode_msgpack(&selected).unwrap();
         let first = [
-            "legacySp0001",
+            "sp_00000000000000000000000000000001",
             "content_job",
-            "legacyItem01",
-            "legacyNote01",
+            "job_00000000000000000000000000000001",
+            "nt_00000000000000000000000000000001",
         ];
         let second = [
-            "legacySp0001",
+            "sp_00000000000000000000000000000001",
             "content_job",
-            "legacyItem01",
-            "legacyNote02",
+            "job_00000000000000000000000000000001",
+            "nt_00000000000000000000000000000002",
         ];
         verify(
             "export",
@@ -914,9 +931,9 @@ mod tests {
         );
         verify("export", false, USER, Some(&wire), del, &[first], false);
         for (index, wrong) in [
-            (0, "legacySp0002"),
+            (0, "sp_00000000000000000000000000000002"),
             (1, "change_payload"),
-            (2, "legacyItem02"),
+            (2, "job_00000000000000000000000000000002"),
         ] {
             let mut other = second;
             other[index] = wrong;
@@ -965,12 +982,12 @@ mod tests {
         }
         let selection = |len| {
             encode_msgpack(&LargeJob::Export {
-                notes: vec!["legacyNote01"; len],
+                notes: vec!["nt_00000000000000000000000000000001"; len],
                 encrypted: false,
             })
             .unwrap()
         };
-        let count = MAX_MSGPACK_DECODE_BYTES / 13;
+        let count = MAX_MSGPACK_DECODE_BYTES / 37;
         let large = selection(count - 10);
         assert!(large.len() <= MAX_MSGPACK_DECODE_BYTES);
         verify("export", false, USER, Some(&large), del, &[first], true);
@@ -991,14 +1008,15 @@ mod tests {
 
     #[test]
     fn spool_events_decode_the_page_fields_without_a_retained_revision() {
-        use PostgresSpoolValue::{Bytes, Null, Text};
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
 
-        let mut row = vec![Null; 12];
+        let mut row = vec![Null; 15];
         row[6] = Text("job".into());
         row[7] = Text(JobId::from_bytes([1; 16]).into());
         row[8] = Text("edit".into());
         row[9] = Text(RevisionId::from_bytes([2; 16]).into());
         row[10] = Text("active".into());
+        row[14] = Int(0);
         check_event(&row).unwrap();
         for (index, bad) in [
             (6, Text("note".into())),
@@ -1007,11 +1025,22 @@ mod tests {
             (9, Text(JobId::from_bytes([1; 16]).into())),
             (10, Null),
             (11, Bytes(b"user-doc".to_vec())),
+            (14, Int(1)),
+            (14, Int(8)),
+            (14, Int(-1)),
+            (14, Null),
         ] {
             let mut changed = row.clone();
             changed[index] = bad;
             assert!(check_event(&changed).is_err(), "column {index}");
         }
+        let mut folder_row = row.clone();
+        folder_row[6] = Text("folder".into());
+        folder_row[7] = Text(notarium_core::ids::FolderId::from_bytes([1; 16]).into());
+        folder_row[14] = Int(7);
+        check_event(&folder_row).unwrap();
+        folder_row[14] = Int(8);
+        assert!(check_event(&folder_row).is_err());
     }
 
     #[test]
@@ -1053,12 +1082,13 @@ mod tests {
                             Int(1),
                             Int(2),
                             Text("note".into()),
-                            Text("legacyNote01".into()),
+                            Text("nt_00000000000000000000000000000001".into()),
                             Text("move".into()),
-                            Text("legacyRev001".into()),
+                            Text("rev_00000000000000000000000000000001".into()),
                             Text("active".into()),
                             Null,
                             id.clone(),
+                            Int(0),
                             Int(0),
                         ],
                     )?;

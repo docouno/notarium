@@ -719,11 +719,7 @@ impl AgentRunSupervisor {
         run.context(budget.remaining())?;
         match result {
             Ok(result) => Ok(ToolReply {
-                display: crate::completion::bounded_tool_text_within(
-                    &result.content[0].text,
-                    display_budget.0,
-                    display_budget.1,
-                ),
+                display: result.bounded_display(display_budget.0, display_budget.1),
                 proposal: result.proposal().map(|draft| ToolProposal {
                     envelope: draft.envelope().to_owned(),
                     effect: draft.effect(),

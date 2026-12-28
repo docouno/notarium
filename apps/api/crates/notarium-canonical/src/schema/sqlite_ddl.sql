@@ -606,13 +606,10 @@ CREATE TABLE IF NOT EXISTS change_log (
     doc_class TEXT CHECK (doc_class IS NULL OR doc_class IN ('user-doc', 'encrypted-note', 'agent-memory', 'skill', 'profile')),
     payload_id TEXT,
     committed_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (space_id, space_seq)
+    folder_effects INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (space_id, space_seq),
+    CHECK (folder_effects BETWEEN 0 AND 7 AND (entity_type = 'folder' OR folder_effects = 0))
 );
-
-CREATE INDEX IF NOT EXISTS idx_change_log_egress_fence
-    ON change_log (space_id, space_seq)
-    WHERE (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
-       OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'));
 
 CREATE INDEX IF NOT EXISTS idx_change_log_folder_cuts
     ON change_log (space_id, history_incarnation, space_seq, command_last_seq)

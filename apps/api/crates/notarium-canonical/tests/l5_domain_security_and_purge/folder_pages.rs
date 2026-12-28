@@ -878,8 +878,8 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(renamed.value.folder, leaf_snap.reference);
-    assert_eq!(renamed.value.revision, renamed_snap.revision);
+    assert_eq!(renamed.value().folder, leaf_snap.reference);
+    assert_eq!(renamed.value().revision, renamed_snap.revision);
 
     // Replay create_note_at after its created folder was renamed still returns the original placement.
     let replayed_create = store
@@ -913,17 +913,17 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(moved_folder.value.revision, moved_folder_snap.revision);
-    assert_ne!(moved_folder.value.revision, renamed.value.revision);
+    assert_eq!(moved_folder.value().revision, moved_folder_snap.revision);
+    assert_ne!(moved_folder.value().revision, renamed.value().revision);
 
     // Replay earlier rename_folder after subsequent move_folder still returns original revision!
     let replayed_rename = store
         .rename_folder(ctx.clone(), rename_req)
         .await
         .expect("replay rename_folder");
-    assert!(!renamed.replayed);
-    assert!(replayed_rename.replayed);
-    assert_eq!(replayed_rename.value, renamed.value);
+    assert!(!renamed.replayed());
+    assert!(replayed_rename.replayed());
+    assert_eq!(replayed_rename.value(), renamed.value());
 
     // Replay move_note_to after renaming its target folder still returns original placement.
     let rename_moved_dir = store
@@ -940,7 +940,7 @@ async fn check_atomic_note_placement_and_folder_revisions(
         )
         .await
         .unwrap();
-    assert_eq!(rename_moved_dir.value.folder, moved_dir.reference);
+    assert_eq!(rename_moved_dir.value().folder, moved_dir.reference);
     let replayed_move = store
         .move_note_to(ctx.clone(), valid_move)
         .await
@@ -991,8 +991,8 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(renamed_proj.value.folder, proj_ref);
-    assert_eq!(renamed_proj.value.revision, proj_snap.revision);
+    assert_eq!(renamed_proj.value().folder, proj_ref);
+    assert_eq!(renamed_proj.value().revision, proj_snap.revision);
 
     // 4. Cover-only mutations without folder creation (`create_note`, `delete_note(Trash)`,
     //    `restore_note`, `move_note`, and `mint_and_purge`) must all emit

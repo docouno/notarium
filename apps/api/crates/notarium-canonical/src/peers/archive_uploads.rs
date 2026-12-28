@@ -120,7 +120,7 @@ impl AbandonedArchiveUpload {
         }
         Ok(Self {
             scope,
-            id: ArtifactId::parse_v1(&cursor.artifact)?,
+            id: ArtifactId::parse(&cursor.artifact)?,
             kind,
             bytes,
             namespace,

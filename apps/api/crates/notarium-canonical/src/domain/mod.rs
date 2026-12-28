@@ -9,11 +9,12 @@ use notarium_core::{
         AcceptBatch, AppendMemory, BatchResult, BoardMoveResult, BoardMutationFactsProvider,
         BoardPlannerAuthority, ChangeRead, ChangeReadResult, ChildFolders, Committed, CreateNote,
         CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, EnsureFolderPath,
-        ExternalObservation, ExternalObservationResult, FolderRevision, FolderSnapshot, GetNote,
-        Link, LinkBatch, LiveCollabInterceptor, MarkProject, MemoryAppendResult, MintAndPurge,
-        MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, MoveNoteTo, Mutation, NoteCard,
-        NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PortFuture, RenameFolder,
-        RenameNote, RenameProject, RollbackResult, SetProjectArchived, SpaceContext,
+        ExternalObservation, ExternalObservationResult, FolderRevision, FolderSnapshot,
+        FolderWriteOutcome, GetNote, Link, LinkBatch, LiveCollabInterceptor, MarkProject,
+        MemoryAppendResult, MintAndPurge, MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote,
+        MoveNoteTo, Mutation, NoteCard, NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort,
+        PortFuture, RenameFolder, RenameNote, RenameProject, RollbackResult, SetProjectArchived,
+        SpaceContext,
     },
 };
 
@@ -149,24 +150,24 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<MoveFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>> {
-        folders::write(self, ctx, request, folders::FolderChange::Move)
+    ) -> PortFuture<'_, FolderWriteOutcome> {
+        folders::write_outcome(self, ctx, request, folders::FolderChange::Move)
     }
 
     fn rename_folder(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>> {
-        folders::write(self, ctx, request, folders::FolderChange::Rename)
+    ) -> PortFuture<'_, FolderWriteOutcome> {
+        folders::write_outcome(self, ctx, request, folders::FolderChange::Rename)
     }
 
     fn rename_project(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameProject>,
-    ) -> PortFuture<'_, Committed<FolderRevision>> {
-        folders::write(self, ctx, request, folders::FolderChange::RenameProject)
+    ) -> PortFuture<'_, FolderWriteOutcome> {
+        folders::write_outcome(self, ctx, request, folders::FolderChange::RenameProject)
     }
 
     fn mark_project(
@@ -174,7 +175,7 @@ impl NoteWritePort for CanonicalStore {
         ctx: SpaceContext,
         request: Mutation<MarkProject>,
     ) -> PortFuture<'_, Committed<FolderRevision>> {
-        folders::write(self, ctx, request, folders::FolderChange::Mark)
+        folders::write_committed(self, ctx, request, folders::FolderChange::Mark)
     }
 
     fn set_project_archived(
@@ -182,7 +183,7 @@ impl NoteWritePort for CanonicalStore {
         ctx: SpaceContext,
         request: Mutation<SetProjectArchived>,
     ) -> PortFuture<'_, Committed<FolderRevision>> {
-        folders::write(self, ctx, request, folders::FolderChange::Archive)
+        folders::write_committed(self, ctx, request, folders::FolderChange::Archive)
     }
 
     fn accept_batch(

@@ -5835,13 +5835,12 @@ async fn chat_hydration_rejects_oversized_blob_before_decompression() {
     runtime.shutdown().await.unwrap();
 }
 
-async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &CanonicalStore) {
+async fn run_compaction_cas_human_and_egress_scope_suite(store: &CanonicalStore) {
     use notarium_core::{
         classes::ProviderOrigin,
         ports::{
-            AccountContext, BranchEgressScope, FolderBucketEgressWitness, MintAndPurge, MoveNote,
-            NoteBucketEgressWitness, NoteEgressWitness, ProviderEgressCatalogPort,
-            ProviderEgressRequest,
+            AccountContext, BranchEgressScope, ClassEgressScope, FolderEgressScope, MintAndPurge,
+            MoveNote, ProviderEgressCatalogPort, ProviderEgressRequest, SetProjectArchived,
         },
     };
 
@@ -6369,76 +6368,18 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
     )
     .await;
 
-    // 1. Caller-supplied `note_buckets` / `folder_buckets` in `egress_delta` MUST be rejected (`InvalidQuery`).
-    let mut forged_note_bucket = BranchEgressScope::default();
-    forged_note_bucket.insert_note_bucket(NoteBucketEgressWitness {
-        space_id: scope.space_id.clone(),
-        class: DocClass::UserDoc,
-        project: None,
-        all_space_service: false,
-        verified_incarnation: scope.incarnation,
-        verified_at_seq: SpaceSeq::new(1).unwrap(),
-    });
-    let forged_res = store
-        .append_chat(
-            agent_egress.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: egress_thread.clone(),
-                    parent: eh0.seq,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("Forged note bucket".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: Some(forged_note_bucket),
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    referenced_notes: Vec::new(),
-                    tainted: false,
-                },
-            ),
-        )
-        .await;
-    assert_validation_err(&forged_res, ValidationReason::InvalidQuery);
-
-    let mut forged_folder_bucket = BranchEgressScope::default();
-    forged_folder_bucket.insert_folder_bucket(FolderBucketEgressWitness {
-        space_id: scope.space_id.clone(),
-        project: None,
-        verified_incarnation: scope.incarnation,
-        verified_at_seq: SpaceSeq::new(1).unwrap(),
-    });
-    let forged_folder_res = store
-        .append_chat(
-            agent_egress.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: egress_thread.clone(),
-                    parent: eh0.seq,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("Forged folder bucket".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: Some(forged_folder_bucket),
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    referenced_notes: Vec::new(),
-                    tainted: false,
-                },
-            ),
-        )
-        .await;
-    assert_validation_err(&forged_folder_res, ValidationReason::InvalidQuery);
-
-    // 2. Create 65 live UserDoc notes (> MAX_EXACT_NOTE_WITNESSES_PER_BUCKET = 64).
+    // 1. Create 65 live UserDoc notes plus an unrelated note and a project folder.
     let mut created_notes = Vec::with_capacity(65);
     let mut delta_65 = BranchEgressScope::default();
+    delta_65.insert_class_scope(ClassEgressScope {
+        space_id: scope.space_id.clone(),
+        project: None,
+        class: DocClass::UserDoc,
+    });
+    delta_65.insert_folder_scope(FolderEgressScope {
+        space_id: scope.space_id.clone(),
+        project: None,
+    });
     for i in 0..65u8 {
         let note_id = NoteId::from_bytes([0x90, 0x01, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let carrier = format!("# Note {i}\nBody {i}\n");
@@ -6451,7 +6392,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                     CreateNote {
                         note: note_id.clone(),
                         parent: Some(root_folder.clone()),
-                        slug: format!("bucket-note-{i:02}"),
+                        slug: format!("scope-note-{i:02}"),
                         carrier: carrier.clone(),
                         class: DocClass::UserDoc,
                         folder_page: false,
@@ -6461,16 +6402,33 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             .await
             .unwrap()
             .value;
-        delta_65.insert_note_witness(NoteEgressWitness {
-            reference: NoteRef {
-                space_id: scope.space_id.clone(),
-                note_id: note_id.clone(),
-            },
-            class: DocClass::UserDoc,
-            project: None,
+        delta_65.insert_disclosed_note(NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: note_id.clone(),
         });
         created_notes.push((note_id, created.revision, carrier));
     }
+    let unrelated_note =
+        NoteId::from_bytes([0x90, 0x01, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    note: unrelated_note.clone(),
+                    parent: Some(root_folder.clone()),
+                    slug: "unrelated-note".into(),
+                    carrier: "# Unrelated\nBody\n".into(),
+                    class: DocClass::UserDoc,
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
     // Duplicate NoteId slots in `hydrate_cards` must preserve every slot in request order.
     {
         let cut_seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
@@ -6500,7 +6458,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         assert_eq!(c0.title, c2.title);
     }
 
-    let collapsed_entry = store
+    let recorded_entry = store
         .append_chat(
             agent_egress.clone(),
             next_mutation(
@@ -6526,13 +6484,13 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .unwrap()
         .value;
 
-    let collapsed_origin = store
+    let recorded_origin = store
         .read_chat_contents(
             ctx.clone(),
             notarium_core::ports::ChatContentRead {
                 thread: egress_thread.clone(),
-                leaf: collapsed_entry.seq,
-                entries: vec![collapsed_entry.seq],
+                leaf: recorded_entry.seq,
+                entries: vec![recorded_entry.seq],
             },
         )
         .await
@@ -6552,47 +6510,28 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         };
         store.acquire_egress(account, req, Cancellation::default())
     };
-    let assert_source_mismatch =
-        |res: Result<Box<dyn notarium_core::ports::ProviderEgressLease>, PortError>,
-         label: &str| {
-            let err = res
-                .err()
-                .unwrap_or_else(|| panic!("{label}: expected SourceMismatch, got Ok"));
-            assert!(
-                matches!(
-                    err,
-                    PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                        if diagnostic.reason == ValidationReason::SourceMismatch
-                ),
-                "{label}: expected SourceMismatch, got {err:?}"
-            );
-        };
 
-    // Untouched: acquire_egress MUST succeed and return collapsed NoteBucketEgressWitness.
-    let mut lease = check_egress(collapsed_origin.clone())
+    // Untouched: acquire_egress MUST succeed, preserve all 65 exact disclosed_notes,
+    // and populate `verified_disclosed_notes` with live `(class, project, space_ability)`.
+    let mut lease = check_egress(recorded_origin.clone())
         .await
-        .expect("untouched collapsed bucket must pass acquire_egress");
-    let collapsed_scope = lease.current()[0]
+        .expect("untouched 65 disclosed notes must pass acquire_egress");
+    let live_scope = lease.current()[0]
         .egress_scope_arc()
-        .expect("collapsed entry must carry egress_scope");
-    assert!(
-        collapsed_scope.notes.is_empty(),
-        "65 notes in one bucket must collapse exact witnesses"
-    );
-    assert_eq!(collapsed_scope.note_buckets.len(), 1);
-    assert!(
-        collapsed_scope
-            .note_buckets
-            .iter()
-            .next()
-            .unwrap()
-            .verified_at_seq
-            .get()
-            > 0
-    );
+        .expect("recorded entry must carry egress_scope");
+    assert_eq!(live_scope.disclosed_notes.len(), 65);
+    assert_eq!(lease.verified_disclosed_notes().len(), 65);
+    let n0_ref = NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id: created_notes[0].0.clone(),
+    };
+    let n0_resolved = lease.verified_disclosed_notes().get(&n0_ref).unwrap();
+    assert_eq!(n0_resolved.class, DocClass::UserDoc);
+    assert_eq!(n0_resolved.project, None);
+    assert!(!n0_resolved.space_ability);
     lease.close().await.unwrap();
 
-    // Plain note edit (`op_kind = 'edit'`): acquire_egress MUST still succeed!
+    // Ordinary edit on a disclosed note AND moving/trashing an unrelated note must NOT freeze the branch.
     let edit_note_id = created_notes[0].0.clone();
     let edit_base = created_notes[0].2.clone();
     let edit_hdr = frontmatter::analyze(&edit_base, DocClass::UserDoc).unwrap();
@@ -6622,12 +6561,42 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .unwrap()
         .value;
     created_notes[0].1 = edited.revision;
-    let mut lease_after_edit = check_egress(collapsed_origin.clone())
+    store
+        .move_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                MoveNote {
+                    note: unrelated_note.clone(),
+                    parent: Some(alt_folder.clone()),
+                    slug: "unrelated-note-moved".into(),
+                },
+            ),
+        )
         .await
-        .expect("ordinary note edit must not invalidate collapsed bucket watermark");
-    lease_after_edit.close().await.unwrap();
+        .unwrap();
+    store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                DeleteNote {
+                    note: unrelated_note,
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut lease_after_unrelated = check_egress(recorded_origin.clone())
+        .await
+        .expect("editing disclosed note and moving/trashing unrelated note must not brick branch");
+    lease_after_unrelated.close().await.unwrap();
 
-    // Move one note (`op_kind = 'move'`): acquire_egress MUST fail closed (`SourceMismatch`)!
+    // Moving a disclosed note within the same Space under a Space-wide grant remains valid,
+    // while trashing a disclosed note blocks egress (`ResourceNotFound`) until restored.
     store
         .move_note(
             ctx.clone(),
@@ -6637,122 +6606,17 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 MoveNote {
                     note: created_notes[1].0.clone(),
                     parent: Some(alt_folder.clone()),
-                    slug: "bucket-note-01-moved".into(),
+                    slug: "scope-note-01-moved".into(),
                 },
             ),
         )
         .await
         .unwrap();
-    let after_move = check_egress(collapsed_origin).await;
-    assert_source_mismatch(after_move, "after move_note");
+    let mut lease_after_move = check_egress(recorded_origin.clone())
+        .await
+        .expect("moving disclosed note within Space under Space-wide grant must stay allowed");
+    lease_after_move.close().await.unwrap();
 
-    // Fresh thread + collapse -> trash (`delete_note(Trash)`) -> `SourceMismatch`.
-    let trash_thread = sample_thread_id(0x74);
-    store
-        .create_chat(
-            ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                CreateChat {
-                    thread: trash_thread.clone(),
-                    kind: ChatThreadKind::Personal,
-                    owner: owner.clone(),
-                    project_folder: None,
-                    title: "Bucket Trash".into(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let th0 = store
-        .append_chat(
-            ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: trash_thread.clone(),
-                    parent: ThreadEntrySeq::ZERO,
-                    kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text("Read 65".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: None,
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    referenced_notes: Vec::new(),
-                    tainted: false,
-                },
-            ),
-        )
-        .await
-        .unwrap()
-        .value;
-    let mut delta_trash = BranchEgressScope::default();
-    for (nid, _, _) in &created_notes {
-        delta_trash.insert_note_witness(NoteEgressWitness {
-            reference: NoteRef {
-                space_id: scope.space_id.clone(),
-                note_id: nid.clone(),
-            },
-            class: DocClass::UserDoc,
-            project: None,
-        });
-    }
-    let run_trash = sample_run_id(0x74);
-    let agent_trash = claim_run(
-        store,
-        ctx.clone(),
-        ChatAudience::Personal,
-        &trash_thread,
-        &run_trash,
-        th0.seq,
-    )
-    .await;
-    let tm1 = store
-        .append_chat(
-            agent_trash.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: trash_thread.clone(),
-                    parent: th0.seq,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("Collapsed before trash".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: Some(delta_trash),
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    referenced_notes: Vec::new(),
-                    tainted: false,
-                },
-            ),
-        )
-        .await
-        .unwrap()
-        .value;
-    let trash_origin = store
-        .read_chat_contents(
-            ctx.clone(),
-            notarium_core::ports::ChatContentRead {
-                thread: trash_thread.clone(),
-                leaf: tm1.seq,
-                entries: vec![tm1.seq],
-            },
-        )
-        .await
-        .unwrap()[0]
-        .content
-        .origin();
-    let mut trash_lease = check_egress(trash_origin.clone())
-        .await
-        .expect("collapsed bucket before trash must pass acquire_egress");
-    trash_lease.close().await.unwrap();
     store
         .delete_note(
             ctx.clone(),
@@ -6767,13 +6631,73 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         )
         .await
         .unwrap();
-    let after_trash = check_egress(trash_origin).await;
-    assert_source_mismatch(after_trash, "after delete_note(Trash)");
+    let after_trash = check_egress(recorded_origin.clone()).await;
+    assert!(
+        matches!(
+            after_trash,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "trashing a disclosed note must fail acquire_egress with ResourceNotFound, got {:?}",
+        after_trash.err()
+    );
+    store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                DeleteNote {
+                    note: created_notes[2].0.clone(),
+                    disposition: DeleteDisposition::Restore,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut lease_after_restore = check_egress(recorded_origin.clone())
+        .await
+        .expect("restoring trashed disclosed note must re-enable acquire_egress");
+    lease_after_restore.close().await.unwrap();
 
-    // 3. Retroactive witness laundering attack:
-    //    Record 1 exact witness N0 on entry #1 -> mint_and_purge N0 ->
-    //    append entry #2 with 64 live notes (pushing total to 65 to trigger collapse).
-    //    `append_chat` MUST fail closed (`ResourceNotFound`) before collapsing N0!
+    // 2. Hard cap enforcement: exceeding MAX_DISCLOSED_NOTES fails closed with `BudgetExceeded`
+    //    and never silently widens to Space-wide.
+    let mut overflow_delta = BranchEgressScope::default();
+    for idx in 0..=(BranchEgressScope::MAX_DISCLOSED_NOTES as u16) {
+        let mut b = [0u8; 16];
+        b[0] = 0x99;
+        b[14..16].copy_from_slice(&idx.to_be_bytes());
+        overflow_delta.insert_disclosed_note(NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: NoteId::from_bytes(b),
+        });
+    }
+    let overflow_res = store
+        .append_chat(
+            agent_egress.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: egress_thread.clone(),
+                    parent: recorded_entry.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Overflow disclosed notes".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(overflow_delta),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&overflow_res, ValidationReason::BudgetExceeded);
+
+    // 3. Purging (`mint_and_purge`) a disclosed note permanently fences the branch;
+    //    subsequent appends inherit the disclosed note monotonically and cannot launder it.
     let launder_thread = sample_thread_id(0x75);
     store
         .create_chat(
@@ -6786,7 +6710,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                     kind: ChatThreadKind::Personal,
                     owner: owner.clone(),
                     project_folder: None,
-                    title: "Retroactive Launder".into(),
+                    title: "Purged Disclosed Note".into(),
                 },
             ),
         )
@@ -6802,7 +6726,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                     thread: launder_thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text("Start launder test".into()),
+                    body: ChatInputBody::Text("Start purge fence test".into()),
                     tool_calls: Vec::new(),
                     compacts_through: None,
                     egress_delta: None,
@@ -6848,13 +6772,9 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .unwrap()
         .value;
     let mut delta_victim = BranchEgressScope::default();
-    delta_victim.insert_note_witness(NoteEgressWitness {
-        reference: NoteRef {
-            space_id: scope.space_id.clone(),
-            note_id: victim_note.clone(),
-        },
-        class: DocClass::UserDoc,
-        project: None,
+    delta_victim.insert_disclosed_note(NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id: victim_note.clone(),
     });
     let lm1 = store
         .append_chat(
@@ -6881,7 +6801,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .await
         .unwrap()
         .value;
-    // Owner encrypts `victim_note` via `mint_and_purge` (purges old note).
     store
         .mint_and_purge(
             ctx.clone(),
@@ -6902,25 +6821,12 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         )
         .await
         .unwrap();
-    // Attempt to push the bucket over 64 with 64 live notes to trigger collapse and launder victim_note.
-    let mut delta_64_live = BranchEgressScope::default();
-    // Pick 64 live notes (skipping created_notes[2] which was trashed above).
-    for (nid, _, _) in created_notes
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != 2)
-        .map(|(_, v)| v)
-    {
-        delta_64_live.insert_note_witness(NoteEgressWitness {
-            reference: NoteRef {
-                space_id: scope.space_id.clone(),
-                note_id: nid.clone(),
-            },
-            class: DocClass::UserDoc,
-            project: None,
-        });
-    }
-    let launder_attempt = store
+    let mut delta_extra = BranchEgressScope::default();
+    delta_extra.insert_disclosed_note(NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id: created_notes[0].0.clone(),
+    });
+    let lm2 = store
         .append_chat(
             agent_launder.clone(),
             next_mutation(
@@ -6930,10 +6836,12 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                     thread: launder_thread.clone(),
                     parent: lm1.seq,
                     kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("Attempt collapse launder".into()),
+                    body: ChatInputBody::Text(
+                        "Subsequent append keeps victim monotonically".into(),
+                    ),
                     tool_calls: Vec::new(),
                     compacts_through: None,
-                    egress_delta: Some(delta_64_live),
+                    egress_delta: Some(delta_extra),
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -6942,13 +6850,170 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 },
             ),
         )
-        .await;
+        .await
+        .unwrap()
+        .value;
+    let lm2_origin = store
+        .read_chat_contents(
+            ctx.clone(),
+            notarium_core::ports::ChatContentRead {
+                thread: launder_thread.clone(),
+                leaf: lm2.seq,
+                entries: vec![lm2.seq],
+            },
+        )
+        .await
+        .unwrap()[0]
+        .content
+        .origin();
+    let after_purge = check_egress(lm2_origin).await;
     assert!(
         matches!(
-            launder_attempt,
+            after_purge,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "retroactive collapse of purged witness must fail closed with ResourceNotFound, got {launder_attempt:?}"
+        "purged disclosed note must remain fenced across descendant entries, got {:?}",
+        after_purge.err()
+    );
+
+    // 4. Project archive (discovery-only) vs project trash on project-scoped egress.
+    let project_folder = sample_folder_id(0x78);
+    let (_, project_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch,
+            folder_id: project_folder.clone(),
+            parent: Some(root_folder.clone()),
+            slug: "archive-test-project".into(),
+            display_name: "Archive Test Project".into(),
+            is_project: true,
+            project_slug: Some("archive-test-project".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let proj_note = NoteId::from_bytes([0x90, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    note: proj_note.clone(),
+                    parent: Some(project_folder.clone()),
+                    slug: "proj-doc".into(),
+                    carrier: "# Project Doc\nBody\n".into(),
+                    class: DocClass::UserDoc,
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut delta_proj = BranchEgressScope::default();
+    delta_proj.insert_class_scope(ClassEgressScope {
+        space_id: scope.space_id.clone(),
+        project: Some(project_folder.clone()),
+        class: DocClass::UserDoc,
+    });
+    delta_proj.insert_folder_scope(FolderEgressScope {
+        space_id: scope.space_id.clone(),
+        project: Some(project_folder.clone()),
+    });
+    delta_proj.insert_disclosed_note(NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id: proj_note,
+    });
+    let proj_entry = store
+        .append_chat(
+            agent_egress.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: egress_thread.clone(),
+                    parent: recorded_entry.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Project scoped egress".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(delta_proj),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let proj_origin = store
+        .read_chat_contents(
+            ctx.clone(),
+            notarium_core::ports::ChatContentRead {
+                thread: egress_thread.clone(),
+                leaf: proj_entry.seq,
+                entries: vec![proj_entry.seq],
+            },
+        )
+        .await
+        .unwrap()[0]
+        .content
+        .origin();
+    let mgmt_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x79; 16]),
+            ctx.auth().spaces().clone(),
+            true,
+        )
+        .with_human_management(true),
+    );
+    let mgmt_ctx = SpaceContext::new(mgmt_auth, scope.clone(), make_budget()).unwrap();
+    let mut archive_mut = next_mutation(
+        &scope,
+        &owner,
+        SetProjectArchived {
+            folder: project_folder.clone(),
+            archived: true,
+        },
+    );
+    archive_mut.preconditions.revision = Some(project_rev);
+    let archived_rev = store
+        .set_project_archived(mgmt_ctx, archive_mut)
+        .await
+        .unwrap()
+        .value
+        .revision;
+    let mut lease_archived = check_egress(proj_origin.clone())
+        .await
+        .expect("archived project remains Active (discovery-only) so egress stays allowed");
+    lease_archived.close().await.unwrap();
+
+    store
+        .set_folder_lifecycle(
+            &scope,
+            active_epoch,
+            &project_folder,
+            &archived_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            &owner,
+            None,
+        )
+        .await
+        .unwrap();
+    let after_project_trash = check_egress(proj_origin).await;
+    assert!(
+        matches!(
+            after_project_trash,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "trashing a referenced project must fail acquire_egress with ResourceNotFound, got {:?}",
+        after_project_trash.err()
     );
 
     store
@@ -6963,293 +7028,10 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .unwrap();
     store
         .finish_run_if_queue_empty(
-            agent_trash,
-            ChatRunRequest {
-                thread: trash_thread,
-                expected_run: run_trash,
-            },
-        )
-        .await
-        .unwrap();
-    store
-        .finish_run_if_queue_empty(
             agent_egress,
             ChatRunRequest {
                 thread: egress_thread,
                 expected_run: run_egress,
-            },
-        )
-        .await
-        .unwrap();
-
-    // 4. Foreign-Space collapsed bucket binds `verified_incarnation`: restoring the
-    //    foreign Space to a new incarnation (even at the same `SpaceSeq` with zero
-    //    post-watermark structural ops) MUST invalidate both `acquire_egress` and
-    //    subsequent `contains_all` bucket-covered appends (`SourceMismatch`).
-    use notarium_core::ports::BackupParticipantPort;
-    let foreign_scope = HistoryScope {
-        space_id: sample_space_id(0x75),
-        incarnation: sample_incarnation(0x75),
-    };
-    let foreign_root = sample_folder_id(0x75);
-    store
-        .create_space(CreateSpaceSpec {
-            space_id: foreign_scope.space_id.clone(),
-            incarnation: foreign_scope.incarnation,
-            root_folder_id: foreign_root.clone(),
-            slug: "foreign-bucket".into(),
-            kind: SpaceKind::Shared,
-            owner: owner.clone(),
-            active_epoch,
-            initial_last_seq: SpaceSeq::ZERO,
-            created_at: None,
-        })
-        .await
-        .unwrap();
-    let both_auth = {
-        let mut grants = BTreeMap::new();
-        for sp in [&scope.space_id, &foreign_scope.space_id] {
-            grants.insert(
-                sp.clone(),
-                SpaceGrant {
-                    role: SpaceRole::Owner,
-                    read_classes: DocClass::all(),
-                    write_classes: DocClass::all(),
-                    project_root: None,
-                },
-            );
-        }
-        EngineAuthContext::for_human(VerifiedHuman::attest(
-            owner.clone(),
-            GrantId::from_bytes([0x75; 16]),
-            grants,
-            true,
-        ))
-    };
-    let foreign_ctx =
-        SpaceContext::new(both_auth.clone(), foreign_scope.clone(), make_budget()).unwrap();
-    let mut foreign_notes = Vec::new();
-    for idx in 0..(BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 1) {
-        let mut b = [0u8; 16];
-        b[0] = 0x95;
-        b[14..16].copy_from_slice(&(idx as u16).to_be_bytes());
-        let note_id = NoteId::from_bytes(b);
-        store
-            .create_note(
-                foreign_ctx.clone(),
-                next_mutation(
-                    &foreign_scope,
-                    &owner,
-                    CreateNote {
-                        note: note_id.clone(),
-                        class: DocClass::UserDoc,
-                        parent: Some(foreign_root.clone()),
-                        slug: format!("f-note-{idx:03}"),
-                        carrier: format!("# Foreign {idx}\n\nbody\n"),
-                        folder_page: false,
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        foreign_notes.push(note_id);
-    }
-    let inc_thread = sample_thread_id(0x76);
-    let both_primary_ctx =
-        SpaceContext::new(both_auth.clone(), scope.clone(), make_budget()).unwrap();
-    store
-        .create_chat(
-            both_primary_ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                CreateChat {
-                    thread: inc_thread.clone(),
-                    kind: ChatThreadKind::Personal,
-                    owner: owner.clone(),
-                    project_folder: None,
-                    title: "Bucket Incarnation".into(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let ih0 = store
-        .append_chat(
-            both_primary_ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: inc_thread.clone(),
-                    parent: ThreadEntrySeq::ZERO,
-                    kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text("Read foreign notes".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: None,
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    referenced_notes: Vec::new(),
-                    tainted: false,
-                },
-            ),
-        )
-        .await
-        .unwrap()
-        .value;
-    let run_inc = sample_run_id(0x76);
-    let agent_inc = claim_run(
-        store,
-        both_primary_ctx.clone(),
-        ChatAudience::Personal,
-        &inc_thread,
-        &run_inc,
-        ih0.seq,
-    )
-    .await;
-    let mut foreign_delta = BranchEgressScope::default();
-    for nid in &foreign_notes {
-        foreign_delta.insert_note_witness(NoteEgressWitness {
-            reference: NoteRef {
-                space_id: foreign_scope.space_id.clone(),
-                note_id: nid.clone(),
-            },
-            class: DocClass::UserDoc,
-            project: None,
-        });
-    }
-    let collapsed_foreign = store
-        .append_chat(
-            agent_inc.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: inc_thread.clone(),
-                    parent: ih0.seq,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("Collapsed foreign bucket".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: Some(foreign_delta),
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    referenced_notes: Vec::new(),
-                    tainted: true,
-                },
-            ),
-        )
-        .await
-        .unwrap()
-        .value;
-    let foreign_origin = store
-        .read_chat_contents(
-            both_primary_ctx.clone(),
-            notarium_core::ports::ChatContentRead {
-                thread: inc_thread.clone(),
-                leaf: collapsed_foreign.seq,
-                entries: vec![collapsed_foreign.seq],
-            },
-        )
-        .await
-        .unwrap()[0]
-        .content
-        .origin();
-    let check_foreign_egress = |origin: ProviderOrigin| {
-        let account = AccountContext::new(both_auth.clone(), make_budget());
-        let req = ProviderEgressRequest {
-            origins: vec![origin],
-            primary: scope.clone(),
-            project: None,
-            extra_spaces: BTreeSet::from([foreign_scope.space_id.clone()]),
-            project_folders: BTreeSet::new(),
-            approved_abilities: None,
-        };
-        store.acquire_egress(account, req, Cancellation::default())
-    };
-    let mut lease_ok = check_foreign_egress(foreign_origin.clone())
-        .await
-        .expect("foreign collapsed bucket must pass before restore");
-    let foreign_bucket = lease_ok.current()[0]
-        .egress_scope_arc()
-        .unwrap()
-        .note_buckets
-        .iter()
-        .next()
-        .unwrap()
-        .clone();
-    assert_eq!(
-        foreign_bucket.verified_incarnation,
-        foreign_scope.incarnation
-    );
-    lease_ok.close().await.unwrap();
-
-    // Restore foreign Space with a new HistoryIncarnation at the exact same SpaceSeq.
-    let foreign_head = store
-        .read_space(&foreign_scope.space_id)
-        .await
-        .unwrap()
-        .last_seq;
-    store
-        .restore_cursors(
-            support::maintenance_ctx(ServicePurpose::Restore),
-            vec![ChangeCursor {
-                scope: HistoryScope {
-                    space_id: foreign_scope.space_id.clone(),
-                    incarnation: sample_incarnation(0x77),
-                },
-                after: foreign_head,
-            }],
-        )
-        .await
-        .unwrap();
-    let after_restore = check_foreign_egress(foreign_origin).await;
-    assert_source_mismatch(after_restore, "after foreign Space incarnation restore");
-
-    // Even a subsequent bucket-covered append (`contains_all` fast path) MUST fail closed.
-    let mut covered_delta = BranchEgressScope::default();
-    covered_delta.insert_note_witness(NoteEgressWitness {
-        reference: NoteRef {
-            space_id: foreign_scope.space_id.clone(),
-            note_id: foreign_notes[0].clone(),
-        },
-        class: DocClass::UserDoc,
-        project: None,
-    });
-    let append_after_restore = store
-        .append_chat(
-            agent_inc.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: inc_thread.clone(),
-                    parent: collapsed_foreign.seq,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("Covered append after restore".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: Some(covered_delta),
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    referenced_notes: Vec::new(),
-                    tainted: true,
-                },
-            ),
-        )
-        .await;
-    assert_validation_err(&append_after_restore, ValidationReason::SourceMismatch);
-
-    store
-        .finish_run_if_queue_empty(
-            agent_inc,
-            ChatRunRequest {
-                thread: inc_thread,
-                expected_run: run_inc,
             },
         )
         .await
@@ -7845,7 +7627,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
 }
 
 #[tokio::test]
-async fn sqlite_compaction_cas_human_and_egress_bucket_collapse_fail_closed() {
+async fn sqlite_compaction_cas_human_and_egress_scope_fail_closed() {
     let root = TempDataRoot::new("l7_compaction_egress_sqlite");
     let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
         sample_installation_id(0x71),
@@ -7853,19 +7635,19 @@ async fn sqlite_compaction_cas_human_and_egress_bucket_collapse_fail_closed() {
     ))
     .await
     .unwrap();
-    run_compaction_cas_human_and_egress_bucket_collapse_suite(&store).await;
+    run_compaction_cas_human_and_egress_scope_suite(&store).await;
     runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn postgres_compaction_cas_human_and_egress_bucket_collapse_fail_closed() {
+async fn postgres_compaction_cas_human_and_egress_scope_fail_closed() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
     let cfg = fixtures
         .open_pg_s3_config(sample_installation_id(0x72), &schema)
         .await;
     let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
-    run_compaction_cas_human_and_egress_bucket_collapse_suite(&store).await;
+    run_compaction_cas_human_and_egress_scope_suite(&store).await;
     runtime.shutdown().await.unwrap();
 }
 

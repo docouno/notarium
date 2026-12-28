@@ -968,7 +968,8 @@ async fn execute_unified_rollback_tx(
 
     verify_no_active_non_eligible_collisions_batch_tx(
         tx,
-        &scope_cl.space_id,
+        &item_ctx.space,
+        &auth,
         &planned_collision_checks,
         &eligible_all_ids,
     )
@@ -1184,6 +1185,7 @@ async fn execute_unified_rollback_tx(
             rev_id: trev.clone(),
             lifecycle: Lifecycle::Trashed,
             doc_class: Some(metadata.doc_class),
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         });
         trashed_out.push(NoteRevision {
             note: nid.clone(),
@@ -1309,6 +1311,7 @@ async fn execute_unified_rollback_tx(
             rev_id: rrev.clone(),
             lifecycle: pre_meta.lifecycle,
             doc_class: Some(pre_meta.doc_class),
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         });
         restored_out.push(NoteRevision {
             note: nid.clone(),
@@ -1480,6 +1483,7 @@ async fn execute_unified_rollback_tx(
             rev_id: new_run_rev,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         });
     }
 
@@ -1517,6 +1521,7 @@ async fn execute_unified_rollback_tx(
         receipt_sanitized_blob: sanitized,
         receipt_owner_note_ids: wire.receipt_owners(owner_vec),
         response_bytes: resp_bytes,
+        receipt_only: false,
     })
 }
 
@@ -2288,15 +2293,27 @@ const ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE: &str =
        AND nh.slug_fold = json_extract(k.value, '$[1]')
        AND nh.lifecycle_state = 'active'";
 
+const ROLLBACK_ACTIVE_FOLDER_COLLISION_CHECK_SQLITE: &str =
+    "SELECT fh.parent_folder_id, fh.slug_fold, fh.folder_id, fh.is_project
+     FROM json_each(?) AS k
+     CROSS JOIN folder_heads fh
+     WHERE fh.space_id = ?
+       AND fh.parent_folder_id = json_extract(k.value, '$[0]')
+       AND fh.slug_fold = json_extract(k.value, '$[1]')
+       AND fh.lifecycle_state = 'active'
+       AND fh.is_root = 0";
+
 async fn verify_no_active_non_eligible_collisions_batch_tx(
     tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
+    space: &notarium_core::auth::Space,
+    auth: &notarium_core::auth::EngineAuthContext,
     checks: &[(FolderId, String, String, bool)],
     eligible_notes: &BTreeSet<NoteId>,
 ) -> Result<(), PortError> {
     if checks.is_empty() {
         return Ok(());
     }
+    let space_id = &space.id;
     let mut unique_pairs: Vec<(&str, &str)> = checks
         .iter()
         .map(|(f, sf, _, _)| (f.as_str(), sf.as_str()))
@@ -2368,9 +2385,96 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
         }
     }
 
+    let folder_pairs: Vec<(&str, String)> = unique_pairs
+        .iter()
+        .map(|(p, s)| (*p, format!("{s}.md")))
+        .collect();
+    let folder_rows: Vec<(String, String, String, bool)> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let pairs_json = serde_json::to_string(&folder_pairs).map_err(|err| {
+                internal_not_committed("sqlite_rb_folder_pairs_json", err.to_string())
+            })?;
+            let fetched = sqlx::query(ROLLBACK_ACTIVE_FOLDER_COLLISION_CHECK_SQLITE)
+                .bind(&pairs_json)
+                .bind(space_id.as_str())
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_rb_folder_check_batch", err.to_string())
+                })?;
+            fetched
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.get("parent_folder_id"),
+                        r.get("slug_fold"),
+                        r.get("folder_id"),
+                        r.get::<i64, _>("is_project") != 0,
+                    )
+                })
+                .collect()
+        }
+        BackendConn::Postgres(conn) => {
+            let parents: Vec<&str> = folder_pairs.iter().map(|(p, _)| *p).collect();
+            let slugs: Vec<&str> = folder_pairs.iter().map(|(_, s)| s.as_str()).collect();
+            let fetched = sqlx::query(
+                "SELECT fh.parent_folder_id, fh.slug_fold, fh.folder_id, fh.is_project
+                 FROM UNNEST($2::TEXT[], $3::TEXT[]) AS k(pf, sf)
+                 JOIN folder_heads fh
+                   ON fh.space_id = $1
+                  AND fh.parent_folder_id = k.pf
+                  AND fh.slug_fold = k.sf
+                  AND fh.lifecycle_state = 'active'
+                  AND fh.is_root = 0",
+            )
+            .bind(space_id.as_str())
+            .bind(&parents)
+            .bind(&slugs)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_rb_folder_check_batch", err))?;
+            fetched
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.get("parent_folder_id"),
+                        r.get("slug_fold"),
+                        r.get("folder_id"),
+                        r.get::<i32, _>("is_project") != 0,
+                    )
+                })
+                .collect()
+        }
+    };
+    let mut folder_occupants: HashMap<(String, String), (FolderId, bool)> = HashMap::new();
+    for (p_raw, sf, fid_raw, is_project) in folder_rows {
+        let fid = FolderId::parse(&fid_raw)
+            .map_err(|_| internal_not_committed("corrupt_collision_fid", "invalid FolderId"))?;
+        folder_occupants.insert((p_raw, sf), (fid, is_project));
+    }
+
     for (parent_id, slug_fold, slug, is_root_child) in checks {
         if non_eligible_occupants.contains_key(&(parent_id.as_str().to_owned(), slug_fold.clone()))
         {
+            return Err(DomainError::PathConflict {
+                target: PathTarget {
+                    space_id: space_id.clone(),
+                    parent: if *is_root_child {
+                        None
+                    } else {
+                        Some(parent_id.clone())
+                    },
+                    component: slug.clone(),
+                },
+            }
+            .into());
+        }
+        if let Some((sibling, is_project)) =
+            folder_occupants.get(&(parent_id.as_str().to_owned(), format!("{slug_fold}.md")))
+        {
+            if *is_project && auth.can_view_folder(space, Some(sibling)).is_err() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             return Err(DomainError::PathConflict {
                 target: PathTarget {
                     space_id: space_id.clone(),

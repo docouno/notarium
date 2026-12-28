@@ -524,12 +524,14 @@ fn queued_owner_write(space: &SpaceRecord) -> PreparedWriteIntent {
                         rev_id: notarium_canonical::codec::new_revision_id()?,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: None,
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: Vec::new(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: CanonicalStore::encode_command_outcome(&seq.get())?,
+                    receipt_only: false,
                 })
             })
         }),

@@ -896,20 +896,6 @@ impl StoredCollabSessionV1 {
     }
 }
 
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCollabSessionV1 {
-    fn verify_replayed(
-        &self,
-        _scope: &HistoryScope,
-        _canonical_seq: SpaceSeq,
-        _idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        Err(internal_not_committed(
-            "unexpected_replayed_receipt",
-            "non-idempotent collab settlement cannot replay a stored receipt",
-        ))
-    }
-}
-
 async fn write_collab_checkpoint_state_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceId,
@@ -1974,12 +1960,14 @@ async fn settle_and_update_collab_session(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![note],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),

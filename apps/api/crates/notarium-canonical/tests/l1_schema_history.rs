@@ -2952,7 +2952,7 @@ async fn oversized_project_rename_preserves_revision_and_command_key() {
         .rename_project(ctx, rename("Renamed".into()))
         .await
         .unwrap();
-    assert!(!saved.replayed);
+    assert!(!saved.replayed());
     runtime.shutdown().await.unwrap();
 }
 

@@ -548,9 +548,7 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
     //    (with a valid v1 RequestId), missing/wrong schema version, or legacy selector ID
     //    must fail closed and increment listener_failures.
     let valid_v1_event_id = RequestId::from_bytes([0x01; 16]).to_string();
-    let legacy_cred_selector = RevocationSelector::Credential(
-        notarium_core::ids::CredentialId::parse("abcdefghijkl").unwrap(),
-    );
+    let legacy_cred_selector = serde_json::json!({ "Credential": "abcdefghijkl" });
     for (label, payload) in [
         (
             "legacy 12-char NOTIFY",
@@ -648,46 +646,14 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
 
     // 1b. Positive control: valid v1 CredentialId with `credential_removed`
     //     must be accepted and cancel a registered listener without incrementing
-    //     `listener_failures`, while direct `register_sync`/`revoke` on a legacy
-    //     CredentialId must fail closed with `InvalidId`.
+    //     `listener_failures`, while deserializing a legacy CredentialId selector
+    //     fails closed at the type boundary.
     {
+        assert!(serde_json::from_value::<RevocationSelector>(legacy_cred_selector).is_err());
         let valid_cred_selector = RevocationSelector::Credential(
             notarium_core::ids::CredentialId::from_bytes([0x42; 16]),
         );
         let secondary = CancellationRegistry::new();
-        let legacy_reg_err = secondary.register_sync(
-            &maintenance_ctx(88),
-            vec![VersionedSelector {
-                selector: legacy_cred_selector.clone(),
-                observed_version: 0,
-            }],
-            Cancellation::default(),
-        );
-        assert!(
-            matches!(
-                legacy_reg_err,
-                Err(PortError::Domain(notarium_core::DomainError::ValidationFailed { ref diagnostic }))
-                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
-            ),
-            "register_sync must reject legacy CredentialId with InvalidId"
-        );
-        let legacy_rev_err = secondary
-            .revoke(
-                maintenance_ctx(89),
-                legacy_cred_selector.clone(),
-                1,
-                notarium_core::ports::RevocationReason::CredentialRemoved,
-            )
-            .await
-            .expect_err("revoke must reject legacy CredentialId with InvalidId");
-        assert!(
-            matches!(
-                legacy_rev_err,
-                PortError::Domain(notarium_core::DomainError::ValidationFailed { ref diagnostic })
-                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
-            ),
-            "expected InvalidId on legacy revoke, got {legacy_rev_err:?}"
-        );
 
         let cred_cancel = Cancellation::default();
         let _cred_lease = secondary

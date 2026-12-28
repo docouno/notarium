@@ -215,7 +215,7 @@ async fn check_room(store: &CanonicalStore, hub: &CollabHub, owner: &SpaceContex
                 )
                 .await
                 .unwrap();
-            moved_revision = Some(moved.value.revision);
+            moved_revision = Some(moved.into_value().revision);
             release.send(()).unwrap();
         }
 

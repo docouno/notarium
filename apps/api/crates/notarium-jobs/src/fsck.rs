@@ -256,9 +256,6 @@ fn verify_archive_inner(
     if manifest.version != 1 {
         return Err(invalid(ValidationReason::UnsupportedContainer));
     }
-    if !manifest.installation.is_v1() {
-        return Err(invalid(ValidationReason::InvalidId));
-    }
     drop(manifest_file);
     drop(zip);
     let spans: [EntrySpan; 5] = spans

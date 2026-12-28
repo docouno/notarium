@@ -823,7 +823,7 @@ async fn check_move_history(
     let seeded = |reader: SpaceContext| {
         let request = ChangeRead::Seed {
             scope: ctx.scope().clone(),
-            cutoff: Some(movement.receipt.seq()),
+            cutoff: Some(movement.receipt().unwrap().seq()),
             limit: PageLimit::new(200).unwrap(),
         };
         let id = note.clone();
@@ -838,7 +838,7 @@ async fn check_move_history(
                 .map(|row| row.document.revision().clone())
         }
     };
-    let seq = movement.receipt.seq();
+    let seq = movement.receipt().unwrap().seq();
     let snapshot = SnapshotCut {
         scope: ctx.scope().clone(),
         generation: ProjectionGeneration::new(1).unwrap(),

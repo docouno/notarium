@@ -823,7 +823,7 @@ pub(super) async fn display_names(
         assert_eq!(current.name, name);
         assert_eq!(current.path, before.path);
         assert_eq!(current.project_slug, before.project_slug);
-        assert_eq!(current.revision, committed.value.revision);
+        assert_eq!(current.revision, committed.value().revision);
         let listed = control
             .list_projects(
                 account(ctx),

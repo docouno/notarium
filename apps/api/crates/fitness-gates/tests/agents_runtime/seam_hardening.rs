@@ -11094,13 +11094,13 @@ async fn schedule_provider_replay_shared_chat_and_post_trash_seams(
         "seam-p2",
     )
     .await;
-    let uppercase_project_id = FolderId::parse("ZZ0000000006").unwrap();
-    let _uppercase_project = create_project_folder(
+    let earliest_project_id = FolderId::from_bytes([0x00; 16]);
+    let _earliest_project = create_project_folder(
         fixture,
         &s1.history,
         &actor,
-        uppercase_project_id.clone(),
-        "seam-uppercase-id",
+        earliest_project_id.clone(),
+        "seam-earliest-id",
     )
     .await;
     let s2_p1 = create_project_folder(
@@ -11152,8 +11152,8 @@ async fn schedule_provider_replay_shared_chat_and_post_trash_seams(
     }
     assert_eq!(
         proj_ids.first(),
-        Some(&uppercase_project_id),
-        "uppercase project ID must sort first in bytewise order: {proj_ids:?}"
+        Some(&earliest_project_id),
+        "lowest project ID must sort first in bytewise order: {proj_ids:?}"
     );
     assert!(proj_ids.contains(&s1_p1.folder_id) && proj_ids.contains(&s1_p2.folder_id));
 
@@ -18158,7 +18158,7 @@ async fn oracle_and_link_many_seams(
                 identity: identity(fixture, owner, 91).await,
                 input: StartEpisode {
                     selector: EpisodeSelector::New {
-                        requested: EpisodeId::parse("ses_ForHint00001").unwrap(),
+                        requested: EpisodeId::from_bytes([0xbf; 16]),
                         name: Some("foreign-hint-taint-ep".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
@@ -18892,7 +18892,7 @@ async fn foreign_oracle_and_management_seams(
                 identity: identity(fixture, owner, 93).await,
                 input: StartEpisode {
                     selector: EpisodeSelector::New {
-                        requested: EpisodeId::parse("ses_GetAbHint001").unwrap(),
+                        requested: EpisodeId::from_bytes([0xc0; 16]),
                         name: Some("foreign-hint-ep".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
@@ -24165,11 +24165,11 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
         assert!(
             link_res
                 .egress
-                .notes
+                .class_scopes
                 .iter()
-                .any(|witness| witness.reference.note_id == *target_note),
-            "MCP link must record target note witness, got {:?}",
-            link_res.egress.notes
+                .any(|scope| scope.space_id == pers_sc.scope().space_id),
+            "MCP link must record class scope for linked Space, got {:?}",
+            link_res.egress
         );
         let body = fixture
             .canonical
@@ -24217,19 +24217,20 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
     assert!(
         del_res
             .egress
-            .folders
-            .iter()
-            .any(|witness| witness.reference.folder_id == pers_proj_1),
-        "InAppProvider delete_note must record parent folder witness, got {:?}",
-        del_res.egress.folders
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: pers_sc.scope().space_id.clone(),
+                project: Some(pers_proj_1.clone()),
+            }),
+        "InAppProvider delete_note must record project folder scope, got {:?}",
+        del_res.egress.folder_scopes
     );
     assert!(
-        !del_res
-            .egress
-            .notes
-            .iter()
-            .any(|witness| witness.reference.note_id == p1_trash_note),
-        "InAppProvider delete_note must not record trashed Note witness that breaks Turn 2"
+        !del_res.egress.disclosed_notes.contains(&NoteRef {
+            space_id: pers_sc.scope().space_id.clone(),
+            note_id: p1_trash_note.clone(),
+        }),
+        "InAppProvider delete_note must not record trashed Note in disclosed_notes"
     );
 
     // 4c. Cross-Space non-EditNote proposals (`delete_note`, `move_note`, `create_note`) record
@@ -25487,14 +25488,17 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
             .map_or(0, std::vec::Vec::len)
     );
     assert_eq!(
-        in_app_projects_res.egress.space_projects,
-        std::collections::BTreeSet::from([scope.space_id.clone()]),
-        "Space-wide get_my_projects must fold 260+ projects into 1 space_projects witness"
+        in_app_projects_res.egress.folder_scopes,
+        std::collections::BTreeSet::from([notarium_core::ports::FolderEgressScope {
+            space_id: scope.space_id.clone(),
+            project: None,
+        }]),
+        "Space-wide get_my_projects must fold 260+ projects into 1 Space-wide folder_scopes entry"
     );
     assert!(
-        in_app_projects_res.egress.folders.is_empty(),
-        "Space-wide get_my_projects must not enumerate individual folder witnesses, got {:?}",
-        in_app_projects_res.egress.folders
+        in_app_projects_res.egress.disclosed_notes.is_empty(),
+        "Space-wide get_my_projects must not enumerate individual disclosed_notes, got {:?}",
+        in_app_projects_res.egress.disclosed_notes
     );
     let space_projects_disclosure = fixture
         .canonical

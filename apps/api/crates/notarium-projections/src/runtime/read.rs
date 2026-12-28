@@ -2364,35 +2364,99 @@ pub(super) async fn recorded_bitmap(
     // An edit after a folder move makes the projected revision historical.
     // Filter before counting, paging or deriving edges. Carry the original
     // assignment into cards for subsequent authorization by a narrower reader.
-    let changed = {
-        let revisions = permit
-            .revisions_since(cut.cut.projected_seq)
-            .ok_or_else(stale)?;
-        if bitmap.cardinality() < revisions.len() as u64 {
-            // A link page can be much smaller than the pending journal.
+    let deadline = tokio::time::Instant::now() + ctx.budget.remaining;
+    let remaining_projection_ctx = |engine: &ProjectionEngine, ctx: &SpaceContext| {
+        let mut projection = engine.projection_context_for(ctx);
+        projection.budget.remaining =
+            deadline.saturating_duration_since(tokio::time::Instant::now());
+        projection
+    };
+    let mut live = Some(permit);
+    let fast_changed = {
+        let permit = live.as_ref().expect("live permit held");
+        if let Some(revisions) = permit.revisions_since(cut.cut.projected_seq) {
+            if bitmap.cardinality() < revisions.len() as u64 {
+                // A link page can be much smaller than the pending journal.
+                let mut changed = BTreeSet::new();
+                for dense in bitmap.iter() {
+                    let note = index.note_id(index.dense(dense))?;
+                    if !permit.revision_unchanged_since(&note, cut.cut.projected_seq) {
+                        changed.insert(note);
+                    }
+                }
+                Some(changed)
+            } else {
+                Some(
+                    revisions
+                        .filter(|note| index.dense_id(note).is_some_and(|id| bitmap.contains(id)))
+                        .cloned()
+                        .collect::<BTreeSet<_>>(),
+                )
+            }
+        } else if bitmap.cardinality() <= 200 {
+            // Bounded direct check avoids scanning change_log for small cuts.
             let mut changed = BTreeSet::new();
             for dense in bitmap.iter() {
-                let note = index.note_id(index.dense(dense))?;
-                if !permit.revision_unchanged_since(&note, cut.cut.projected_seq) {
-                    changed.insert(note);
+                changed.insert(index.note_id(index.dense(dense))?);
+            }
+            Some(changed)
+        } else {
+            None
+        }
+    };
+    let changed = match fast_changed {
+        Some(changed) => changed,
+        None => {
+            drop(live.take());
+            let mut changed = BTreeSet::new();
+            let mut after = cut.cut.projected_seq;
+            loop {
+                if ctx.budget.cancellation.is_cancelled() {
+                    return Err(cancelled_not_committed(
+                        "recorded_bitmap",
+                        "caller cancelled",
+                    ));
                 }
+                let projection = remaining_projection_ctx(engine, ctx);
+                if projection.budget.remaining.is_zero() {
+                    return Err(deadline_not_committed(
+                        "recorded_bitmap",
+                        "caller deadline exhausted",
+                    ));
+                }
+                let (page, next) = engine
+                    .canonical
+                    .read_projection_superseded_notes_page(
+                        &projection,
+                        ctx.scope(),
+                        cut.cut.projected_seq,
+                        head,
+                        after,
+                        4_096,
+                    )
+                    .await?;
+                for note in page {
+                    if index.dense_id(&note).is_some_and(|id| bitmap.contains(id)) {
+                        changed.insert(note);
+                    }
+                }
+                let Some(next_seq) = next else {
+                    break;
+                };
+                after = next_seq;
             }
             changed
-        } else {
-            revisions
-                .filter(|note| index.dense_id(note).is_some_and(|id| bitmap.contains(id)))
-                .cloned()
-                .collect::<BTreeSet<_>>()
         }
     };
     if !changed.is_empty() {
-        drop(permit);
+        drop(live.take());
         // Canonical storage bounds history walks within each request.
         for ids in changed.into_iter().collect::<Vec<_>>().chunks(200) {
+            let projection = remaining_projection_ctx(engine, ctx);
             let rows = engine
                 .canonical
                 .read_projection_revision_origins(
-                    &engine.projection_context_for(ctx),
+                    &projection,
                     ctx.scope(),
                     cut.cut.projected_seq,
                     ids.to_vec(),
@@ -2407,8 +2471,11 @@ pub(super) async fn recorded_bitmap(
                 origins.insert(revision, origin);
             }
         }
-        permit = next_visibility_batch(cut, ctx, head).await?;
     }
+    let permit = match live {
+        Some(permit) => permit,
+        None => next_visibility_batch(cut, ctx, head).await?,
+    };
     Ok((bitmap, permit, origins))
 }
 

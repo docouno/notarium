@@ -25,7 +25,7 @@ use notarium_core::{
     ports::{control::*, *},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -442,23 +442,20 @@ impl ProviderService {
                 }
                 if let Some(scope) = part.egress_scope_arc()
                     && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
-                    && scope.space_metadata.len() <= MAX_PROVIDER_SOURCE_SPACES
-                    && scope.space_projects.len() <= MAX_PROVIDER_SOURCE_SPACES
-                    && scope.skill_spaces.len() <= MAX_PROVIDER_SOURCE_SPACES
                 {
-                    let count = scope.witness_count();
-                    if count > BranchEgressScope::MAX_WITNESSES {
+                    const MAX_SCAN_ENTRIES: usize = (BranchEgressScope::MAX_CLASS_SCOPES
+                        + BranchEgressScope::MAX_FOLDER_SCOPES
+                        + BranchEgressScope::MAX_DISCLOSED_NOTES)
+                        * 4;
+                    if scope.validate().is_err() {
                         continue;
                     }
-                    let scan_cost = count
-                        .saturating_add(scope.space_metadata.len())
-                        .saturating_add(scope.space_projects.len())
-                        .saturating_add(scope.skill_spaces.len());
-                    let Some(next_total) = scanned_witnesses.checked_add(scan_cost) else {
+                    let Some(next_total) = scanned_witnesses.checked_add(scope.entry_count())
+                    else {
                         fallback_all = true;
                         break;
                     };
-                    if next_total > BranchEgressScope::MAX_WITNESSES * 8 {
+                    if next_total > MAX_SCAN_ENTRIES {
                         fallback_all = true;
                         break;
                     }
@@ -559,7 +556,7 @@ impl ProviderService {
         } else {
             None
         };
-        let (current, verified_spaces) = if primary.is_some() {
+        let (current, verified_spaces, verified_disclosed_notes) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
@@ -587,6 +584,7 @@ impl ProviderService {
                 .expect("stored canonical lease");
             lease.check()?;
             let verified_spaces = lease.verified_spaces().to_vec();
+            let verified_disclosed_notes = lease.verified_disclosed_notes().clone();
             if lease.project() != job.project()
                 || lease.project_folders() != &project_folders
                 || lease.current().len() > MAX_PROVIDER_ORIGINS
@@ -597,9 +595,13 @@ impl ProviderService {
             {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
-            (lease.current().to_vec(), verified_spaces)
+            (
+                lease.current().to_vec(),
+                verified_spaces,
+                verified_disclosed_notes,
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), BTreeMap::new())
         };
         let snapshot = runtime
             .run(
@@ -620,6 +622,7 @@ impl ProviderService {
             },
             current: &current,
             verified_spaces: &verified_spaces,
+            verified_disclosed_notes: &verified_disclosed_notes,
             keeper: keeper.as_ref(),
             allow_search_indexing,
         };

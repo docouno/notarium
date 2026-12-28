@@ -20,6 +20,14 @@ pub(super) struct NoteRow {
     pub project_memory: bool,
 }
 
+pub(super) struct DeltaNoteRow {
+    pub note: NoteRow,
+    /// True when the note existed before this write or was purged, so a prior
+    /// projected cut may hold a superseded revision for it. Pure brand-new
+    /// creates (`created_seq == updated_seq`) cannot appear in any earlier cut.
+    pub supersedes_prior: bool,
+}
+
 pub(super) struct FolderRow {
     pub id: FolderId,
     pub parent: Option<FolderId>,
@@ -30,6 +38,7 @@ pub(super) struct FolderRow {
 }
 
 type NoteColumns = (String, Option<String>, String, String, bool);
+type NoteDeltaColumns = (String, Option<String>, String, String, bool, bool);
 type FolderColumns = (String, Option<String>, String, bool, bool, bool);
 
 impl TryFrom<NoteColumns> for NoteRow {
@@ -44,6 +53,19 @@ impl TryFrom<NoteColumns> for NoteRow {
             class: doc_class_from_db(&class)?,
             lifecycle: lifecycle_from_db(&lifecycle)?,
             project_memory,
+        })
+    }
+}
+
+impl TryFrom<NoteDeltaColumns> for DeltaNoteRow {
+    type Error = PortError;
+
+    fn try_from(
+        (id, parent, class, lifecycle, project_memory, supersedes_prior): NoteDeltaColumns,
+    ) -> Result<Self, PortError> {
+        Ok(Self {
+            note: NoteRow::try_from((id, parent, class, lifecycle, project_memory))?,
+            supersedes_prior,
         })
     }
 }
@@ -196,7 +218,8 @@ const NOTES_DELTA: &str = "WITH notes AS (
     WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='note'
 )
 SELECT n.note_id, h.parent_folder_id, COALESCE(h.doc_class,'user-doc'),
-       COALESCE(h.lifecycle_state,'purged'), COALESCE(h.memory_slot_kind = 'project', FALSE)
+       COALESCE(h.lifecycle_state,'purged'), COALESCE(h.memory_slot_kind = 'project', FALSE),
+       h.note_id IS NULL OR h.created_seq < h.updated_seq
 FROM notes n LEFT JOIN note_heads h ON h.space_id=$1 AND h.note_id=n.note_id
 WHERE h.note_id IS NULL OR h.updated_seq>$2";
 
@@ -214,7 +237,7 @@ const ERASURE_FLOORS_SQL: &str = "SELECT
 struct Patch {
     record: SpaceRecord,
     folders: Vec<FolderColumns>,
-    notes: Vec<NoteColumns>,
+    notes: Vec<NoteDeltaColumns>,
     erasure_floors: Option<(SpaceSeq, SpaceSeq)>,
     can_refresh: bool,
 }
@@ -359,14 +382,14 @@ fn apply_visibility_patch(state: &mut LiveState, patch: Patch) -> Result<(), Por
     let notes = patch
         .notes
         .into_iter()
-        .map(NoteRow::try_from)
+        .map(DeltaNoteRow::try_from)
         .collect::<Result<Vec<_>, _>>()?;
     state.change_notes(patch.record.last_seq, &notes, !patch.folders.is_empty());
     for folder in patch.folders {
         state.apply_folder(folder.try_into()?)?;
     }
-    for note in notes {
-        state.apply_note(note)?;
+    for row in notes {
+        state.apply_note(row.note)?;
     }
     state.record = patch.record;
     Ok(())

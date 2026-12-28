@@ -990,7 +990,7 @@ impl ControlStore {
             .map_err(database_not_committed)?,
         };
         value
-            .map(|value| InstallationId::parse_v1(&value).map_err(Into::into))
+            .map(|value| InstallationId::parse(&value).map_err(Into::into))
             .transpose()
     }
 }

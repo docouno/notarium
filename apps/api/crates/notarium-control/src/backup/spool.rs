@@ -462,12 +462,12 @@ mod tests {
         use notarium_core::DomainError;
 
         let mut row = ProviderCallLogRow {
-            call_id: "call_oversized".into(),
+            call_id: RequestId::from_bytes([1; 16]).to_string(),
             owner_id: PrincipalId::from_bytes([1; 16]).to_string(),
-            principal: "user".into(),
+            principal: PrincipalId::from_bytes([1; 16]).to_string(),
             run_id: None,
-            scope_id: "scope".into(),
-            intent_key: "intent".into(),
+            scope_id: SpaceId::from_bytes([1; 16]).to_string(),
+            intent_key: CommandKey::from_bytes([1; 16]).to_string(),
             request_hash: vec![1; 32],
             resource_id: ProviderResourceId::from_bytes([2; 16]).to_string(),
             credential_id: None,

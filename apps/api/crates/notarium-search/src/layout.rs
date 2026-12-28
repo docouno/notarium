@@ -163,6 +163,7 @@ pub struct SearchManifest {
     pub tantivy_commit: u64,
     pub active_index_dir: String,
     pub tokenizer_version: u32,
+    pub folder_dict_len: u32,
     /// Admission checked by the remote seed or by the most recently scheduled
     /// full sweep. A pending sweep restarts from its first page after a crash.
     #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
@@ -786,6 +787,7 @@ mod tests {
             tantivy_commit: 42,
             active_index_dir: index_name(1),
             tokenizer_version: 1,
+            folder_dict_len: 1,
             remote_admission: None,
             active_model: None,
             vector_seq: None,
@@ -966,6 +968,7 @@ mod tests {
             tantivy_commit: 0,
             active_index_dir: index_name(1),
             tokenizer_version: 1,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: None,
             vector_seq: None,

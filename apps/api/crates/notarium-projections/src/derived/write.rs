@@ -1284,9 +1284,6 @@ async fn apply_mutations(
             }
             UpsertCluster(row) => {
                 check_space!(row);
-                if !row.cluster_id.is_v1() {
-                    return Err(DomainError::validation(ValidationReason::InvalidId).into());
-                }
                 let floor = match cached_floor {
                     Some(floor) => floor,
                     None => {

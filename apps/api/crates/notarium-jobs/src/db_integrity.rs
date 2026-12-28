@@ -30,7 +30,7 @@ use notarium_core::{
     ports::{AppendChat, Cancellation, ChatInputBody},
 };
 use rusqlite::{
-    Connection, params, params_from_iter,
+    Connection, OptionalExtension, params, params_from_iter,
     types::{ToSqlOutput, ValueRef},
 };
 
@@ -748,6 +748,12 @@ fn check_sqlite_chat_entries(
          WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3",
         )
         .map_err(sql_error)?;
+    let mut anchor_lookup = db
+        .prepare(
+            "SELECT branch_egress_json FROM chat_entries
+         WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3",
+        )
+        .map_err(sql_error)?;
     let mut entries = entries.query([]).map_err(sql_error)?;
     while let Some(entry) = entries.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
@@ -794,16 +800,35 @@ fn check_sqlite_chat_entries(
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
         let json = optional(22)?;
         let anchor = entry.get(23).map_err(sql_error)?;
-        let consume = entry.get(26).map_err(sql_error)?;
-        egress::scope(space, entry_seq, json, anchor, consume)?;
-        if json.is_none() {
-            let reset = !consume && entry.get::<_, bool>(27).map_err(sql_error)?;
-            egress::inherited(anchor, entry.get(24).map_err(sql_error)?, reset)?;
+        let parent_anchor: Option<i64> = entry.get(24).map_err(sql_error)?;
+        let human_origin: i64 = entry.get(25).map_err(sql_error)?;
+        let consume: bool = entry.get(26).map_err(sql_error)?;
+        let reset = !consume && entry.get::<_, bool>(27).map_err(sql_error)?;
+        if let Some(child_scope) =
+            egress::scope(space, entry_seq, json, anchor, consume, human_origin)?
+        {
+            if !reset && let Some(parent_anchor_seq) = parent_anchor {
+                let parent_raw: Option<String> = anchor_lookup
+                    .query_row(params![space, thread, parent_anchor_seq], |row| {
+                        row.get::<_, Option<String>>(0)
+                    })
+                    .optional()
+                    .map_err(sql_error)?
+                    .flatten();
+                let Some(parent_raw) = parent_raw else {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                };
+                let parent_scope = egress::decode_anchor_scope(space, &parent_raw)?;
+                egress::check_monotone(&child_scope, &parent_scope)?;
+            }
+        } else {
+            egress::inherited(anchor, parent_anchor, reset)?;
         }
         branches.push(
             revisions::key(&[space, thread]),
             entry_seq,
             (links, egress::Anchor::default()),
+            None,
             entry.get(21).map_err(sql_error)?,
             true,
             |seq| {
@@ -2450,12 +2475,12 @@ mod tests {
         db.pragma_update(None, "foreign_keys", false).unwrap();
         db.execute_batch(
             "INSERT INTO chat_threads VALUES
-               ('s',zeroblob(16),'t','personal','legacyActor1',NULL,'Chat',0,'legacyRev001',
-                1,'legacyRun001',0,1,1,0,0,0,0,2,'generation');
+               ('s',zeroblob(16),'t','personal','principal_00000000000000000000000000000001',NULL,'Chat',0,'rev_00000000000000000000000000000001',
+                1,'run_00000000000000000000000000000001',0,1,1,0,0,0,0,2,'generation');
              INSERT INTO chat_pending_inputs
                (space_id,thread_id,input_id,ordinal,author_id,inline_text,queued_base_leaf_seq,
                 in_flight_run_id,mentions_agent,status,enqueued_seq)
-             VALUES ('s','t','legacyInput1',1,'legacyActor1','queued',0,'legacyRun001',0,'pending',2002);",
+             VALUES ('s','t','pending_00000000000000000000000000000001',1,'principal_00000000000000000000000000000001','queued',0,'run_00000000000000000000000000000001',0,'pending',2002);",
         )
         .unwrap();
         let check = || check_sqlite_chat_entries(&db, &Cancellation::default());
@@ -2537,9 +2562,9 @@ mod tests {
         let db = trusted(true).unwrap();
         let metadata = |leaf| {
             RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
-                thread_id: ChatThreadId::parse("legacyThread").unwrap(),
+                thread_id: ChatThreadId::parse("thr_00000000000000000000000000000001").unwrap(),
                 kind: ChatThreadKind::Personal,
-                owner_id: PrincipalId::parse("legacyActor1").unwrap(),
+                owner_id: PrincipalId::parse("principal_00000000000000000000000000000001").unwrap(),
                 project_folder_id: None,
                 title: "Chat".into(),
                 head_leaf_seq: ThreadEntrySeq::new(leaf).unwrap(),
@@ -2550,33 +2575,33 @@ mod tests {
         };
         db.execute_batch(
             "INSERT INTO spaces VALUES
-               ('s',zeroblob(16),'root','space','space','personal','legacyActor1','active',3,4,0,'{}',0,0);
+               ('s',zeroblob(16),'root','space','space','personal','principal_00000000000000000000000000000001','active',3,4,0,'{}',0,0);
              INSERT INTO change_commands VALUES
                ('s',zeroblob(16),'c',1,1,'create_chat',NULL,0),
                ('s',zeroblob(16),'q',2,2,'consume_chat_input',NULL,0),
                ('s',zeroblob(16),'a',3,3,'append_chat',NULL,0),
                ('s',zeroblob(16),'retry',4,4,'consume_chat_input',NULL,0);
              INSERT INTO change_log VALUES
-               ('s',1,zeroblob(16),'c',1,1,'thread','legacyThread','create','legacyRev001','active',NULL,NULL,0),
-               ('s',2,zeroblob(16),'q',2,2,'thread','legacyThread','edit','legacyRev002','active',NULL,NULL,0),
-               ('s',3,zeroblob(16),'a',3,3,'thread','legacyThread','edit','legacyRev003','active',NULL,NULL,0),
-               ('s',4,zeroblob(16),'retry',4,4,'thread','legacyThread','edit','legacyRev004','active',NULL,NULL,0);
+               ('s',1,zeroblob(16),'c',1,1,'thread','thr_00000000000000000000000000000001','create','rev_00000000000000000000000000000001','active',NULL,NULL,0,0),
+               ('s',2,zeroblob(16),'q',2,2,'thread','thr_00000000000000000000000000000001','edit','rev_00000000000000000000000000000002','active',NULL,NULL,0,0),
+               ('s',3,zeroblob(16),'a',3,3,'thread','thr_00000000000000000000000000000001','edit','rev_00000000000000000000000000000003','active',NULL,NULL,0,0),
+               ('s',4,zeroblob(16),'retry',4,4,'thread','thr_00000000000000000000000000000001','edit','rev_00000000000000000000000000000004','active',NULL,NULL,0,0);
              INSERT INTO chat_threads VALUES
-               ('s',zeroblob(16),'legacyThread','personal','legacyActor1',NULL,'Chat',2,'legacyRev003',
-                3,'legacyRun002',0,1,3,0,0,0,0,2,'generation');
+               ('s',zeroblob(16),'thr_00000000000000000000000000000001','personal','principal_00000000000000000000000000000001',NULL,'Chat',2,'rev_00000000000000000000000000000003',
+                3,'run_00000000000000000000000000000002',0,1,3,0,0,0,0,2,'generation');
              INSERT INTO chat_entries
                (space_id,thread_id,entry_seq,revision_id,kind,author_id,agent_run_id,inline_text,
                 referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq,human_origin)
-             VALUES ('s','legacyThread',1,'legacyMsg001','human','legacyActor1','legacyRun002','reply','[]',0,1,0,2,1),
-                    ('s','legacyThread',2,'legacyMsg002','human','legacyActor1',NULL,'fork','[]',0,1,0,3,1);",
+             VALUES ('s','thr_00000000000000000000000000000001',1,'rev_00000000000000000000000000000011','human','principal_00000000000000000000000000000001','run_00000000000000000000000000000002','reply','[]',0,1,0,2,1),
+                    ('s','thr_00000000000000000000000000000001',2,'rev_00000000000000000000000000000012','human','principal_00000000000000000000000000000001',NULL,'fork','[]',0,1,0,3,1);",
         ).unwrap();
         db.execute(
             "INSERT INTO revisions
                (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
                 parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-             VALUES ('s',zeroblob(16),'legacyRev001','thread','legacyThread',1,1,NULL,?1,'legacyActor1',0,0),
-                    ('s',zeroblob(16),'legacyRev002','thread','legacyThread',2,2,'legacyRev001',?2,'legacyActor1',0,0),
-                    ('s',zeroblob(16),'legacyRev003','thread','legacyThread',3,3,'legacyRev002',?3,'legacyActor1',0,0)",
+             VALUES ('s',zeroblob(16),'rev_00000000000000000000000000000001','thread','thr_00000000000000000000000000000001',1,1,NULL,?1,'principal_00000000000000000000000000000001',0,0),
+                    ('s',zeroblob(16),'rev_00000000000000000000000000000002','thread','thr_00000000000000000000000000000001',2,2,'rev_00000000000000000000000000000001',?2,'principal_00000000000000000000000000000001',0,0),
+                    ('s',zeroblob(16),'rev_00000000000000000000000000000003','thread','thr_00000000000000000000000000000001',3,3,'rev_00000000000000000000000000000002',?3,'principal_00000000000000000000000000000001',0,0)",
             [metadata(0), metadata(1), metadata(2)],
         ).unwrap();
         // A full queue from a previous run can coexist with a dismissal
@@ -2584,11 +2609,11 @@ mod tests {
         db.execute(
             "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<=?1)
              INSERT INTO chat_pending_inputs
-             SELECT 's','legacyThread',printf('input%07d',i),i,'legacyActor1',
+             SELECT 's','thr_00000000000000000000000000000001',printf('pending_%032x', 100 + i),i,'principal_00000000000000000000000000000001',
                     CASE WHEN i>?1 THEN '' ELSE 'queued' END,NULL,0,
-                    'legacyRun001',0,CASE WHEN i>?1 THEN 'cancelled' ELSE 'pending' END,1,NULL,NULL FROM seq
-             UNION ALL SELECT 's','legacyThread','legacyInput1',?1+2,'legacyActor1','',NULL,0,
-                    'legacyRun001',0,'consumed',1,1,NULL",
+                    'run_00000000000000000000000000000001',0,CASE WHEN i>?1 THEN 'cancelled' ELSE 'pending' END,1,NULL,NULL FROM seq
+             UNION ALL SELECT 's','thr_00000000000000000000000000000001','pending_00000000000000000000000000000001',?1+2,'principal_00000000000000000000000000000001','',NULL,0,
+                    'run_00000000000000000000000000000001',0,'consumed',1,1,NULL",
             [i64::from(PENDING_CHAT_QUEUE_LIMIT)],
         ).unwrap();
 
@@ -2623,7 +2648,7 @@ mod tests {
             ("UPDATE chat_threads SET active_run_generation=NULL", false),
             ("UPDATE chat_threads SET active_run_id=''", false),
             (
-                "UPDATE chat_entries SET agent_run_id='legacyRun002' WHERE entry_seq=2",
+                "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000002' WHERE entry_seq=2",
                 true,
             ),
             (
@@ -2659,21 +2684,25 @@ mod tests {
             ("ordinal=1", "queued_base_leaf_seq=3", false),
             (
                 "ordinal=1",
-                "queued_base_leaf_seq=3,in_flight_run_id='legacyRun002'",
+                "queued_base_leaf_seq=3,in_flight_run_id='run_00000000000000000000000000000002'",
                 false,
             ),
             ("ordinal=1", "ordinal=9223372036854775807", false),
             ("ordinal=1", "enqueued_seq=x'01'", false),
             ("ordinal=1", "consumed_entry_seq=2", false),
-            ("ordinal=1", "cancelled_by_run_id='legacyRun002'", false),
+            (
+                "ordinal=1",
+                "cancelled_by_run_id='run_00000000000000000000000000000002'",
+                false,
+            ),
             (
                 "status='cancelled'",
-                "cancelled_by_run_id='legacyRun002'",
+                "cancelled_by_run_id='run_00000000000000000000000000000002'",
                 true,
             ),
             (
                 "status='cancelled'",
-                "input_id='',cancelled_by_run_id='legacyRun002'",
+                "input_id='',cancelled_by_run_id='run_00000000000000000000000000000002'",
                 false,
             ),
             ("status='cancelled'", "cancelled_by_run_id=''", false),
@@ -2693,13 +2722,17 @@ mod tests {
             ("status='consumed'", "consumed_entry_seq=NULL", false),
             (
                 "status='consumed'",
-                "status='cancelled',cancelled_by_run_id='legacyRun001',consumed_entry_seq=NULL",
+                "status='cancelled',cancelled_by_run_id='run_00000000000000000000000000000001',consumed_entry_seq=NULL",
                 false,
             ),
             ("status='consumed'", "consumed_entry_seq=2", false),
             ("status='consumed'", "consumed_entry_seq=3", false),
             ("status='consumed'", "queued_base_leaf_seq=1", false),
-            ("status='consumed'", "author_id='legacyActor2'", false),
+            (
+                "status='consumed'",
+                "author_id='principal_00000000000000000000000000000002'",
+                false,
+            ),
             ("status='consumed'", "inline_text='retained'", false),
             (
                 "status='consumed'",
@@ -2708,7 +2741,7 @@ mod tests {
             ),
             (
                 "status='consumed'",
-                "cancelled_by_run_id='legacyRun002'",
+                "cancelled_by_run_id='run_00000000000000000000000000000002'",
                 false,
             ),
         ] {
@@ -2718,7 +2751,7 @@ mod tests {
             );
         }
         db.execute(
-            "UPDATE chat_entries SET agent_run_id='legacyRun002' WHERE entry_seq=2",
+            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000002' WHERE entry_seq=2",
             [],
         )
         .unwrap();
@@ -2800,12 +2833,12 @@ mod tests {
     #[test]
     fn note_carriers_require_content_unless_purged() {
         use notarium_canonical::codec::encode_msgpack;
-        let owner = "legacyNote01";
+        let owner = "nt_00000000000000000000000000000001";
         let digest = notarium_core::ids::ContentDigest::from_bytes([42; 32]);
         let mut stored = serde_json::json!({
             "version": 1, "payload": { "kind": "note", "data": {
                 "folder_page": false,
-                "note_id": owner, "parent_folder_id": "legacyRoot01", "is_root_child": true,
+                "note_id": owner, "parent_folder_id": "fld_00000000000000000000000000000001", "is_root_child": true,
                 "slug": "history", "slug_fold": "history", "title": "History",
                 "doc_class": "user-doc", "memory_slot": null, "lifecycle": "Trashed",
                 "visibility_mask": 0, "byte_size": 23, "content_digest": digest,
@@ -2927,14 +2960,14 @@ mod tests {
              VALUES ('s',zeroblob(16),'r','thread','t',4,4,x'00','a',0,0);
              INSERT INTO change_commands VALUES ('s',zeroblob(16),'c',4,4,'append_chat',NULL,0);
              INSERT INTO change_log VALUES
-                ('s',4,zeroblob(16),'c',4,4,'thread','t','edit','r','active',NULL,NULL,0);",
+                ('s',4,zeroblob(16),'c',4,4,'thread','t','edit','r','active',NULL,NULL,0,0);",
         )
         .unwrap();
         db.execute(
             "INSERT INTO chat_entries
                 (space_id,thread_id,entry_seq,revision_id,kind,author_id,inline_text,
                  referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq,human_origin)
-             VALUES ('s','t',1,'legacyEntry1','human','legacyActor1','text',?1,0,1,0,4,1)",
+             VALUES ('s','t',1,'rev_00000000000000000000000000000011','human','principal_00000000000000000000000000000001','text',?1,0,1,0,4,1)",
             [serde_json::to_string(&refs).unwrap()],
         ).unwrap();
         let check = || check_sqlite_chat_entries(&db, &Cancellation::default());
@@ -2967,7 +3000,7 @@ mod tests {
 
         let check = |updated, wal_lease, snapshot_lease, digest: PostgresSpoolValue| {
             let space = Text("space".to_owned());
-            let note = Text("legacyNote01".to_owned());
+            let note = Text("nt_00000000000000000000000000000001".to_owned());
             Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
                 keys.history_row(
                     "spaces",
@@ -3010,10 +3043,11 @@ mod tests {
                             Text("note".into()),
                             note.clone(),
                             Text("edit".into()),
-                            Text("legacyRev001".into()),
+                            Text("rev_00000000000000000000000000000001".into()),
                             Text("active".into()),
                             Null,
                             Null,
+                            Int(0),
                             Int(0),
                         ],
                     )?;
@@ -3353,9 +3387,9 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
         db.pragma_update(None, "foreign_keys", false).unwrap();
         let meta = |leaf: u64| {
             RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
-                thread_id: ChatThreadId::parse("legacyThread").unwrap(),
+                thread_id: ChatThreadId::parse("thr_00000000000000000000000000000001").unwrap(),
                 kind: ChatThreadKind::Personal,
-                owner_id: PrincipalId::parse("legacyActor1").unwrap(),
+                owner_id: PrincipalId::parse("principal_00000000000000000000000000000001").unwrap(),
                 project_folder_id: None,
                 title: "Chat".into(),
                 head_leaf_seq: ThreadEntrySeq::new(leaf).unwrap(),
@@ -3366,31 +3400,31 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
         };
         db.execute_batch(
             "INSERT INTO spaces VALUES
-               ('s',zeroblob(16),'root','s','s','personal','legacyActor1','active',1,3,0,'{}',0,0);
+               ('s',zeroblob(16),'root','s','s','personal','principal_00000000000000000000000000000001','active',1,3,0,'{}',0,0);
              INSERT INTO change_commands VALUES
                ('s',zeroblob(16),'c1',1,1,'create_chat',NULL,0),
                ('s',zeroblob(16),'c2',2,2,'append_chat',NULL,0),
                ('s',zeroblob(16),'c3',3,3,'fork_chat',NULL,0);
              INSERT INTO change_log VALUES
-               ('s',1,zeroblob(16),'c1',1,1,'thread','legacyThread','create','legacyRev001','active',NULL,NULL,0),
-               ('s',2,zeroblob(16),'c2',2,2,'thread','legacyThread','edit','legacyRev002','active',NULL,NULL,0),
-               ('s',3,zeroblob(16),'c3',3,3,'thread','legacyThread','edit','legacyRev003','active',NULL,NULL,0);
+               ('s',1,zeroblob(16),'c1',1,1,'thread','thr_00000000000000000000000000000001','create','rev_00000000000000000000000000000001','active',NULL,NULL,0,0),
+               ('s',2,zeroblob(16),'c2',2,2,'thread','thr_00000000000000000000000000000001','edit','rev_00000000000000000000000000000002','active',NULL,NULL,0,0),
+               ('s',3,zeroblob(16),'c3',3,3,'thread','thr_00000000000000000000000000000001','edit','rev_00000000000000000000000000000003','active',NULL,NULL,0,0);
              INSERT INTO chat_threads VALUES
-               ('s',zeroblob(16),'legacyThread','personal','legacyActor1',NULL,'Chat',0,'legacyRev003',
+               ('s',zeroblob(16),'thr_00000000000000000000000000000001','personal','principal_00000000000000000000000000000001',NULL,'Chat',0,'rev_00000000000000000000000000000003',
                 2,NULL,0,1,3,0,0,0,0,NULL,NULL);
              INSERT INTO chat_entries
                (space_id,thread_id,entry_seq,revision_id,kind,author_id,inline_text,
                 referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq,human_origin)
-             VALUES ('s','legacyThread',1,'legacyMsg001','human','legacyActor1','hi','[]',0,1,0,2,1);",
+             VALUES ('s','thr_00000000000000000000000000000001',1,'rev_00000000000000000000000000000011','human','principal_00000000000000000000000000000001','hi','[]',0,1,0,2,1);",
         )
         .unwrap();
         db.execute(
             "INSERT INTO revisions
                (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
                 parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-             VALUES ('s',zeroblob(16),'legacyRev001','thread','legacyThread',1,1,NULL,?1,'legacyActor1',0,0),
-                    ('s',zeroblob(16),'legacyRev002','thread','legacyThread',2,2,'legacyRev001',?2,'legacyActor1',0,0),
-                    ('s',zeroblob(16),'legacyRev003','thread','legacyThread',3,3,'legacyRev002',?3,'legacyActor1',0,0)",
+             VALUES ('s',zeroblob(16),'rev_00000000000000000000000000000001','thread','thr_00000000000000000000000000000001',1,1,NULL,?1,'principal_00000000000000000000000000000001',0,0),
+                    ('s',zeroblob(16),'rev_00000000000000000000000000000002','thread','thr_00000000000000000000000000000001',2,2,'rev_00000000000000000000000000000001',?2,'principal_00000000000000000000000000000001',0,0),
+                    ('s',zeroblob(16),'rev_00000000000000000000000000000003','thread','thr_00000000000000000000000000000001',3,3,'rev_00000000000000000000000000000002',?3,'principal_00000000000000000000000000000001',0,0)",
             [meta(0), meta(1), meta(0)],
         )
         .unwrap();
@@ -3407,9 +3441,9 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
         // Deleting create_chat revision and shifting created_seq to fork_chat must fail.
         db.execute_batch(
             "SAVEPOINT attack1;
-             DELETE FROM revisions WHERE rev_id='legacyRev001';
-             UPDATE revisions SET parent_rev_id=NULL WHERE rev_id='legacyRev002';
-             UPDATE chat_threads SET created_seq=2 WHERE thread_id='legacyThread';",
+             DELETE FROM revisions WHERE rev_id='rev_00000000000000000000000000000001';
+             UPDATE revisions SET parent_rev_id=NULL WHERE rev_id='rev_00000000000000000000000000000002';
+             UPDATE chat_threads SET created_seq=2 WHERE thread_id='thr_00000000000000000000000000000001';",
         )
         .unwrap();
         check(false, "deleted create_chat revision");
@@ -3419,7 +3453,7 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
         // Breaking parent_rev_id on a thread revision must fail on both engines.
         db.execute_batch(
             "SAVEPOINT attack2;
-             UPDATE revisions SET parent_rev_id='legacyRev003' WHERE rev_id='legacyRev002';",
+             UPDATE revisions SET parent_rev_id='rev_00000000000000000000000000000003' WHERE rev_id='rev_00000000000000000000000000000002';",
         )
         .unwrap();
         check(false, "future parent_rev_id on thread");
@@ -3429,7 +3463,7 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
         // Non-zero head_leaf_seq on creation revision must fail on both engines.
         db.execute_batch("SAVEPOINT attack3;").unwrap();
         db.execute(
-            "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id='legacyRev001'",
+            "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id='rev_00000000000000000000000000000001'",
             [meta(1)],
         )
         .unwrap();

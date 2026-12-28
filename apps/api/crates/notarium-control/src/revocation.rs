@@ -391,9 +391,6 @@ impl CancellationRegistry {
         }
         let mut deduped = BTreeMap::new();
         for vs in selectors {
-            if !vs.selector.is_v1() {
-                return Err(DomainError::validation(ValidationReason::InvalidId).into());
-            }
             // Retain the lowest observed version if a caller passes the same
             // selector twice so revocation checks remain conservative.
             deduped
@@ -571,9 +568,6 @@ impl SessionRevocationPort for CancellationRegistry {
     ) -> PortFuture<'_, ()> {
         Box::pin(async move {
             ctx.authority.require(ServicePurpose::Revocation)?;
-            if !selector.is_v1() {
-                return Err(DomainError::validation(ValidationReason::InvalidId).into());
-            }
             if ctx.budget.cancellation.is_cancelled() {
                 return Err(revocation_cancelled());
             }
@@ -938,13 +932,12 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                                     Ok(payload) => {
                                         if payload.version != 1
                                             || payload.authority_version < 1
-                                            || !payload.selector.is_v1()
                                         {
                                             registry.record_listener_failure();
                                             registry.mark_authority_lost();
                                             break;
                                         }
-                                        let Ok(request) = RequestId::parse_v1(&payload.event_id) else {
+                                        let Ok(request) = RequestId::parse(&payload.event_id) else {
                                             registry.record_listener_failure();
                                             registry.mark_authority_lost();
                                             break;
@@ -1187,7 +1180,7 @@ async fn poll_pg_events(
                 registry.record_listener_failure();
                 return Err(());
             };
-            if envelope.version != 1 || !envelope.selector.is_v1() {
+            if envelope.version != 1 {
                 registry.record_listener_failure();
                 return Err(());
             }
@@ -1205,7 +1198,7 @@ async fn poll_pg_events(
                 registry.record_listener_failure();
                 return Err(());
             }
-            let Ok(request) = RequestId::parse_v1(&event_id) else {
+            let Ok(request) = RequestId::parse(&event_id) else {
                 registry.record_listener_failure();
                 return Err(());
             };

@@ -109,10 +109,6 @@ impl<T, K> WitnessedPage<T, K> {
     pub(super) fn last_key(&self) -> Option<&K> {
         self.last_key.as_ref()
     }
-
-    pub(super) fn overflow_key(&self) -> Option<&K> {
-        self.overflow.as_ref()
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

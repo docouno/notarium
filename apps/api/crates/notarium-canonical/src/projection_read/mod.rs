@@ -497,6 +497,68 @@ impl CanonicalStore {
         .await
     }
 
+    /// Lists notes with non-create events in `(after_seq.max(cutoff)..=head]`
+    /// relative to a retained command `cutoff`. Used when the bounded live
+    /// revision journal has a gap (e.g., after restart or bulk edits).
+    pub async fn read_projection_superseded_notes_page(
+        &self,
+        ctx: &MaintenanceContext,
+        scope: &HistoryScope,
+        cutoff: SpaceSeq,
+        head: SpaceSeq,
+        after_seq: SpaceSeq,
+        limit: u32,
+    ) -> Result<(Vec<NoteId>, Option<SpaceSeq>), PortError> {
+        let limit = limit.clamp(1, 4_096);
+        let floor = after_seq.max(cutoff);
+        if floor >= head {
+            return Ok((Vec::new(), None));
+        }
+        let scope = scope.clone();
+        self.with_projection_read(ctx, |tx| {
+            Box::pin(async move {
+                let space = load_space_record(tx, &scope.space_id).await?;
+                space.scope.check(&scope)?;
+                validate_cut(tx, &space, cutoff).await?;
+                if head > space.last_seq {
+                    return Err(stale());
+                }
+                let rows: Vec<(i64, String)> = read_rows!(
+                    tx,
+                    fetch_all,
+                    "projection_superseded_notes",
+                    (i64, String),
+                    "SELECT CAST(space_seq AS BIGINT), entity_id
+                     FROM change_log
+                     WHERE space_id = $1
+                       AND history_incarnation = $2
+                       AND space_seq > $3
+                       AND space_seq <= $4
+                       AND entity_type = 'note'
+                       AND op_kind <> 'create'
+                     ORDER BY space_seq ASC
+                     LIMIT $5",
+                    scope.space_id.as_str(),
+                    scope.incarnation.as_bytes().as_slice(),
+                    floor.get() as i64,
+                    head.get() as i64,
+                    i64::from(limit),
+                )?;
+                let more = rows.len() == limit as usize;
+                let mut last_seq = None;
+                let mut ids = Vec::with_capacity(rows.len());
+                for (seq, id) in rows {
+                    let seq = i64_to_space_seq(seq)?;
+                    last_seq = Some(seq);
+                    ids.push(NoteId::parse(&id)?);
+                }
+                let next = more.then_some(last_seq).flatten().filter(|seq| *seq < head);
+                Ok((ids, next))
+            })
+        })
+        .await
+    }
+
     /// Reconstruct write-time placement only for notes superseded after
     /// the published cut. No current rows, titles or bodies leave this read.
     pub async fn read_projection_revision_origins(

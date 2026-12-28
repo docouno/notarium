@@ -420,9 +420,6 @@ impl L0Delta {
     }
 
     pub fn replace_cluster(&mut self, node: u32, cluster: Option<ClusterId>) {
-        if let Some(id) = cluster.as_ref() {
-            assert!(id.is_v1(), "L0 cluster must be a v1 ClusterId");
-        }
         if let Some(Some(old)) =
             Arc::make_mut(&mut self.cluster_delta).insert(node, cluster.clone())
         {

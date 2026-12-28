@@ -380,19 +380,6 @@ struct StoredClaimedJobV1 {
     payload_erased_by_purge: bool,
 }
 
-impl crate::writer::replay::VerifyReplayedOutcome for StoredClaimedJobV1 {
-    fn verify_replayed(
-        &self,
-        _scope: &HistoryScope,
-        _canonical_seq: SpaceSeq,
-        _idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        Err(crate::writer::replay::corrupt_replayed_target(
-            "non-idempotent job claim cannot replay a stored receipt",
-        ))
-    }
-}
-
 pub(crate) async fn job_clock_ms(tx: &mut BackendConn<'_>) -> Result<i64, PortError> {
     match tx {
         BackendConn::Sqlite(_) => now_unix_ms(),
@@ -561,12 +548,14 @@ fn claim_artifacts(
             rev_id: new_revision_id()?,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         }],
         change_payload: None,
         receipt_detail_blob: None,
         receipt_sanitized_blob: Vec::new(),
         receipt_owner_note_ids: Vec::new(),
         response_bytes,
+        receipt_only: false,
     })
 }
 
@@ -1165,12 +1154,14 @@ pub(super) async fn complete_job_impl(
                         rev_id,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: None,
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),

@@ -56,9 +56,12 @@ const POLL: Duration = Duration::from_millis(250);
 const MAX_FEED_DEFER: Duration = Duration::from_secs(1);
 const SELECTION: &str = "vault-selection.json";
 
+const PENDING_SELECTION_PREFIX: &str = "vault-selection-pending-";
+const PENDING_SELECTION_SUFFIX: &str = ".json";
+
 fn pending_selection_name(space_id: &notarium_core::ids::SpaceId) -> String {
     format!(
-        "vault-selection-pending-{}.json",
+        "{PENDING_SELECTION_PREFIX}{}{PENDING_SELECTION_SUFFIX}",
         crate::paths::digest(space_id.as_str().as_bytes()).to_hex()
     )
 }
@@ -85,6 +88,41 @@ pub struct SavedVault {
     pub scope: HistoryScope,
     pub root: PathBuf,
     pub root_identity: ContentDigest,
+    pub selection_generation: u64,
+}
+
+impl SavedVault {
+    fn same_target(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.root == other.root
+            && self.root_identity == other.root_identity
+    }
+}
+
+fn max_selection_generation_locked(
+    roots: &ValidatedRoots,
+    existing_saved: Option<&SavedVault>,
+) -> Result<u64, VaultError> {
+    let mut max_gen = existing_saved.map_or(0, |saved| saved.selection_generation);
+    for entry in roots.private_dir().entries().map_err(VaultError::Journal)? {
+        let entry = entry.map_err(VaultError::Journal)?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(PENDING_SELECTION_PREFIX) || !name.ends_with(PENDING_SELECTION_SUFFIX)
+        {
+            continue;
+        }
+        match read_record::<PendingSelection>(roots.private_dir(), name, MAX_ENTRY_BYTES) {
+            Ok(pending) => {
+                max_gen = max_gen.max(pending.selection.selection_generation);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(VaultError::Journal(error)),
+        }
+    }
+    Ok(max_gen)
 }
 
 pub fn saved_vault(roots: &ValidatedRoots) -> Result<Option<SavedVault>, VaultError> {
@@ -141,7 +179,11 @@ async fn reconcile_pending_selection_locked(
                     && binding.scope == pending.selection.scope
                     && binding.root_identity == pending.selection.root_identity
             });
-            if committed {
+            if committed
+                && existing_saved.as_ref().is_none_or(|saved| {
+                    pending.selection.selection_generation > saved.selection_generation
+                })
+            {
                 roots.verify_current()?;
                 if ctx.budget.cancellation.is_cancelled()
                     || started.elapsed() >= ctx.budget.remaining
@@ -481,12 +523,13 @@ impl<'a> Worker<'a> {
         let watcher = VaultWatch::open(vault.path_for_watcher())?;
         roots.verify_current()?;
         let root_identity = file_identity(&vault.root_identity());
-        let selection = SavedVault {
+        let target_selection = SavedVault {
             scope: config.context.scope().clone(),
             root: vault.path_for_watcher().to_owned(),
             root_identity,
+            selection_generation: u64::MAX,
         };
-        let selection_bytes = serde_json::to_vec(&selection).map_err(|error| {
+        let selection_bytes = serde_json::to_vec(&target_selection).map_err(|error| {
             VaultError::Journal(io::Error::new(io::ErrorKind::InvalidData, error))
         })?;
         if selection_bytes.len() as u64 > MAX_ENTRY_BYTES {
@@ -497,6 +540,27 @@ impl<'a> Worker<'a> {
         }
         let (existing, existing_saved) =
             reconcile_pending_selection_locked(roots, &store, &config.context).await?;
+        let max_seen = max_selection_generation_locked(roots, existing_saved.as_ref())?;
+        let selection = match &existing_saved {
+            Some(saved)
+                if saved.same_target(&target_selection)
+                    && saved.selection_generation >= max_seen =>
+            {
+                saved.clone()
+            }
+            _ => {
+                let next_gen = max_seen.checked_add(1).ok_or_else(|| {
+                    VaultError::Journal(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vault selection generation overflow",
+                    ))
+                })?;
+                SavedVault {
+                    selection_generation: next_gen,
+                    ..target_selection
+                }
+            }
+        };
         let reuse_generation = match &existing {
             Some(binding)
                 if binding.root_identity == root_identity
@@ -938,13 +1002,13 @@ impl<'a> Worker<'a> {
             // A blocked arrival can be removed or moved before its parent
             // name becomes available. Do not retain historical paths.
             for (end, _) in portable.key.match_indices('/') {
-                let key = format!("{}.md", &portable.key[..end]);
-                if let Some(waiting) = self.waiting_for_path.get_mut(&key)
+                let key = &portable.key[..end];
+                if let Some(waiting) = self.waiting_for_path.get_mut(key)
                     && waiting.arrivals.remove(path)
                     && waiting.arrivals.is_empty()
                     && waiting.publication.is_empty()
                 {
-                    self.waiting_for_path.remove(&key);
+                    self.waiting_for_path.remove(key);
                 }
             }
         }
@@ -3313,22 +3377,27 @@ mod tests {
         );
         fs::remove_file(&alias).unwrap();
 
-        // Replacing a folder "note.md/" with a regular file "note.md" while "Note.md" is bound
-        // in `known` under the same lookup key must still scan previous paths under "note.md/".
-        fs::create_dir(env.root.join("note.md")).unwrap();
-        fs::write(env.root.join("note.md/child.md"), "# Child\n").unwrap();
+        // Replacing a folder "folder.md/" with a regular file "folder.md" while
+        // a different case spelling "Folder.md" is cached in `known` under the
+        // same lookup key must still scan previous paths under "folder.md/".
+        fs::create_dir(env.root.join("folder.md")).unwrap();
+        fs::write(env.root.join("folder.md/child.md"), "# Child\n").unwrap();
         let mut dirty = Dirty::default();
         assert!(worker.reconcile_all(&mut dirty).await.unwrap());
-        assert!(worker.known.contains_key("note.md/child.md"));
+        assert!(worker.known.contains_key("folder.md/child.md"));
 
-        fs::remove_dir_all(env.root.join("note.md")).unwrap();
-        fs::write(env.root.join("note.md"), "# Now A File\n").unwrap();
+        let mut alt_case = worker.known["note.md"].clone();
+        alt_case.path = vault_path(Path::new("Folder.md")).unwrap();
+        worker.known.insert("folder.md".into(), alt_case);
+
+        fs::remove_dir_all(env.root.join("folder.md")).unwrap();
+        fs::write(env.root.join("folder.md"), "# Now A File\n").unwrap();
         let expanded = worker
-            .expand(HashSet::from([PathBuf::from("note.md")]))
+            .expand(HashSet::from([PathBuf::from("folder.md")]))
             .await
             .unwrap();
         assert!(
-            expanded.contains(Path::new("note.md/child.md")),
+            expanded.contains(Path::new("folder.md/child.md")),
             "expand must not treat a different case spelling as a known_file fast-path: {expanded:?}"
         );
 

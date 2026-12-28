@@ -1556,27 +1556,8 @@ async fn admit_destination_anchor_snapshot(
     anchor: &FolderSnapshot,
     tail: &str,
     class: DocClass,
-    project_drifted: bool,
 ) -> Result<bool, PortError> {
-    let project = match super::note_destination_project(confined_provider, anchor, tail, class) {
-        Ok(project) => project,
-        Err(error) => {
-            if crate::mcp::is_destination_validation_error(&error) {
-                corpus::record_folder_origin_checking_drift(
-                    provider,
-                    confined_provider,
-                    &anchor.reference,
-                    anchor.project.as_ref(),
-                )
-                .await?;
-                if project_drifted {
-                    corpus::witness_folder_project_change(provider, confined_provider)
-                        .map_err(|err| provider.collapse_hidden(err))?;
-                }
-            }
-            return Err(error);
-        }
-    };
+    let project = super::note_destination_project(confined_provider, anchor, tail, class)?;
     corpus::admit_folder_write(
         provider,
         confined_provider,
@@ -1586,22 +1567,16 @@ async fn admit_destination_anchor_snapshot(
     )
     .await
     .map_err(|err| provider.collapse_hidden(err))?;
+    provider.record_folder_scope(notarium_core::ports::FolderEgressScope {
+        space_id: confined_provider.scope().space_id.clone(),
+        project: project.cloned(),
+    })?;
     let space_wide_dest = project.is_none();
+    if space_wide_dest {
+        corpus::witness_space_metadata(provider, confined_provider)?;
+    }
     if !tail.is_empty() && project != anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
-        corpus::record_folder_origin_checking_drift(
-            provider,
-            confined_provider,
-            &anchor.reference,
-            anchor.project.as_ref(),
-        )
-        .await?;
-        if project_drifted {
-            corpus::witness_folder_project_change(provider, confined_provider)
-                .map_err(|err| provider.collapse_hidden(err))?;
-        } else if space_wide_dest {
-            corpus::witness_space_metadata(provider, confined_provider)?;
-        }
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     Ok(space_wide_dest)
@@ -1617,7 +1592,6 @@ pub(super) async fn resolve_destination(
     base: Option<FolderId>,
     path: &str,
     class: DocClass,
-    mut observed_scopes: Option<&mut std::collections::BTreeSet<(Option<FolderId>, DocClass)>>,
 ) -> Result<(FolderSnapshot, String), PortError> {
     let confined_provider = provider
         .confine_scope(provider_scope.clone())
@@ -1628,18 +1602,8 @@ pub(super) async fn resolve_destination(
         corpus::resolve_nearest_live_folder(provider, &preflight_provider, base, path)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
-    if let Some(scopes) = observed_scopes.as_deref_mut() {
-        scopes.insert((visible_anchor.project.clone(), class));
-    }
     let tail_segments = super::segment_count(&tail)?;
     if usize::from(visible_anchor.depth) + usize::from(tail_segments) > MAX_FOLDER_DEPTH {
-        corpus::record_folder_origin_checking_drift(
-            provider,
-            &confined_provider,
-            &visible_anchor.reference,
-            visible_anchor.project.as_ref(),
-        )
-        .await?;
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     // Missing suffix segments are already validated by `PortableFilename::parse`
@@ -1651,7 +1615,6 @@ pub(super) async fn resolve_destination(
         &visible_anchor,
         &tail,
         class,
-        false,
     )
     .await?;
     super::authorize_proposal_note_class(class)?;
@@ -1660,9 +1623,6 @@ pub(super) async fn resolve_destination(
     // then re-check depth and project drift before authorizing direct write
     // against the caller's target write scope.
     let mut anchor = folder_base(owner, anchor_scope, &visible_anchor.reference.folder_id).await?;
-    if let Some(scopes) = observed_scopes.as_deref_mut() {
-        scopes.insert((anchor.project.clone(), class));
-    }
     let mut project_drifted = anchor.project != visible_anchor.project;
     let require_space_wide_for_drift = || -> Result<(), PortError> {
         if provider.is_in_app()
@@ -1678,104 +1638,38 @@ pub(super) async fn resolve_destination(
         if project_drifted {
             require_space_wide_for_drift()?;
         }
-        corpus::record_folder_origin_checking_drift(
-            provider,
-            &confined_provider,
-            &anchor.reference,
-            anchor.project.as_ref(),
-        )
-        .await?;
-        if project_drifted {
-            corpus::witness_folder_project_change(provider, &confined_provider)
-                .map_err(|err| provider.collapse_hidden(err))?;
-        }
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     if project_drifted {
         require_space_wide_for_drift()?;
-        let _ = admit_destination_anchor_snapshot(
-            provider,
-            &confined_provider,
-            &anchor,
-            &tail,
-            class,
-            true,
-        )
-        .await?;
+        let _ =
+            admit_destination_anchor_snapshot(provider, &confined_provider, &anchor, &tail, class)
+                .await?;
     }
-    let reconfinement = if provider.tool == ToolName::CreateNotes {
-        corpus::ReadOnlyReconfinement::DeferredToBatchCut
-    } else {
-        corpus::ReadOnlyReconfinement::Immediate
-    };
-    let live_folder = authorize_destination_anchor(
-        owner,
-        provider,
-        write_scope,
-        &confined_provider,
-        &anchor,
-        class,
-        reconfinement,
-        space_wide_dest,
-        project_drifted,
-    )
-    .await?;
+    let live_folder =
+        corpus::authorize_active_folder_direct_write(owner, write_scope, &anchor.reference, class)
+            .await?;
     if live_folder.project != anchor.project {
         project_drifted = true;
         require_space_wide_for_drift()?;
         // Re-read a complete FolderSnapshot so revision, path, depth, and
         // ancestor revisions remain consistent with the moved project.
         anchor = folder_base(owner, anchor_scope, &anchor.reference.folder_id).await?;
-        if let Some(scopes) = observed_scopes.as_deref_mut() {
-            scopes.insert((anchor.project.clone(), class));
-        }
         if usize::from(anchor.depth) + usize::from(tail_segments) > MAX_FOLDER_DEPTH {
-            corpus::record_folder_origin_checking_drift(
-                provider,
-                &confined_provider,
-                &anchor.reference,
-                anchor.project.as_ref(),
-            )
-            .await?;
-            corpus::witness_folder_project_change(provider, &confined_provider)
-                .map_err(|err| provider.collapse_hidden(err))?;
             return Err(invalid(ValidationReason::InvalidPathComponent));
         }
-        let _ = admit_destination_anchor_snapshot(
-            provider,
-            &confined_provider,
-            &anchor,
-            &tail,
-            class,
-            true,
-        )
-        .await?;
-        let rechecked = authorize_destination_anchor(
+        let _ =
+            admit_destination_anchor_snapshot(provider, &confined_provider, &anchor, &tail, class)
+                .await?;
+        let rechecked = corpus::authorize_active_folder_direct_write(
             owner,
-            provider,
             write_scope,
-            &confined_provider,
-            &anchor,
+            &anchor.reference,
             class,
-            reconfinement,
-            space_wide_dest,
-            true,
         )
         .await?;
         if rechecked.project != anchor.project {
             let latest = folder_base(owner, anchor_scope, &anchor.reference.folder_id).await?;
-            if let Some(scopes) = observed_scopes {
-                scopes.insert((latest.project.clone(), class));
-            }
-            corpus::record_folder_origin_checking_drift(
-                provider,
-                &confined_provider,
-                &latest.reference,
-                latest.project.as_ref(),
-            )
-            .await?;
-            corpus::witness_folder_project_change(provider, &confined_provider)
-                .map_err(|err| provider.collapse_hidden(err))?;
             return Err(DomainError::RevisionConflict {
                 current: latest.revision,
                 lineage: None,
@@ -1783,70 +1677,10 @@ pub(super) async fn resolve_destination(
             .into());
         }
     }
-    if project_drifted {
-        corpus::witness_folder_project_change(provider, &confined_provider)
-            .map_err(|err| provider.collapse_hidden(err))?;
-    } else if space_wide_dest {
+    if project_drifted || space_wide_dest {
         corpus::witness_space_metadata(provider, &confined_provider)?;
     }
     Ok((anchor, tail))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn authorize_destination_anchor(
-    owner: &ToolCallContext<'_>,
-    provider: &ToolCallContext<'_>,
-    write_scope: &SpaceContext,
-    confined_provider: &SpaceContext,
-    current: &FolderSnapshot,
-    class: DocClass,
-    reconfinement: corpus::ReadOnlyReconfinement,
-    space_wide_dest: bool,
-    drifted: bool,
-) -> Result<notarium_core::ports::CatalogFolder, PortError> {
-    let before = provider.egress_checkpoint();
-    match corpus::authorize_folder_direct_write_with_witness(
-        owner,
-        write_scope,
-        Some((provider, confined_provider)),
-        corpus::FolderWriteCheck {
-            target: &current.reference,
-            expected_project: current.project.as_ref(),
-            class,
-            required_read: Some(class),
-            reconfinement,
-        },
-    )
-    .await
-    {
-        Ok(folder) => Ok(folder),
-        Err(error) => {
-            if (space_wide_dest || drifted)
-                && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
-                && !provider.egress_checkpoint().difference(&before).is_empty()
-            {
-                let res: Result<(), PortError> = async {
-                    let fresh_dest = provider
-                        .confine_scope(confined_provider.clone())
-                        .await
-                        .map_err(|e| provider.collapse_hidden(e))?;
-                    if drifted {
-                        corpus::witness_folder_project_change(provider, &fresh_dest)
-                            .map_err(|e| provider.collapse_hidden(e))
-                    } else {
-                        corpus::witness_space_metadata(provider, &fresh_dest)
-                            .map_err(|e| provider.collapse_hidden(e))
-                    }
-                }
-                .await;
-                if let Err(err) = res {
-                    provider.rollback_egress(before);
-                    return Err(err);
-                }
-            }
-            Err(error)
-        }
-    }
 }
 
 impl Destination {
@@ -2036,7 +1870,6 @@ pub(in crate::mcp) async fn preflight_move(
     owner_scope: &SpaceContext,
     class: DocClass,
     args: &Value,
-    observed_scopes: Option<&mut std::collections::BTreeSet<(Option<FolderId>, DocClass)>>,
 ) -> Result<(), PortError> {
     let input: MoveInput = decode(args.clone())?;
     let (base, path) = move_path(provider, provider_scope, clean_path(&input.to_folder)?).await?;
@@ -2049,7 +1882,6 @@ pub(in crate::mcp) async fn preflight_move(
         base,
         &path,
         class,
-        observed_scopes,
     )
     .await?;
     Ok(())
@@ -2083,6 +1915,11 @@ async fn observe_note_for_proposal(
     corpus::admit_provider_note_read(provider, &provider_scope, &catalog)
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
+    provider.record_class_scope(notarium_core::ports::ClassEgressScope {
+        space_id: provider_scope.scope().space_id.clone(),
+        project: catalog.facts.project.clone(),
+        class: catalog.facts.class,
+    })?;
     let (provider_scope, revision, project, doc_snap, meta_snap) = if read_document {
         let before = snapshot(
             owner,
@@ -2153,17 +1990,11 @@ async fn observe_note_for_proposal(
         .as_ref()
         .or_else(|| meta_snap.as_ref().map(|m| &m.metadata))
         .expect("either doc_snap or meta_snap is always loaded");
-    super::authorize_note_write_with_witness(
-        &scope,
-        &catalog.facts,
-        true,
-        provider,
-        &provider_scope,
-        note,
-        Some(current_meta),
-        corpus::ReadOnlyReconfinement::Immediate,
-    )
-    .await?;
+    super::authorize_proposal_note_class(catalog.facts.class)?;
+    authorize_note_write(&scope, &catalog.facts)?;
+    super::authorize_proposal_note_class(current_meta.class())?;
+    super::authorize_proposal_note_class(current_meta.current_class())?;
+    authorize_metadata_note_write(&scope, current_meta)?;
     if expected.is_some_and(|expected| expected != &revision) {
         corpus::note_metadata(provider, &provider_scope, current_meta)
             .await
@@ -2200,7 +2031,6 @@ pub(in crate::mcp) async fn plan_proposal(
     arguments: Value,
     project: Option<super::ProjectRoute>,
     note_scope: Option<HistoryScope>,
-    dest_scopes: &mut Vec<(HistoryScope, DocClass, Option<FolderId>)>,
 ) -> Result<PreparedNoteAction, PortError> {
     Ok(match tool {
         ToolName::CreateNote | ToolName::CreateNotes => PreparedNoteAction::Create(
@@ -2273,8 +2103,7 @@ pub(in crate::mcp) async fn plan_proposal(
                 .map_err(|err| provider.collapse_hidden(err))?;
             let (base, path) =
                 move_path(provider, &provider_scope, clean_path(&input.to_folder)?).await?;
-            let mut move_dest = std::collections::BTreeSet::new();
-            let resolved_dest = resolve_destination(
+            let (anchor, tail) = resolve_destination(
                 owner,
                 provider,
                 &scope,
@@ -2283,33 +2112,12 @@ pub(in crate::mcp) async fn plan_proposal(
                 base,
                 &path,
                 class,
-                Some(&mut move_dest),
             )
-            .await;
-            for (project, dest_class) in move_dest {
-                dest_scopes.push((provider_scope.scope().clone(), dest_class, project));
-            }
-            let (anchor, tail) = resolved_dest?;
+            .await?;
             if before.provenance.is_some_and(|meta| meta.folder_page) {
-                create::check_cover_destination_with_witness(
-                    provider,
-                    &provider_scope,
-                    &anchor,
-                    &tail,
-                    Some(&route.note),
-                )
-                .await?;
+                create::check_cover_destination(&anchor, &tail, Some(&route.note))?;
             }
             let destination = Destination::new(anchor, tail);
-            if let Some(origin) =
-                corpus::record_folder_origin_info(provider, &provider_scope, &destination.anchor)
-                    .await
-                    .map_err(|err| provider.collapse_hidden(err))?
-                && origin.project != destination.project
-            {
-                corpus::witness_folder_project_change(provider, &provider_scope)
-                    .map_err(|err| provider.collapse_hidden(err))?;
-            }
             PreparedNoteAction::Move {
                 route,
                 destination,
@@ -2456,17 +2264,7 @@ pub(in crate::mcp) async fn apply_proposal(
                     .map_err(|err| {
                         super::finish_commit_receipt_error(LABEL, !owner.has_real_commit(), err)
                     })?;
-                    let cp = owner.egress_checkpoint();
-                    return receipt_result(
-                        owner,
-                        post_scope,
-                        &route,
-                        committed,
-                        "edited",
-                        super::SpaceWitness::None,
-                        &cp,
-                    )
-                    .await;
+                    return receipt_result(owner, post_scope, &route, committed, "edited").await;
                 }
             }
             let before = snapshot(
@@ -2529,17 +2327,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            let cp = owner.egress_checkpoint();
-            receipt_result(
-                owner,
-                post_scope,
-                &route,
-                result,
-                "edited",
-                super::SpaceWitness::None,
-                &cp,
-            )
-            .await
+            receipt_result(owner, post_scope, &route, result, "edited").await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -2573,17 +2361,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            let cp = owner.egress_checkpoint();
-            receipt_result(
-                owner,
-                post_scope,
-                &route,
-                result,
-                "trashed",
-                super::SpaceWitness::None,
-                &cp,
-            )
-            .await
+            receipt_result(owner, post_scope, &route, result, "trashed").await
         }
         PreparedNoteAction::Move {
             route,
@@ -2625,17 +2403,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 receipt: result.receipt,
                 replayed: result.replayed,
             };
-            let cp = owner.egress_checkpoint();
-            receipt_result(
-                owner,
-                post_scope,
-                &route,
-                result,
-                "moved",
-                super::SpaceWitness::None,
-                &cp,
-            )
-            .await
+            receipt_result(owner, post_scope, &route, result, "moved").await
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
@@ -2671,17 +2439,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            let cp = owner.egress_checkpoint();
-            receipt_result(
-                owner,
-                post_scope,
-                &route,
-                result,
-                "renamed",
-                super::SpaceWitness::None,
-                &cp,
-            )
-            .await
+            receipt_result(owner, post_scope, &route, result, "renamed").await
         }
     }
 }

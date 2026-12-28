@@ -59,8 +59,7 @@ impl ControlCommandsRow {
             }
             _ => return Err(invalid(ValidationReason::InvalidState)),
         };
-        if !receipt.id.is_v1()
-            || receipt.owner.as_str() != self.owner
+        if receipt.owner.as_str() != self.owner
             || !matches!(
                 receipt.paused_reason,
                 None | Some(SchedulePauseReason::Manual)
@@ -138,9 +137,9 @@ impl ControlService {
     ) -> PortFuture<'a, ControlCommit<Option<AgentSchedule>>> {
         Box::pin(async move {
             match &change {
-                Change::Create(input) => ScheduleId::parse_v1(input.id.as_str())?,
-                Change::Update(input) => ScheduleId::parse_v1(input.schedule.as_str())?,
-                Change::Delete(input) => ScheduleId::parse_v1(input.schedule.as_str())?,
+                Change::Create(input) => ScheduleId::parse(input.id.as_str())?,
+                Change::Update(input) => ScheduleId::parse(input.schedule.as_str())?,
+                Change::Delete(input) => ScheduleId::parse(input.schedule.as_str())?,
             };
             ctx.auth().authorize_human_management()?;
             command.require(ctx.auth().principal(), ctx.auth().principal())?;

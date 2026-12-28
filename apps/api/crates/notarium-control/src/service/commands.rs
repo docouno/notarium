@@ -22,15 +22,6 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 
-fn deserialize_v1_request_ids<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<RequestId>, D::Error> {
-    let raw = Vec::<String>::deserialize(deserializer)?;
-    raw.into_iter()
-        .map(|value| RequestId::parse_v1(&value).map_err(serde::de::Error::custom))
-        .collect()
-}
-
 pub(crate) fn command_revocation_event_id(
     owner: &str,
     actor: &str,
@@ -63,7 +54,6 @@ pub(crate) fn command_revocation_event_id(
 pub(super) struct SavedResult<T> {
     #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required")]
     pub value: T,
-    #[serde(deserialize_with = "deserialize_v1_request_ids")]
     pub events: Vec<RequestId>,
 }
 
@@ -131,7 +121,7 @@ impl OperationCommand<'_> {
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        let key = CommandKey::parse_v1(self.command_key)
+        let key = CommandKey::parse(self.command_key)
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         Ok((key, revision))
     }
@@ -206,7 +196,7 @@ impl OperationCommand<'_> {
             }
             _ => return Err(invalid_state()),
         };
-        if !operation.is_v1() || self.operation_id != Some(operation.as_str()) {
+        if self.operation_id != Some(operation.as_str()) {
             return Err(invalid_state());
         }
         Ok(Some((operation, binding)))
@@ -290,7 +280,7 @@ pub(crate) fn validate_command_operation_ref(
             return Err(invalid_state());
         }
         let _ = PrincipalId::parse(&row.actor).map_err(|_| invalid_state())?;
-        let _ = CommandKey::parse_v1(&row.command_key).map_err(|_| invalid_state())?;
+        let _ = CommandKey::parse(&row.command_key).map_err(|_| invalid_state())?;
         let result = reference.safe_result.ok_or_else(invalid_state)?;
         let require_monotonic = || -> Result<(), PortError> {
             if result_revision < row.expected {
@@ -399,7 +389,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
-                if !saved.value.id.is_v1() || !saved.events.is_empty() {
+                if !saved.events.is_empty() {
                     return Err(invalid_state());
                 }
             }
@@ -408,7 +398,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
-                if !saved.value.id.is_v1() || saved.events.as_slice() != [expected_event(0)] {
+                if saved.events.as_slice() != [expected_event(0)] {
                     return Err(invalid_state());
                 }
             }
@@ -417,19 +407,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
-                if !saved.value.id.is_v1()
-                    || saved
-                        .value
-                        .credential
-                        .as_ref()
-                        .is_some_and(|id| !id.is_v1())
-                    || saved
-                        .value
-                        .default_model
-                        .as_ref()
-                        .is_some_and(|id| !id.is_v1())
-                    || !saved.events.is_empty()
-                {
+                if !saved.events.is_empty() {
                     return Err(invalid_state());
                 }
             }
@@ -438,19 +416,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
-                if !saved.value.id.is_v1()
-                    || saved
-                        .value
-                        .credential
-                        .as_ref()
-                        .is_some_and(|id| !id.is_v1())
-                    || saved
-                        .value
-                        .default_model
-                        .as_ref()
-                        .is_some_and(|id| !id.is_v1())
-                    || saved.events.as_slice() != [expected_event(0)]
-                {
+                if saved.events.as_slice() != [expected_event(0)] {
                     return Err(invalid_state());
                 }
             }
@@ -459,10 +425,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderModelInfo>>(result)?;
-                if !saved.value.resource.is_v1()
-                    || !saved.value.model.id.is_v1()
-                    || saved.events.as_slice() != [expected_event(0)]
-                {
+                if saved.events.as_slice() != [expected_event(0)] {
                     return Err(invalid_state());
                 }
             }
@@ -473,7 +436,7 @@ pub(crate) fn validate_command_operation_ref(
                 let saved = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
                 let valid_events = saved.events.as_slice() == [expected_event(0)]
                     || saved.events.as_slice() == [expected_event(0), expected_event(1)];
-                if !saved.value.id.is_v1() || !saved.value.resource.is_v1() || !valid_events {
+                if !valid_events {
                     return Err(invalid_state());
                 }
             }
@@ -499,7 +462,7 @@ pub(crate) fn validate_command_operation_ref(
                         saved.events.is_empty() || saved.events.as_slice() == [expected_event(0)]
                     }
                 };
-                if !saved.value.resource.is_v1() || !saved.value.model.is_v1() || !valid_events {
+                if !valid_events {
                     return Err(invalid_state());
                 }
             }
@@ -571,7 +534,7 @@ impl Command {
         payload: impl Serialize,
         max_bytes: usize,
     ) -> Result<Self, PortError> {
-        CommandKey::parse_v1(identity.key.as_str())?;
+        CommandKey::parse(identity.key.as_str())?;
         let bytes = serde_json::to_vec(&(1, operation, identity.hash, identity.expected, payload))
             .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
         if bytes.len() > max_bytes {
@@ -619,7 +582,6 @@ impl Command {
             if !self.matches(&row) {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
-            validate_command_operation_ref(&row, None)?;
             let result = closed_json::<SavedResult<T>>(
                 row.safe_result
                     .as_deref()

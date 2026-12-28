@@ -104,10 +104,10 @@ impl ProviderService {
                         None
                     };
                     let last_valid = |last: &str| match kind {
-                        "credentials" => CredentialId::parse_v1(last).is_ok(),
-                        "resources" => ProviderResourceId::parse_v1(last).is_ok(),
-                        "models" => ModelProfileId::parse_v1(last).is_ok(),
-                        "attachments" => RequestId::parse_v1(last).is_ok(),
+                        "credentials" => CredentialId::parse(last).is_ok(),
+                        "resources" => ProviderResourceId::parse(last).is_ok(),
+                        "models" => ModelProfileId::parse(last).is_ok(),
+                        "attachments" => RequestId::parse(last).is_ok(),
                         _ => false,
                     };
                     if old.as_ref().is_some_and(|old| {

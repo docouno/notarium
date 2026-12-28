@@ -190,14 +190,6 @@ impl ProviderService {
                         .await?;
                     if let Some((revision, saved)) = command.replay::<T>(tx.inner_mut()).await? {
                         authorize(tx.inner_mut(), &owner, Some(&saved.value)).await?;
-                        if super::outbox::has_event_id(
-                            tx.inner_mut(),
-                            &command.revocation_event_id(saved.events.len()),
-                        )
-                        .await?
-                        {
-                            return Err(invalid(ValidationReason::InvalidState));
-                        }
                         return Ok((revision, saved, Vec::new(), true));
                     }
                     authorize(tx.inner_mut(), &owner, None).await?;

@@ -122,12 +122,14 @@ fn make_simple_intent(
                         rev_id: ev_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: None,
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp,
+                    receipt_only: false,
                 })
             })
         }),

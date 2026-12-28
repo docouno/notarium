@@ -110,7 +110,7 @@ pub(super) async fn exercise(
         .rename_project(ctx.clone(), rename)
         .await
         .unwrap()
-        .value;
+        .into_value();
     let mut archive = mutation(
         ctx,
         SetProjectArchived {
@@ -250,7 +250,7 @@ pub(super) async fn exercise(
         .rename_project(ctx.clone(), rename)
         .await
         .unwrap()
-        .value;
+        .into_value();
     let project = Project {
         archived,
         memory,

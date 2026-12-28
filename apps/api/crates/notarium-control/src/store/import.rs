@@ -210,7 +210,7 @@ impl ControlStore {
             if *version != 1 || state != "migrating" {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            InstallationId::parse_v1(installation_id)?;
+            InstallationId::parse(installation_id)?;
         }
         budget.check(CommitEffect::NotCommitted)?;
         Ok(TargetImport {
@@ -269,7 +269,7 @@ impl TargetImport {
                             if *epoch_version != 1 || state != "migrating" {
                                 return Err(invalid(ValidationReason::InvalidState));
                             }
-                            InstallationId::parse_v1(installation_id)?;
+                            InstallationId::parse(installation_id)?;
                         }
                     }
                     if !has_epoch

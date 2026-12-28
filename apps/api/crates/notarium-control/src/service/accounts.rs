@@ -36,11 +36,6 @@ impl ControlService {
                 if saved.value.id != request.input.account
                     || saved.value.disabled != request.input.disabled
                     || saved.value.revision != revision
-                    || super::outbox::has_event_id(
-                        tx.inner_mut(),
-                        &command.revocation_event_id(saved.events.len()),
-                    )
-                    .await?
                 {
                     return Err(crate::error::invalid(notarium_core::error::ValidationReason::InvalidState));
                 }

@@ -1791,35 +1791,10 @@ async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejec
         current = rebuilt;
     }
 
-    // Legacy non-v1 ClusterId must be rejected by `DerivedStore::apply`.
-    let legacy_cluster = ClusterId::parse("abcdefghijkl").unwrap();
-    let wm = derived.watermarks(&scope.space_id).await.unwrap().unwrap();
-    let legacy_err = derived
-        .apply(&crate::derived::SpaceApply {
-            expected: Some(wm.projected_seq),
-            watermark: wm.clone(),
-            mutations: vec![crate::derived::DerivedMutation::UpsertCluster(
-                crate::derived::ProjectedCluster {
-                    space_id: scope.space_id.clone(),
-                    cluster_id: legacy_cluster,
-                    member_count: 1,
-                    anchor_note_id: note.value.note.clone(),
-                    members_roaring: Vec::new(),
-                    inter_edges_msgpack: Vec::new(),
-                    updated_seq: wm.graph_settled_seq,
-                },
-            )],
-        })
-        .await
-        .expect_err("DerivedStore::apply must reject legacy non-v1 ClusterId");
-    assert!(
-        matches!(
-            legacy_err,
-            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                if diagnostic.reason == ValidationReason::InvalidId
-        ),
-        "expected InvalidId for legacy ClusterId in DerivedStore::apply, got {legacy_err:?}"
-    );
+    // Legacy non-v1 ClusterId is rejected at the type boundary.
+    assert!(ClusterId::parse("abcdefghijkl").is_err());
+    assert!(serde_json::from_value::<ClusterId>(serde_json::json!("abcdefghijkl")).is_err());
+    let _ = derived;
 
     canonical_runtime.shutdown().await.unwrap();
 }

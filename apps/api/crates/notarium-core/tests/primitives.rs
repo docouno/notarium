@@ -8,21 +8,43 @@ use notarium_core::{
 };
 
 #[test]
-fn all_domain_brands_preserve_v1_and_legacy_identity() {
+fn all_domain_brands_enforce_strict_v1_identity() {
+    use std::str::FromStr;
+
     macro_rules! check {
         ($($id:ident),+ $(,)?) => {$ ({
             let id = $id::from_bytes([0xab; 16]);
-            assert_eq!($id::parse_v1(id.as_str()).unwrap(), id);
-            assert_eq!(serde_json::from_str::<$id>(&serde_json::to_string(&id).unwrap()).unwrap(), id);
-            for legacy in ["ab_CD-012345", "FEDCBA9876543210", "nt_123456789"] {
-                let parsed = $id::parse(legacy).unwrap();
-                assert_eq!(parsed.as_str(), legacy);
-                assert!($id::parse_v1(legacy).is_err());
-                assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
-            }
-            for bad in ["", "../file", " nt_123456789", "Тест01234567", "a" ] {
-                assert!($id::parse(bad).is_err(), "{}", stringify!($id));
-                assert!(serde_json::from_value::<$id>(serde_json::json!(bad)).is_err());
+            assert_eq!($id::parse(id.as_str()).unwrap(), id);
+            assert_eq!($id::from_str(id.as_str()).unwrap(), id);
+            assert_eq!($id::try_from(id.as_str().to_owned()).unwrap(), id);
+            assert_eq!(
+                serde_json::from_str::<$id>(&serde_json::to_string(&id).unwrap()).unwrap(),
+                id
+            );
+            for rejected in [
+                "ab_CD-012345",
+                "FEDCBA9876543210",
+                "0123456789abcdef",
+                "Architecture",
+                "nt_123456789",
+                "ses_A0b1C2d3E4_-",
+                &format!("{}{}", $id::PREFIX, "AB".repeat(16)),
+                &format!("{}{}", $id::PREFIX, "ab".repeat(15)),
+                &format!("{}{}", $id::PREFIX, "ab".repeat(17)),
+                "",
+                "../file",
+                " nt_123456789",
+                "Тест01234567",
+                "a",
+            ] {
+                assert!($id::parse(rejected).is_err(), "{} accepted {rejected}", stringify!($id));
+                assert!($id::from_str(rejected).is_err(), "{} from_str accepted {rejected}", stringify!($id));
+                assert!($id::try_from(rejected.to_owned()).is_err(), "{} try_from accepted {rejected}", stringify!($id));
+                assert!(
+                    serde_json::from_value::<$id>(serde_json::json!(rejected)).is_err(),
+                    "{} serde accepted {rejected}",
+                    stringify!($id)
+                );
             }
         })+};
     }
@@ -39,30 +61,30 @@ fn all_domain_brands_preserve_v1_and_legacy_identity() {
         EpisodeId,
         ProviderResourceId,
         CredentialId,
-        ClusterId
+        PrincipalId,
+        InstallationId,
+        GrantId,
+        AuthSessionId,
+        RequestId,
+        CommandKey,
+        ModelProfileId,
+        BodyIdentity,
+        HeaderIdentity,
+        EffectiveReadId,
+        BackupId,
+        OAuthFamilyId,
+        OAuthGrantId,
+        ReservationId,
+        PendingInputId,
+        ArtifactId,
+        ClusterId,
+        ContextSetId,
     );
     assert!(NoteId::parse(SpaceId::from_bytes([2; 16]).as_str()).is_err());
     assert!(NoteId::parse(ClusterId::from_bytes([2; 16]).as_str()).is_err());
     assert!(ClusterId::parse(NoteId::from_bytes([2; 16]).as_str()).is_err());
-    assert!(NoteId::parse_v1(&format!("nt_{}", "AB".repeat(16))).is_err());
-}
-
-#[test]
-fn legacy_episode_prefix_preserves_the_original_identity() {
-    let legacy = "ses_A0b1C2d3E4_-";
-    let episode = EpisodeId::parse(legacy).unwrap();
-    assert_eq!(serde_json::to_value(episode).unwrap(), legacy);
-    assert_eq!(
-        serde_json::from_value::<EpisodeId>(serde_json::json!(legacy))
-            .unwrap()
-            .as_str(),
-        legacy,
-    );
-    assert!(EpisodeId::parse_v1(legacy).is_err());
-    assert!(NoteId::parse(legacy).is_err());
-    for invalid in ["ses_A0b1C2d3E4_", "ses_A0b1C2d3E4_+", "ses_A0b1C2d3E4_--"] {
-        assert!(EpisodeId::parse(invalid).is_err());
-    }
+    assert!(NoteId::parse(&format!("nt_{}", "AB".repeat(16))).is_err());
+    assert!(EpisodeId::parse("ses_A0b1C2d3E4_-").is_err());
 }
 
 #[test]
@@ -229,14 +251,15 @@ fn data_root_never_branches_on_delivery_profile_and_rejects_traversal_inputs() {
     assert_eq!(root.control().to_str(), Some("/data/v1/control.sqlite"));
     assert_eq!(root.canonical().to_str(), Some("/data/v1/canonical.sqlite"));
     assert_eq!(root.manifest().to_str(), Some("/data/v1-epoch.json"));
-    let space = SpaceId::parse("LegacySpace1").unwrap();
+    let space = SpaceId::from_bytes([0x01; 16]);
+    let space_str = space.as_str();
     let generation = ProjectionGeneration::new(2).unwrap();
     let nonce = "0123456789abcdef0123456789abcdef";
     assert_eq!(
         root.space_fast_index_with_nonce(generation, &space, SpaceSeq::new(19).unwrap(), nonce)
             .to_str(),
         Some(
-            "/data/v1/derived_gen_2/spaces/LegacySpace1/fast_index_19_0123456789abcdef0123456789abcdef.mmap"
+            format!("/data/v1/derived_gen_2/spaces/{space_str}/fast_index_19_0123456789abcdef0123456789abcdef.mmap").as_str()
         )
     );
     assert_eq!(
@@ -249,14 +272,14 @@ fn data_root_never_branches_on_delivery_profile_and_rejects_traversal_inputs() {
     assert_eq!(notarium_core::epoch::local_blob_shard(pub_id), "34");
     assert_eq!(
         root.blob(&space, pub_id),
-        std::path::PathBuf::from(format!("/data/blobs/LegacySpace1/34/{pub_id}.zst"))
+        std::path::PathBuf::from(format!("/data/blobs/{space_str}/34/{pub_id}.zst"))
     );
     let tmp_dir =
         std::env::temp_dir().join(format!("notarium-core-cas-shard-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let expected_blob_path = tmp_dir
         .join("blobs")
-        .join("LegacySpace1")
+        .join(space_str)
         .join("34")
         .join(format!("{pub_id}.zst"));
     std::fs::create_dir_all(expected_blob_path.parent().unwrap()).unwrap();

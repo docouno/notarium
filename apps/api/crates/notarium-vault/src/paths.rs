@@ -121,7 +121,7 @@ pub(crate) fn is_note(path: &Path) -> bool {
             .map(lookup_key)
             .and_then(|stem| {
                 stem.rsplit_once(".conflict-")
-                    .map(|(_, id)| RevisionId::parse_v1(id).is_ok())
+                    .map(|(_, id)| RevisionId::parse(id).is_ok())
             })
             .unwrap_or(false)
 }

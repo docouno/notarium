@@ -1,4 +1,4 @@
-//! Branded identities preserve legacy spelling; constructors never obtain entropy.
+//! Branded native v1 identities; constructors never obtain entropy.
 
 use crate::error::{DomainError, DomainResult, ValidationReason};
 use serde::{Deserialize, Serialize};
@@ -12,22 +12,9 @@ fn valid_v1(value: &str, prefix: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
-fn valid_legacy(value: &str) -> bool {
-    (value.len() == 12
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-        || (value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn valid_legacy_episode(value: &str) -> bool {
-    value
-        .strip_prefix("ses_")
-        .is_some_and(|suffix| suffix.len() == 12 && valid_legacy(suffix))
-}
 
 macro_rules! ids {
-    ($($name:ident => $prefix:literal $(=> $legacy:ident)?),+ $(,)?) => {$ (
+    ($($name:ident => $prefix:literal),+ $(,)?) => {$ (
         #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "String")]
         pub struct $name(String);
@@ -36,18 +23,12 @@ macro_rules! ids {
             pub fn from_bytes(bytes: [u8; 16]) -> Self {
                 Self(format!("{}{:032x}", Self::PREFIX, u128::from_be_bytes(bytes)))
             }
-            pub fn parse_v1(value: &str) -> DomainResult<Self> {
-                if valid_v1(value, Self::PREFIX) { Ok(Self(value.to_owned())) }
-                else { Err(DomainError::validation(ValidationReason::InvalidId)) }
-            }
-            pub fn is_v1(&self) -> bool {
-                valid_v1(&self.0, Self::PREFIX)
-            }
             pub fn parse(value: &str) -> DomainResult<Self> {
-                if valid_v1(value, Self::PREFIX) || valid_legacy(value) $(|| $legacy(value))? {
+                if valid_v1(value, Self::PREFIX) {
                     Ok(Self(value.to_owned()))
+                } else {
+                    Err(DomainError::validation(ValidationReason::InvalidId))
                 }
-                else { Err(DomainError::validation(ValidationReason::InvalidId)) }
             }
             pub fn as_str(&self) -> &str { &self.0 }
         }
@@ -68,7 +49,7 @@ macro_rules! ids {
 ids! {
     SpaceId => "sp_", FolderId => "fld_", NoteId => "nt_", RevisionId => "rev_",
     ViewKey => "v_", ChatThreadId => "thr_", AgentRunId => "run_", ScheduleId => "sch_",
-    JobId => "job_", EpisodeId => "ses_" => valid_legacy_episode,
+    JobId => "job_", EpisodeId => "ses_",
     ProviderResourceId => "prv_",
     CredentialId => "crd_", PrincipalId => "principal_", InstallationId => "install_",
     GrantId => "grant_", AuthSessionId => "auth_", RequestId => "request_",

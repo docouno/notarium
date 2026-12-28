@@ -363,6 +363,7 @@ impl CanonicalStore {
                             rev_id: rev_id.clone(),
                             lifecycle: spec.lifecycle,
                             doc_class: Some(spec.doc_class),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         });
                         summaries.push(ChangedNoteSummaryV1 {
                             note_id: spec.note_id.clone(),
@@ -401,6 +402,7 @@ impl CanonicalStore {
                         receipt_sanitized_blob: resp.clone(),
                         receipt_owner_note_ids: owner_notes,
                         response_bytes: resp,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -626,12 +628,14 @@ impl CanonicalStore {
                             rev_id,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -845,12 +849,14 @@ impl CanonicalStore {
                             rev_id: purge_rev,
                             lifecycle: Lifecycle::Purged,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -908,8 +914,9 @@ impl CanonicalStore {
                                 "INSERT INTO change_log (
                                     space_id, space_seq, history_incarnation, command_id,
                                     command_first_seq, command_last_seq, entity_type, entity_id,
-                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
-                                ) VALUES (?, ?, ?, ?, ?, ?, 'folder', ?, 'edit', ?, 'active', NULL, NULL, ?)",
+                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms,
+                                    folder_effects
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'folder', ?, 'edit', ?, 'active', NULL, NULL, ?, 0)",
                             )
                             .bind(scope_cl.space_id.as_str())
                             .bind(s as i64)
@@ -948,8 +955,9 @@ impl CanonicalStore {
                                 "INSERT INTO change_log (
                                     space_id, space_seq, history_incarnation, command_id,
                                     command_first_seq, command_last_seq, entity_type, entity_id,
-                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
-                                ) VALUES ($1, $2, $3, $4, $5, $6, 'folder', $7, 'edit', $8, 'active', NULL, NULL, $9)",
+                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms,
+                                    folder_effects
+                                ) VALUES ($1, $2, $3, $4, $5, $6, 'folder', $7, 'edit', $8, 'active', NULL, NULL, $9, 0)",
                             )
                             .bind(scope_cl.space_id.as_str())
                             .bind(s as i64)

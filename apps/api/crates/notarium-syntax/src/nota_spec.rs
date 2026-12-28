@@ -40,16 +40,9 @@ pub enum SourceScope {
     Folder,
 }
 
-fn deserialize_v1_folder_id<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<FolderId, D::Error> {
-    let raw = String::deserialize(deserializer)?;
-    FolderId::parse_v1(&raw).map_err(serde::de::Error::custom)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SourceFolder {
-    Id(#[serde(deserialize_with = "deserialize_v1_folder_id")] FolderId),
+    Id(FolderId),
     Path(String),
 }
 
@@ -559,7 +552,7 @@ fn parse_source(fields: &Fields, may_inherit_folder: bool) -> DomainResult<ViewS
 }
 
 fn parse_source_folder(value: &str) -> DomainResult<SourceFolder> {
-    if let Ok(id) = FolderId::parse_v1(value) {
+    if let Ok(id) = FolderId::parse(value) {
         return Ok(SourceFolder::Id(id));
     }
     // Root-relative path lookup belongs to the retained projection cut.

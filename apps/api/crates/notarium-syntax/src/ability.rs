@@ -156,7 +156,7 @@ pub fn parse_skill_link(raw: &str) -> DomainResult<AbilitySkillLink> {
             note_id: NoteId::parse(note)?,
         });
     }
-    if let Ok(note_id) = NoteId::parse_v1(trimmed) {
+    if let Ok(note_id) = NoteId::parse(trimmed) {
         return Ok(AbilitySkillLink::Note {
             space_id: None,
             note_id,
@@ -443,16 +443,19 @@ mod tests {
                 note_id: v1_note,
             }
         );
-        // Legacy note IDs remain unambiguously addressable via `note:<space>:<note>`.
+        // Cross-Space note links require native v1 IDs and reject legacy spellings.
         let sp = SpaceId::from_bytes([9; 16]);
-        let legacy = format!("note:{}:architecture", sp.as_str());
+        let scoped_note = NoteId::from_bytes([10; 16]);
+        let scoped = format!("note:{}:{}", sp.as_str(), scoped_note.as_str());
         assert_eq!(
-            parse_skill_link(&legacy).unwrap(),
+            parse_skill_link(&scoped).unwrap(),
             AbilitySkillLink::Note {
-                space_id: Some(sp),
-                note_id: NoteId::parse("architecture").unwrap(),
+                space_id: Some(sp.clone()),
+                note_id: scoped_note,
             }
         );
+        let legacy = format!("note:{}:architecture", sp.as_str());
+        assert!(parse_skill_link(&legacy).is_err());
     }
 
     #[test]

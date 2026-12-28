@@ -1591,12 +1591,14 @@ impl CanonicalStore {
                             rev_id: ev_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -2517,6 +2519,16 @@ impl CanonicalStore {
                         }
                         .into());
                     }
+                    crate::domain::common::check_folder_portable_note_collision_tx(
+                        tx,
+                        &spec.scope.space_id,
+                        &item_ctx.root_folder_id,
+                        &parent_id,
+                        &spec.slug,
+                        &slug_fold,
+                        false,
+                    )
+                    .await?;
 
                     if let Some(pf) = &project_slug_fold
                         && active_project_slug_exists(tx, &spec.scope.space_id, pf).await?
@@ -2660,12 +2672,14 @@ impl CanonicalStore {
                             rev_id,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: response_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -2849,6 +2863,16 @@ impl CanonicalStore {
                                 }
                                 .into());
                             }
+                            crate::domain::common::check_folder_portable_note_collision_tx(
+                                tx,
+                                &scope_cl.space_id,
+                                &item_ctx.root_folder_id,
+                                &parent_id,
+                                &folder_row.slug,
+                                &folder_row.slug_fold,
+                                false,
+                            )
+                            .await?;
                             if let Some(proj_fold) = &folder_row.project_slug_fold
                                 && active_project_slug_exists(tx, &scope_cl.space_id, proj_fold)
                                     .await?
@@ -2919,6 +2943,7 @@ impl CanonicalStore {
                         }
                     }
 
+                    let folder_is_project = folder_row.is_project;
                     let meta_bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
                         FolderRevisionMetadata {
                             lifecycle: target_lifecycle,
@@ -2958,12 +2983,18 @@ impl CanonicalStore {
                             rev_id: new_rev,
                             lifecycle: target_lifecycle,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects {
+                                physical_path_changed: true,
+                                project_boundary_changed: folder_is_project,
+                                project_metadata_changed: false,
+                            },
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: response_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes,
+                        receipt_only: false,
                     })
                 })
             }),

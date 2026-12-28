@@ -214,8 +214,14 @@ impl Workload<'_> {
             new_parent: Some(parent.clone()),
         });
         command.preconditions.revision = Some(self.revision(folder).await);
-        self.change(self.store.move_folder(self.fixture.ctx(), command))
-            .await
+        let fut = self.store.move_folder(self.fixture.ctx(), command);
+        self.change(Box::pin(async move {
+            Ok(fut
+                .await?
+                .into_applied()
+                .expect("benchmark move_folder must move to a distinct parent"))
+        }))
+        .await
     }
 
     async fn set_archived(&mut self, folder: &FolderId, archived: bool) -> StructuralChange {

@@ -8,19 +8,20 @@ and transports belong to their respective runtime owners. The
 
 ## Values and admission
 
-ID brands preserve their exact spelling. Minted v1 IDs contain a type prefix and
-32 lowercase hexadecimal digits; checked legacy IDs retain their existing
-12-character URL-safe or 16-character hexadecimal spelling. Constructors take
-caller-supplied entropy. Sequence newtypes reject values above signed 64-bit
-storage limits and checked increments never wrap. Dates validate the calendar;
-timestamps normalize RFC 3339 offsets without dropping nanosecond precision.
-The domain accepts UTC years 0000–9999 and at most nine fractional digits.
-Out-of-range UTC conversions and leap seconds return `InvalidTimestamp`; they
-are never clamped to a different instant.
+ID brands preserve their exact spelling and accept strictly native v1 IDs: a
+type prefix followed by 32 lowercase hexadecimal digits (`<prefix><32hex>`).
+Legacy v0 identifier parsing and v0-to-v1 remapping belong exclusively to the
+offline `notarium-migrate` tool and never appear in the v1 runtime. Constructors
+take caller-supplied entropy. Sequence newtypes reject values above signed
+64-bit storage limits and checked increments never wrap. Dates validate the
+calendar; timestamps normalize RFC 3339 offsets without dropping nanosecond
+precision. The domain accepts UTC years 0000–9999 and at most nine fractional
+digits. Out-of-range UTC conversions and leap seconds return `InvalidTimestamp`;
+they are never clamped to a different instant.
 
-Credential key IDs have a separate native grammar: `ck_` followed by 24 lowercase
-hexadecimal digits derived from twelve HKDF output bytes. They do not use the
-generic ID minting or legacy-ID parser.
+Credential key IDs (`ck_` followed by 24 lowercase hexadecimal digits) and
+credential token IDs (12 lowercase hexadecimal digits) keep their dedicated
+native grammars outside the generic entity ID macro.
 
 `StorageEpochFacts` describes observations made by the runtime. The pure
 classifier distinguishes an evidenced empty root, ready v1, migration in progress,
@@ -161,29 +162,34 @@ in-flight calls immediately through `SessionRevocationPort`
 Note origins bind the class and nearest project at disclosure. Chat origins
 include their canonical digest and optional project. Current taint remains
 authoritative. Folder and Space metadata carry their own canonical revision
-or digest. A folder digest can match across two different grants. Dispatch
-also checks that the original rendering contains no hidden ancestors under the
-current grant and consent. If a folder proof or note path reveals parents above
-the project, its derivatives retain a Space-wide metadata requirement. The same
-requirement applies when a historical note belongs to different projects at the
-selected, write-time and current placements. Each derived chat entry records its branch's monotonic
-`BranchEgressScope` (disclosed classes, project confinement and bounded
-note/folder egress witnesses) alongside `compacts_through` on compaction
-summaries and temporal redaction checks comparing `chat_entries.redacted_at_seq`
-against each derived entry's `created_space_seq`. When exact witnesses in a
-single class/project bucket reach `BUCKET_COLLAPSE_THRESHOLD`, the canonical
-store rejects caller-supplied buckets and performs server-owned bucket collapse
-after live verification, stamping a per-Space `(verified_incarnation, verified_at_seq)`
-watermark that fails closed (`SourceMismatch`) if any subsequent egress-relevant
-mutation appears in `idx_change_log_egress_fence`.
-Each note bucket also retains whether every member was verified as a Space
-service by canonical placement. Only these groups survive marking the Space
-root as a project. Adding an ordinary member clears that exemption, including
-when the member is absorbed into an existing bucket. Documents of the same
-class can have different placements.
+or digest. A folder digest can match across two different grants. Each derived
+chat entry records its branch's monotonic 4-field `BranchEgressScope`
+(`class_scopes`, `folder_scopes`, `disclosed_notes`, `system_ability`) alongside
+`compacts_through` on compaction summaries and temporal redaction checks
+comparing `chat_entries.redacted_at_seq` against each derived entry's
+`created_space_seq`.
+`class_scopes` and `folder_scopes` keep explicit `(space, project_or_wide)`
+tuples without absorbing `Some(project)` into `None`, so trashing or purging a
+referenced project remains detectable. Keepers never record `DocClass::Skill` in
+`class_scopes`; disclosed skills are always recorded as exact `NoteRef`s in
+`disclosed_notes` (or `system_ability`).
+In `acquire_egress`, Canonical verifies each active `class_scope`,
+`folder_scope`, and `disclosed_note` (`Lifecycle::Active` and active ancestry,
+preserving archived projects as discovery-only), stages read taint via
+`EngineAuthContext::check_read`, and populates
+`ProviderEgressLease::verified_disclosed_notes()` with live
+`ResolvedDisclosedNote { class, project, space_ability }` facts so Control
+revalidates `allowed_classes`, `project_only`, `Profile` restrictions, and
+`space_ability` against the exact live placement before dispatch. Exceeding
+scope bounds (`MAX_CLASS_SCOPES`, `MAX_FOLDER_SCOPES`, `MAX_DISCLOSED_NOTES`,
+or `MAX_BYTES`) fails closed with `BudgetExceeded` before irreversible writes
+without silently widening scope.
 `ClassEgressFence::revalidate` checks the exact source and current provider
-disclosure before dispatch. The metadata port carries identities, placement,
-lifecycle and proofs.
+disclosure before dispatch. Folder change events carry explicit
+`FolderChangeEffects` (`physical_path_changed`, `project_boundary_changed`,
+`project_metadata_changed`) so Search and Vault react only to relevant folder
+mutations. The metadata port carries identities, placement, lifecycle and
+proofs.
 
 Completion messages retain roles, classified parts and ordered tool-call/result
 associations. `ProviderInstruction` carries trusted orchestration text on `System`,

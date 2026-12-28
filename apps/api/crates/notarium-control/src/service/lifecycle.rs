@@ -68,8 +68,6 @@ impl ControlOperationsRow {
     ) -> Result<(PendingLifecycle, Option<SpaceReceipt>), PortError> {
         let (pending, receipt) = self.decode_operation::<PendingLifecycle>("lifecycle")?;
         if pending.version != 1
-            || !pending.key.is_v1()
-            || !pending.event.is_v1()
             || pending.scope.space_id.as_str() != self.target_space
             || pending.lifecycle == SpaceLifecycle::Closing
             || pending.revision != next(pending.expected.get() as i64)?
@@ -287,7 +285,7 @@ impl ControlService {
             };
             Box::pin(self.finish_lifecycle(
                 budget,
-                &RequestId::parse_v1(&pending.operation_id)?,
+                &RequestId::parse(&pending.operation_id)?,
                 false,
             ))
             .await?;

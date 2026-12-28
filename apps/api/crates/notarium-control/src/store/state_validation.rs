@@ -79,7 +79,7 @@ impl ScheduleRunGuard {
         }
         let project = keeper_project_folder_id.map(FolderId::parse).transpose()?;
         let expected = schedule_log_id(
-            &ScheduleId::parse_v1(schedule_id)?,
+            &ScheduleId::parse(schedule_id)?,
             &self.owner_id,
             &schedule_space,
             project.as_ref(),
@@ -369,8 +369,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             revision,
         } => {
             PrincipalId::parse(owner_id)?;
-            ProviderResourceId::parse_v1(resource_id)?;
-            notarium_core::ids::ModelProfileId::parse_v1(model_id)?;
+            ProviderResourceId::parse(resource_id)?;
+            notarium_core::ids::ModelProfileId::parse(model_id)?;
             if !matches!(model_kind.as_str(), "completion" | "embedding") || *revision < 0 {
                 return Err(invalid(ValidationReason::InvalidState));
             }
@@ -458,11 +458,11 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             redacted,
             ..
         } => {
-            RequestId::parse_v1(call_id)?;
-            RequestId::parse_v1(request_id)?;
+            RequestId::parse(call_id)?;
+            RequestId::parse(request_id)?;
             PrincipalId::parse(principal)?;
             if let Some(agent) = agent {
-                AgentRunId::parse_v1(agent)?;
+                AgentRunId::parse(agent)?;
             }
             parse::<AgentOperation>(&serde_json::to_string(tool).expect("string"))?;
             parse::<AgentTransport>(&serde_json::to_string(transport).expect("string"))?;
@@ -498,7 +498,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             created_at,
             expires_at,
         } => {
-            RequestId::parse_v1(call_id)?;
+            RequestId::parse(call_id)?;
             let value: AgentCallDetail = parse(payload)?;
             if value.resources.len() > 200
                 || value.counters.len() > 200
@@ -522,13 +522,13 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             top_score,
             ..
         } => {
-            RequestId::parse_v1(retrieval_id)?;
+            RequestId::parse(retrieval_id)?;
             PrincipalId::parse(principal)?;
             if let Some(agent) = agent {
-                AgentRunId::parse_v1(agent)?;
+                AgentRunId::parse(agent)?;
             }
             if let Some(call) = call_id {
-                RequestId::parse_v1(call)?;
+                RequestId::parse(call)?;
             }
             parse::<RetrievalKind>(query_summary)?;
             parse::<ContentDigest>(filters)?;
@@ -562,7 +562,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             note_refs,
             ..
         } => {
-            ContextSetId::parse_v1(set_id)?;
+            ContextSetId::parse(set_id)?;
             let notes: Vec<NoteRef> = parse(note_refs)?;
             if notes.len() > 200 || name.is_empty() || name.chars().count() > 128 {
                 return Err(invalid(ValidationReason::InvalidLimit));
@@ -576,7 +576,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             owner_id,
             ..
         } => {
-            ContextSetId::parse_v1(set_id)?;
+            ContextSetId::parse(set_id)?;
             scope(target_kind, target_id, target_space, owner_id)?;
         }
         TargetRecord::ContextScopePins {
@@ -598,7 +598,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             scope(target_kind, target_id, target_space, owner_id)?;
             match entry_kind.as_str() {
                 "set" => {
-                    ContextSetId::parse_v1(entry_ref)?;
+                    ContextSetId::parse(entry_ref)?;
                 }
                 "note" => {
                     canonical::<NoteRef>(entry_ref)?;
@@ -659,7 +659,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             owner_call,
             ..
         } => {
-            notarium_core::ids::CommandKey::parse_v1(request_key)?;
+            notarium_core::ids::CommandKey::parse(request_key)?;
             if actor.is_empty()
                 || actor.len() > 512
                 || operation.is_empty()
@@ -676,7 +676,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                     if call_id.len() > 256 {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    notarium_core::ids::RequestId::parse_v1(call_id)?;
+                    notarium_core::ids::RequestId::parse(call_id)?;
                 }
                 ("shared" | "committed", None) => {}
                 _ => return Err(invalid(ValidationReason::InvalidState)),

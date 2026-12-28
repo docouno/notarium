@@ -228,8 +228,9 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
             .unwrap();
         let mut view = projection.snapshot.write().unwrap();
         view.folder(parent.clone(), destination.clone());
-        view.advance(moved.receipt.seq());
-        moved.receipt.seq()
+        let seq = moved.receipt().unwrap().seq();
+        view.advance(seq);
+        seq
     };
 
     // The grant starts inside the project. Move the whole subtree back out
@@ -621,8 +622,9 @@ async fn move_from_space_root_into_denied_project(store: Arc<CanonicalStore>, ro
             .unwrap();
         let mut view = projection.snapshot.write().unwrap();
         view.folder(movable.clone(), destination.clone());
-        view.advance(moved.receipt.seq());
-        moved.receipt.seq()
+        let seq = moved.receipt().unwrap().seq();
+        view.advance(seq);
+        seq
     };
 
     // Both a move and a mark can change an unscoped note's project while

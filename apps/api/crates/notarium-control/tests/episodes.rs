@@ -117,7 +117,7 @@ async fn exercise(pg: bool) {
         identity: identity(&service, &ctx, 1).await,
         input: StartEpisode {
             selector: EpisodeSelector::New {
-                requested: EpisodeId::parse("ses_A0b1C2d3E4_-").unwrap(),
+                requested: EpisodeId::from_bytes([0xb1; 16]),
                 name: Some("working".into()),
             },
             project_hint: Some(project.clone()),
@@ -133,7 +133,7 @@ async fn exercise(pg: bool) {
     let replay = replay.unwrap();
     assert_eq!(one.revision, replay.revision);
     let mut original = result(one.value);
-    assert_eq!(original.id.as_str(), "ses_A0b1C2d3E4_-");
+    assert_eq!(original.id, EpisodeId::from_bytes([0xb1; 16]));
     assert_eq!(original.id, result(replay.value).id);
     assert_eq!(original.project_hint, Some(project.clone()));
     assert_eq!(
@@ -199,7 +199,7 @@ async fn exercise(pg: bool) {
                 identity: identity(&service, &ctx, 25).await,
                 input: StartEpisode {
                     selector: EpisodeSelector::New {
-                        requested: EpisodeId::parse("ses_DupName00001").unwrap(),
+                        requested: EpisodeId::from_bytes([0xb2; 16]),
                         name: Some("working".into()),
                     },
                     project_hint: None,
@@ -404,7 +404,7 @@ async fn exercise(pg: bool) {
                     identity: identity(&service, &amb_ctx, 46).await,
                     input: StartEpisode {
                         selector: EpisodeSelector::New {
-                            requested: EpisodeId::parse("ses_AmbShar00002").unwrap(),
+                            requested: EpisodeId::from_bytes([0xb3; 16]),
                             name: Some("shared-only-name".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
@@ -498,7 +498,7 @@ async fn exercise(pg: bool) {
                 identity: identity(&service, &amb_ctx, 47).await,
                 input: StartEpisode {
                     selector: EpisodeSelector::New {
-                        requested: EpisodeId::parse("ses_AmbPers00001").unwrap(),
+                        requested: EpisodeId::from_bytes([0xb4; 16]),
                         name: None,
                     },
                     project_hint: None,
@@ -572,7 +572,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                     identity: identity(service, amb_ctx, 50).await,
                     input: StartEpisode {
                         selector: EpisodeSelector::New {
-                            requested: EpisodeId::parse("ses_AmbShar00003").unwrap(),
+                            requested: EpisodeId::from_bytes([0xb5; 16]),
                             name: Some("sibling-shared".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
@@ -698,7 +698,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                     identity: identity(service, &other_member_ctx, 53).await,
                     input: StartEpisode {
                         selector: EpisodeSelector::New {
-                            requested: EpisodeId::parse("ses_OthRev000001").unwrap(),
+                            requested: EpisodeId::from_bytes([0xb6; 16]),
                             name: Some("revoked-space-ep".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
@@ -771,7 +771,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                     identity: identity(service, amb_ctx, 56).await,
                     input: StartEpisode {
                         selector: EpisodeSelector::New {
-                            requested: EpisodeId::parse("ses_UnpinRun0001").unwrap(),
+                            requested: EpisodeId::from_bytes([0xb7; 16]),
                             name: None,
                         },
                         project_hint: None,
@@ -845,7 +845,7 @@ async fn exercise_shared_isolation_and_revoked_space(
         scope: AbilityScope::System,
         revision: RevisionId::from_bytes([0xA1; 16]),
     };
-    let missing_ep_id = EpisodeId::parse("ses_AtomMiss0001").unwrap();
+    let missing_ep_id = EpisodeId::from_bytes([0xb8; 16]);
     let missing_res = service
         .start_or_resume_episode(
             amb_ctx.clone(),
@@ -877,7 +877,7 @@ async fn exercise_shared_isolation_and_revoked_space(
         identity: identity(service, amb_ctx, 58).await,
         input: StartEpisode {
             selector: EpisodeSelector::New {
-                requested: EpisodeId::parse("ses_AtomLive0001").unwrap(),
+                requested: EpisodeId::from_bytes([0xb9; 16]),
                 name: Some("atomic-live-role".into()),
             },
             project_hint: None,
@@ -918,7 +918,7 @@ async fn exercise_shared_isolation_and_revoked_space(
     );
     assert_eq!(atomic_replayed.id, atomic_created.id);
     assert!(atomic_replayed.active_role.is_none());
-    let muted_ep_id = EpisodeId::parse("ses_AtomMute0001").unwrap();
+    let muted_ep_id = EpisodeId::from_bytes([0xba; 16]);
     not_found(
         service
             .start_or_resume_episode(
@@ -981,7 +981,7 @@ async fn exercise_shared_isolation_and_revoked_space(
             .unwrap(),
         budget(),
     );
-    let ro_ep_id = EpisodeId::parse("ses_AtomRead0001").unwrap();
+    let ro_ep_id = EpisodeId::from_bytes([0xbb; 16]);
     let ro_err = service
         .start_or_resume_episode(
             ro_ctx,

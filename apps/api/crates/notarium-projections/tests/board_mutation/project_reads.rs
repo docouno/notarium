@@ -70,6 +70,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         store, runtime,
     ))
     .await;
+    Box::pin(lagged_read_survives_revision_journal_gap_and_enforces_origins(store, runtime)).await;
     Box::pin(project_listings(store, runtime)).await;
 }
 
@@ -759,7 +760,7 @@ async fn folder_page_during_move(store: &CanonicalStore, runtime: &ProjectorRunt
         store.read_projection_revision_origins(
             &projection,
             &scope,
-            moved.receipt.seq(),
+            moved.receipt().unwrap().seq(),
             vec![child.note.clone()],
         )
     };
@@ -1271,4 +1272,162 @@ async fn recursive_project_trash_listing_preserves_trashed_covers(
             "trashed project cover and subfolder covers must appear in recursive trash listing ({mask:?}): {ids:?}"
         );
     }
+}
+
+async fn lagged_read_survives_revision_journal_gap_and_enforces_origins(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    let (scope, owner) = open_space(store).await;
+    let team = folder(store, &owner, None, "team", true).await.unwrap();
+    let docs = folder(store, &owner, None, "docs", true).await.unwrap();
+    let api = folder(store, &owner, Some(docs), "api", false)
+        .await
+        .unwrap();
+    let secret = create_note(
+        store,
+        &owner,
+        Some(api.clone()),
+        "secret",
+        "# Secret".into(),
+    )
+    .await;
+    // Populate > 200 notes under `team` so the lagged fallback exercises
+    // `read_projection_superseded_notes_page` rather than the <= 200 shortcut.
+    for i in 0..205 {
+        create_note(
+            store,
+            &owner,
+            Some(team.clone()),
+            &format!("note-{i:03}"),
+            format!("# Note {i}"),
+        )
+        .await;
+    }
+    let api_rev = store
+        .resolve_folder_path(owner.clone(), Some(api.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let mut move_req = mutation(
+        &owner,
+        MoveFolder {
+            folder: api.clone(),
+            new_parent: Some(team.clone()),
+        },
+    );
+    move_req.preconditions.revision = Some(api_rev);
+    store.move_folder(owner.clone(), move_req).await.unwrap();
+    sync(store, runtime, &scope).await;
+
+    let engine = runtime.engine();
+    let mut pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    // Editing `secret` after its folder moved into `team` makes the projected
+    // revision historical with write-time origin in `docs`.
+    rename(store, &owner, &secret, "secret-v2").await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Force a live change-journal gap (as on cold restart or journal overflow)
+    // so `permit.revisions_since(projected_seq)` returns `None`.
+    store.clear_revision_journal_for_test(&scope).await;
+
+    let pat = project_pat(&owner, &team);
+
+    // Large bitmap (> 200): scans superseded notes via Canonical without
+    // returning `CursorStale` and filters out `secret` by write-time origin.
+    let mut team_query = listing(&team);
+    team_query.limit = PageLimit::new(200).unwrap();
+    let page1 = engine
+        .list_notes(
+            pat.clone(),
+            ReadRequest::Open {
+                query: team_query,
+                causal: causal(),
+            },
+        )
+        .await
+        .expect("large lagged read must survive live revision journal gap");
+    let mut seen: BTreeSet<NoteId> = page1
+        .children
+        .items
+        .iter()
+        .map(|c| c.document.provenance().reference().note_id.clone())
+        .collect();
+    if let Some(next) = page1.children.next {
+        let page2 = engine
+            .list_notes(pat.clone(), ReadRequest::Continue { cursor: next })
+            .await
+            .expect("second page of lagged read must succeed");
+        seen.extend(
+            page2
+                .children
+                .items
+                .iter()
+                .map(|c| c.document.provenance().reference().note_id.clone()),
+        );
+    }
+    assert_eq!(seen.len(), 205);
+    assert!(
+        !seen.contains(&secret.note),
+        "historical revision written in `docs` must stay hidden from `team` PAT across journal gap"
+    );
+
+    // Small bitmap (<= 200): direct origin check preserves write-time binding
+    // for owner cards and hides `secret` from the narrower `team` PAT.
+    let owner_api = engine
+        .list_notes(
+            owner.clone(),
+            ReadRequest::Open {
+                query: listing(&api),
+                causal: causal(),
+            },
+        )
+        .await
+        .expect("small lagged owner read must survive live revision journal gap");
+    assert_eq!(owner_api.children.items.len(), 1);
+    assert!(
+        owner_api.children.items[0]
+            .document
+            .provenance()
+            .can_view(pat.auth())
+            .is_err(),
+        "owner card must retain write-time origin binding across journal gap"
+    );
+    let pat_api = engine
+        .list_notes(
+            pat.clone(),
+            ReadRequest::Open {
+                query: listing(&api),
+                causal: causal(),
+            },
+        )
+        .await
+        .expect("small lagged PAT read must survive live revision journal gap");
+    assert!(pat_api.children.items.is_empty());
+
+    drop(pause);
+    sync(store, runtime, &scope).await;
+    let pat_after = engine
+        .list_notes(
+            pat,
+            ReadRequest::Open {
+                query: listing(&api),
+                causal: causal(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pat_after.children.items.len(), 1);
+    assert_eq!(
+        pat_after.children.items[0]
+            .document
+            .provenance()
+            .reference()
+            .note_id,
+        secret.note
+    );
 }

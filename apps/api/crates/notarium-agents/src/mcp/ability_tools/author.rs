@@ -225,7 +225,6 @@ async fn resolve_target_scope(
         base.clone(),
         directory,
         DocClass::Skill,
-        corpus::ReadOnlyReconfinement::Immediate,
     )
     .await?;
     Ok((
@@ -266,8 +265,7 @@ async fn resolve_role_skill_refs(
     for raw in raw_skills {
         let trimmed = raw.trim();
         let summary = if let Some(explicit) =
-            super::parse_explicit_identity_scoped(call, trimmed, space, project, false, None)
-                .await?
+            super::parse_explicit_identity_scoped(call, trimmed, space, project, false).await?
         {
             explicit.into_summary(call).await?
         } else {

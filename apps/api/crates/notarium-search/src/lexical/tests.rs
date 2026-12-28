@@ -1805,3 +1805,205 @@ fn asymmetric_fallback_trigger_and_limit_controls_relaxed_backfill() {
     assert_eq!(sufficient.strict_len, 2);
     assert_eq!(sufficient.hits.len(), 2);
 }
+
+#[test]
+fn lazy_note_mask_short_circuits_empty_filters_and_materializes_on_sparse_scans() {
+    let scratch = TestDir::new();
+    let total = 120u32;
+    let ids: Vec<NoteId> = (1..=total).map(ordinal_note_id).collect();
+    let snapshot = Snapshot::new(ids.iter().cloned());
+    let index = LexicalIndex::create(&scratch.0).unwrap();
+    let folder = FolderDictionary::default()
+        .insert(FolderId::from_bytes([1; 16]))
+        .unwrap();
+    let docs: Vec<SearchContent> = (1..=total)
+        .map(|i| {
+            let body = if i == 110 || i == 115 {
+                "common needle"
+            } else {
+                "common"
+            };
+            note_with_class(body, i, DocClass::UserDoc, &snapshot.cut.scope)
+        })
+        .collect();
+    let updates: Vec<Update<'_>> = docs
+        .iter()
+        .map(|content| Update::Note {
+            content,
+            title: "",
+            folder,
+        })
+        .collect();
+    index.apply(&WriterPool::default(), &updates).unwrap();
+
+    // Empty notes or folders bitmaps short-circuit with zero snapshot lookups.
+    let empty_bitmap = Bitmap::new();
+    let empty_notes_filter = LexicalFilter::new(
+        &snapshot,
+        None,
+        Some(&empty_bitmap),
+        [DocClass::UserDoc],
+        false,
+    );
+    snapshot.lookups.store(0, Ordering::Relaxed);
+    assert!(
+        index
+            .search("common", &empty_notes_filter, 10, 10, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index
+            .search("", &empty_notes_filter, 10, 10, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(snapshot.lookups.load(Ordering::Relaxed), 0);
+
+    let empty_folders_filter = LexicalFilter::new(
+        &snapshot,
+        Some(Arc::new(Bitmap::new())),
+        None,
+        [DocClass::UserDoc],
+        false,
+    );
+    assert!(
+        index
+            .search("common", &empty_folders_filter, 10, 10, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index
+            .search("", &empty_folders_filter, 10, 10, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(snapshot.lookups.load(Ordering::Relaxed), 0);
+
+    // Sparse filter above EAGER_NOTE_MASK_LIMIT (32) crosses the lazy materialization
+    // threshold on a broad scan and avoids looking up every doc while returning exact hits.
+    let mut sparse = Bitmap::new();
+    for dense_idx in 80..120 {
+        sparse.add(dense_idx);
+    }
+    let excluded = BTreeSet::from([ordinal_note_id(81)]);
+    let sparse_filter =
+        LexicalFilter::new(&snapshot, None, Some(&sparse), [DocClass::UserDoc], false)
+            .excluding(&excluded);
+
+    let expected_first_ten: Vec<_> = (82..=91)
+        .map(|ord| HitKey::Note(ordinal_note_id(ord)))
+        .collect();
+
+    snapshot.lookups.store(0, Ordering::Relaxed);
+    let scored = index
+        .search("common", &sparse_filter, 10, 10, false)
+        .unwrap();
+    assert_eq!(
+        scored.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
+        expected_first_ten
+    );
+    assert!(
+        snapshot.lookups.load(Ordering::Relaxed) <= 32,
+        "sparse scored query should materialize note_mask instead of looking up all 120 docs"
+    );
+
+    snapshot.lookups.store(0, Ordering::Relaxed);
+    let browsed = index.search("", &sparse_filter, 10, 10, true).unwrap();
+    assert_eq!(
+        browsed.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
+        expected_first_ten
+    );
+    assert!(
+        snapshot.lookups.load(Ordering::Relaxed) <= 32,
+        "sparse browse query should materialize note_mask instead of looking up all 120 docs"
+    );
+
+    // Ultra-selective filter (<= EAGER_NOTE_MASK_LIMIT) builds note_mask eagerly with 0 lookup() calls.
+    let mut tiny = Bitmap::new();
+    tiny.add(109); // ordinal_note_id(110)
+    tiny.add(114); // ordinal_note_id(115)
+    let tiny_filter = LexicalFilter::new(&snapshot, None, Some(&tiny), [DocClass::UserDoc], false);
+    snapshot.lookups.store(0, Ordering::Relaxed);
+    let tiny_hits = index.search("common", &tiny_filter, 10, 10, false).unwrap();
+    assert_eq!(
+        tiny_hits.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
+        vec![
+            HitKey::Note(ordinal_note_id(110)),
+            HitKey::Note(ordinal_note_id(115)),
+        ]
+    );
+    assert_eq!(snapshot.lookups.load(Ordering::Relaxed), 0);
+
+    // Selective query inside a broad allowed bitmap avoids eager mask materialization.
+    let mut wide = Bitmap::new();
+    wide.add_range(0..total);
+    let wide_filter = LexicalFilter::new(&snapshot, None, Some(&wide), [DocClass::UserDoc], false);
+    snapshot.lookups.store(0, Ordering::Relaxed);
+    let selective = index.search("needle", &wide_filter, 10, 10, false).unwrap();
+    assert_eq!(
+        selective.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
+        vec![
+            HitKey::Note(ordinal_note_id(110)),
+            HitKey::Note(ordinal_note_id(115)),
+        ]
+    );
+    assert_eq!(snapshot.lookups.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn browse_prepass_caps_lookups_to_limit_across_interleaved_segments() {
+    const SEGMENTS: u32 = 5;
+    const PER_SEGMENT: u32 = 120;
+    const LIMIT: usize = 100;
+    let total = SEGMENTS * PER_SEGMENT;
+    let visible: Vec<NoteId> = (1..=total).map(ordinal_note_id).collect();
+    let snapshot = Snapshot::new(visible.iter().cloned());
+    let scratch = TestDir::new();
+    let index = LexicalIndex::create(&scratch.0).unwrap();
+    let pool = WriterPool::default();
+    pool.with_writer(index.path(), &index.index, false, |writer| {
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        Ok(())
+    })
+    .unwrap();
+    let folder = FolderDictionary::default()
+        .insert(FolderId::from_bytes([1; 16]))
+        .unwrap();
+    for segment in 0..SEGMENTS {
+        let documents: Vec<_> = (0..PER_SEGMENT)
+            .map(|slot| {
+                note_with_class(
+                    "interleaved",
+                    slot * SEGMENTS + segment + 1,
+                    DocClass::UserDoc,
+                    &snapshot.cut.scope,
+                )
+            })
+            .collect();
+        let updates: Vec<_> = documents
+            .iter()
+            .map(|content| Update::Note {
+                content,
+                title: "",
+                folder,
+            })
+            .collect();
+        index.apply(&pool, &updates).unwrap();
+    }
+    assert_eq!(index.searcher().segment_readers().len(), SEGMENTS as usize);
+    let filter = LexicalFilter::new(&snapshot, None, None, [DocClass::UserDoc], false);
+    snapshot.lookups.store(0, Ordering::Relaxed);
+    let hits = index.search("", &filter, LIMIT, 20, true).unwrap();
+    let expected: Vec<_> = visible.into_iter().take(LIMIT).map(HitKey::Note).collect();
+    assert_eq!(
+        hits.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        snapshot.lookups.load(Ordering::Relaxed),
+        LIMIT,
+        "interleaved multi-segment browse must probe only the global top-limit winners"
+    );
+}

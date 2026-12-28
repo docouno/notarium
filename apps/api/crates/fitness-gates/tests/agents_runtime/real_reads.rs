@@ -1433,10 +1433,6 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         folder_id: project_id.clone(),
     };
     let empty_view_id = FolderId::from_bytes([88; 16]);
-    let empty_view_ref = FolderRef {
-        space_id: space.scope().space_id.clone(),
-        folder_id: empty_view_id.clone(),
-    };
     fixture
         .canonical
         .create_folder(CreateFolderSpec {
@@ -1543,12 +1539,23 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     assert!(
         empty_get
             .egress
-            .folders
-            .contains(&notarium_core::ports::FolderEgressWitness {
-                reference: empty_view_ref.clone(),
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.scope().space_id.clone(),
                 project: Some(project_id.clone()),
             }),
-        "empty folder-scoped view must witness its authorized source folder: {:?}",
+        "empty folder-scoped view must record project folder scope: {:?}",
+        empty_get.egress
+    );
+    assert!(
+        empty_get
+            .egress
+            .disclosed_notes
+            .contains(&notarium_core::model::NoteRef {
+                space_id: space.scope().space_id.clone(),
+                note_id: empty_view_note.clone(),
+            }),
+        "get_note must record disclosed note in disclosed_notes: {:?}",
         empty_get.egress
     );
 
@@ -1691,7 +1698,7 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         .acquire_egress(
             AccountContext::new(pinned_auth.clone(), budget()),
             notarium_core::ports::ProviderEgressRequest {
-                origins: vec![entry_origin],
+                origins: vec![entry_origin.clone()],
                 primary: space.scope().clone(),
                 project: Some(atlas_ref.clone()),
                 extra_spaces: std::collections::BTreeSet::new(),
@@ -1701,11 +1708,12 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
             notarium_core::ports::Cancellation::default(),
         )
         .await;
-    assert_eq!(
-        reauth.err(),
-        Some(PortError::Domain(DomainError::ResourceNotFound)),
-        "acquire_egress must reject empty-view FolderEgressWitness with ResourceNotFound after folder becomes nested project"
+    assert!(
+        reauth.is_ok(),
+        "empty folder becoming a nested project keeps disclosed atlas note & atlas project scope valid: {:?}",
+        reauth.err()
     );
+    drop(reauth);
 
     let after_mark_get = local_provider
         .registry
@@ -1797,9 +1805,12 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     assert!(
         wide_get
             .egress
-            .space_metadata
-            .contains(&space.scope().space_id),
-        "Space-wide nota view over top-level project must emit space_metadata witness: {:?}",
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.scope().space_id.clone(),
+                project: None,
+            }),
+        "Space-wide nota view over top-level project must record Space-wide folder_scopes: {:?}",
         wide_get.egress
     );
 
@@ -1919,13 +1930,12 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     assert!(
         lagged_get
             .egress
-            .space_metadata
-            .contains(&space.scope().space_id)
-            && lagged_get
-                .egress
-                .space_projects
-                .contains(&space.scope().space_id),
-        "lagged-projection empty moved-folder view must emit space_metadata + space_projects on project drift: {:?}",
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.scope().space_id.clone(),
+                project: None,
+            }),
+        "lagged-projection empty moved-folder view must record Space-wide folder_scopes: {:?}",
         lagged_get.egress
     );
     // Directly assert `ViewResult.{source_folder, source_project}` on the paused lagging cut.

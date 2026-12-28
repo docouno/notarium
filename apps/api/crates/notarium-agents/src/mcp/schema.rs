@@ -264,7 +264,11 @@ impl ToolName {
                 opt("cursor", cursor()),
                 opt("limit", integer(1, 100)),
             ],
-            GetNote => vec![req("ref", key()), opt("responseFormat", response_format())],
+            GetNote => vec![
+                req("ref", key()),
+                opt("space", key()),
+                opt("responseFormat", response_format()),
+            ],
             Search => vec![
                 req("query", byte_string(1, 4096)),
                 opt("project", key()),
@@ -853,7 +857,7 @@ impl Input {
             }
             Self::Episode => json!({
                 "type":"string",
-                "pattern":"^(ses_[0-9a-f]{32}|ses_[A-Za-z0-9_-]{12}|[A-Za-z0-9_-]{12}|[0-9a-fA-F]{16})$"
+                "pattern":"^ses_[0-9a-f]{32}$"
             }),
             Self::Choice(values) => json!({"type":"string","enum":values}),
             Self::Integer { min, max } => json!({"type":"integer","minimum":min,"maximum":max}),
@@ -1122,13 +1126,14 @@ mod tests {
                 }))
                 .is_err()
         );
-        let mut args = json!({"ref":"ABCDEF012345", "title":"New", "session":"ses_A0b1C2d3E4_-"});
+        let v1_session = "ses_0123456789abcdef0123456789abcdef";
+        let mut args = json!({"ref":"nt_0123456789abcdef0123456789abcdef", "title":"New", "session":v1_session});
         ToolName::RenameNote.validate(&mut args).unwrap();
         args["fileName"] = json!("new");
         assert!(ToolName::RenameNote.validate(&mut args).is_err());
         assert!(
             ToolName::GetAbility
-                .validate(&mut json!({"ref":"ab12","session":"ses_A0b1C2d3E4_+"}))
+                .validate(&mut json!({"ref":"ab12","session":"ses_A0b1C2d3E4_-"}))
                 .is_err()
         );
         assert!(
@@ -1166,12 +1171,17 @@ mod tests {
         );
         assert!(
             ToolName::StartSession
-                .validate(&mut json!({"session":{"id":"ses_A0b1C2d3E4_-","name":"alpha"}}))
+                .validate(&mut json!({"session":{"id":v1_session,"name":"alpha"}}))
                 .is_err()
         );
         ToolName::StartSession
-            .validate(&mut json!({"session":{"id":"ses_A0b1C2d3E4_-"}}))
+            .validate(&mut json!({"session":{"id":v1_session}}))
             .unwrap();
+        assert!(
+            ToolName::StartSession
+                .validate(&mut json!({"session":{"id":"ses_A0b1C2d3E4_-"}}))
+                .is_err()
+        );
         ToolName::StartSession
             .validate(&mut json!({"session":{"name":"alpha"}}))
             .unwrap();

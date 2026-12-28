@@ -9,9 +9,7 @@ use crate::{
         RevisionId, SpaceId, ThreadEntrySeq,
     },
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
-    ports::{
-        BranchEgressScope, FolderEgressWitness, NoteEgressWitness, ServiceAuthority, ServicePurpose,
-    },
+    ports::{BranchEgressScope, ServiceAuthority, ServicePurpose},
     span::ByteSpan,
 };
 use serde::{Deserialize, Serialize};
@@ -1198,13 +1196,14 @@ impl ProviderMessage {
 }
 
 impl BranchEgressScope {
-    fn insert_space_metadata(&mut self, space_id: SpaceId) {
-        if !self.skill_spaces.contains(&space_id) {
-            self.space_metadata.insert(space_id);
-        }
+    pub fn record_space_metadata(&mut self, space_id: SpaceId) {
+        self.folder_scopes.insert(crate::ports::FolderEgressScope {
+            space_id,
+            project: None,
+        });
     }
 
-    fn record_note(&mut self, reference: &NoteRef, facts: &DocumentFacts) {
+    fn record_note_content(&mut self, reference: &NoteRef, facts: &DocumentFacts) {
         let current = facts.current();
         // A historical disclosure crossing a project boundary cannot be
         // replayed under the current project's grant alone.
@@ -1212,21 +1211,61 @@ impl BranchEgressScope {
             .iter()
             .any(|placement| placement.project != current.project)
         {
-            self.insert_space_metadata(reference.space_id.clone());
+            self.record_space_metadata(reference.space_id.clone());
         }
-        self.insert_note_witness(NoteEgressWitness {
-            reference: reference.clone(),
-            class: current.class,
-            project: current.project.clone(),
-        });
+        self.disclosed_notes.insert(reference.clone());
     }
 
     pub fn record_note_metadata(&mut self, meta: &ClassifiedMetadata) {
-        self.record_note(meta.reference(), &meta.facts);
+        let current = meta.facts.current();
+        if meta
+            .facts
+            .iter()
+            .any(|placement| placement.project != current.project)
+        {
+            self.record_space_metadata(meta.reference().space_id.clone());
+        }
+        if meta.lifecycle() == Lifecycle::Active {
+            self.disclosed_notes.insert(meta.reference().clone());
+        }
+        if current.class != DocClass::Skill {
+            self.class_scopes.insert(crate::ports::ClassEgressScope {
+                space_id: meta.reference().space_id.clone(),
+                project: current.project.clone(),
+                class: current.class,
+            });
+        }
+    }
+
+    pub fn record_note_metadata_for(
+        &mut self,
+        auth: &EngineAuthContext,
+        meta: &ClassifiedMetadata,
+    ) {
+        let current = meta.facts.current();
+        if meta
+            .facts
+            .iter()
+            .any(|placement| placement.project != current.project)
+        {
+            self.record_space_metadata(meta.reference().space_id.clone());
+        }
+        if meta.lifecycle() == Lifecycle::Active {
+            self.disclosed_notes.insert(meta.reference().clone());
+        }
+        if !(current.class == DocClass::Skill
+            && matches!(auth.kind(), crate::auth::PrincipalKind::Keeper(_)))
+        {
+            self.class_scopes.insert(crate::ports::ClassEgressScope {
+                space_id: meta.reference().space_id.clone(),
+                project: current.project.clone(),
+                class: current.class,
+            });
+        }
     }
 
     pub fn record_note_document(&mut self, doc: &ClassifiedDocument) {
-        self.record_note(doc.reference(), &doc.facts);
+        self.record_note_content(doc.reference(), &doc.facts);
     }
 
     pub fn record_current(&mut self, current: &ProviderCurrentContent) {
@@ -1236,18 +1275,16 @@ impl BranchEgressScope {
                 reference, project, ..
             } => {
                 if current.exposes_project_parents() {
-                    self.insert_space_metadata(reference.space_id.clone());
+                    self.record_space_metadata(reference.space_id.clone());
                 }
-                self.insert_folder_witness(FolderEgressWitness {
-                    reference: reference.clone(),
+                self.folder_scopes.insert(crate::ports::FolderEgressScope {
+                    space_id: reference.space_id.clone(),
                     project: project.clone(),
                 });
             }
-            ProviderCurrentContent::Space { history, .. } => {
-                self.insert_space_metadata(history.space_id.clone());
-            }
-            ProviderCurrentContent::SpaceProjects { history, .. } => {
-                self.space_projects.insert(history.space_id.clone());
+            ProviderCurrentContent::Space { history, .. }
+            | ProviderCurrentContent::SpaceProjects { history, .. } => {
+                self.record_space_metadata(history.space_id.clone());
             }
             ProviderCurrentContent::SystemAbility { .. } => {
                 self.system_ability = true;
@@ -1262,7 +1299,7 @@ impl BranchEgressScope {
                 self.record_note_document(doc.provenance());
             }
             ProviderMessage::Part(part) => {
-                self.record_note_metadata(part.provenance());
+                self.record_note_content(part.provenance().reference(), &part.provenance().facts);
             }
             ProviderMessage::Metadata(meta) => {
                 self.record_current(meta.content.current());
@@ -1857,89 +1894,68 @@ impl ClassEgressFence {
         }
     }
 
-    pub fn validate_note_witness(
+    pub fn validate_class_scope(
         auth: &EngineAuthContext,
         space: &Space,
-        witness: &crate::ports::NoteEgressWitness,
+        scope: &crate::ports::ClassEgressScope,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        if witness.reference.space_id != space.id {
+        if scope.space_id != space.id {
             return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
-        if witness.class == DocClass::EncryptedNote {
+        if scope.class == DocClass::EncryptedNote {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
         }
-        auth.can_view_class_in_space(
-            space,
-            witness.class,
-            Some(&witness.reference.note_id),
-            witness.project.as_ref(),
-        )?;
-        Self::provider_policy(space, witness.class, policy)
+        if scope.class == DocClass::Skill
+            && matches!(auth.kind(), crate::auth::PrincipalKind::Keeper(_))
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        auth.can_view_class_in_space(space, scope.class, None, scope.project.as_ref())?;
+        Self::provider_policy(space, scope.class, policy)
     }
 
-    pub fn validate_note_bucket_witness(
+    pub fn validate_folder_scope(
         auth: &EngineAuthContext,
         space: &Space,
-        bucket: &crate::ports::NoteBucketEgressWitness,
+        scope: &crate::ports::FolderEgressScope,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        if bucket.space_id != space.id {
+        if scope.space_id != space.id {
             return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
-        if bucket.class == DocClass::EncryptedNote {
+        auth.can_view_folder(space, scope.project.as_ref())?;
+        Self::metadata_policy(space, policy)
+    }
+
+    pub fn validate_disclosed_note(
+        auth: &EngineAuthContext,
+        space: &Space,
+        note_ref: &NoteRef,
+        resolved: &crate::ports::ResolvedDisclosedNote,
+        policy: &ProviderPolicy,
+    ) -> DomainResult<()> {
+        if note_ref.space_id != space.id {
+            return Err(DomainError::validation(ValidationReason::SourceMismatch));
+        }
+        if resolved.class == DocClass::EncryptedNote {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
         }
-        auth.can_view_class_in_space(space, bucket.class, None, bucket.project.as_ref())?;
-        Self::provider_policy(space, bucket.class, policy)
-    }
-
-    pub fn validate_folder_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        witness: &crate::ports::FolderEgressWitness,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        if witness.reference.space_id != space.id {
-            return Err(DomainError::validation(ValidationReason::SourceMismatch));
-        }
-        auth.can_view_folder(space, witness.project.as_ref())?;
-        Self::metadata_policy(space, policy)
-    }
-
-    pub fn validate_folder_bucket_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        bucket: &crate::ports::FolderBucketEgressWitness,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        if bucket.space_id != space.id {
-            return Err(DomainError::validation(ValidationReason::SourceMismatch));
-        }
-        auth.can_view_folder(space, bucket.project.as_ref())?;
-        Self::metadata_policy(space, policy)
-    }
-
-    pub fn validate_space_wide_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        auth.can_view_folder(space, None)?;
-        Self::metadata_policy(space, policy)
-    }
-
-    pub fn validate_skill_space_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        auth.can_view_class_in_space(space, DocClass::Skill, None, None)?;
-        Self::provider_policy(space, DocClass::Skill, policy)
+        let facts = ResourceFacts {
+            space: space.clone(),
+            note: Some(note_ref.note_id.clone()),
+            class: resolved.class,
+            project: resolved.project.clone(),
+            ancestor_folders: Vec::new(),
+            space_ability: resolved.space_ability,
+            folder_write_locked: false,
+        };
+        auth.can_view_resource(&facts)?;
+        Self::provider_policy(space, resolved.class, policy)
     }
 
     fn provider_policy(

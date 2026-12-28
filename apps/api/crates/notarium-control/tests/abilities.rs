@@ -2545,7 +2545,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
             .unwrap(),
         budget(),
     );
-    let new_ep_id = EpisodeId::parse("ses_RaceNew00001").unwrap();
+    let new_ep_id = EpisodeId::from_bytes([0xa1; 16]);
     fixture
         .catalog
         .ability_tip_gate
@@ -2611,7 +2611,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
             .unwrap(),
         budget(),
     );
-    let clean_ep_id = EpisodeId::parse("ses_RaceUpd00001").unwrap();
+    let clean_ep_id = EpisodeId::from_bytes([0xa2; 16]);
     let created_ep = service
         .start_or_resume_episode(
             member_ctx_2.clone(),

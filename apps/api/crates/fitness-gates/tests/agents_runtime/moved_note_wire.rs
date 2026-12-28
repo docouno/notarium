@@ -4,7 +4,7 @@ use notarium_core::{
     auth::{ChatAudience, SpaceKind},
     classes::{CanonicalChatContent, ClassEgressFence, DocClass, ProviderMessage, ProviderOrigin},
     error::ValidationReason,
-    ports::{BranchEgressScope, NoteEgressWitness},
+    ports::{BranchEgressScope, ClassEgressScope},
     receipt::ReceiptSet,
 };
 use std::time::Duration;
@@ -153,7 +153,10 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
         .get_note(scope.clone(), get.clone())
         .await
         .unwrap();
-    assert_eq!(first.provenance.as_ref().unwrap().project, Some(project_a));
+    assert_eq!(
+        first.provenance.as_ref().unwrap().project.as_ref(),
+        Some(&project_a)
+    );
     let first_origin = first.document.origin();
     let classified = |note: NoteSnapshot| {
         ProviderMessage::Document(
@@ -175,13 +178,14 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
     )
     .await;
 
-    let (previous_model, summary) = persist_summary(canonical, &scope, 30, first_scope).await;
+    let (previous_model, summary_for_recheck) =
+        persist_summary(canonical, &scope, 30, first_scope).await;
     let classified_chat = |content| {
         ProviderMessage::Chat(
             ClassEgressFence::chat(content, scope.auth(), &selected.policy).unwrap(),
         )
     };
-    let history = classified_chat(summary);
+    let history = classified_chat(summary_for_recheck.clone());
     send(
         &local.provider,
         &scope,
@@ -193,21 +197,68 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
     )
     .await;
 
-    // A chat branch witness whose recorded project placement disagrees with the
-    // live note placement fails closed before reaching the provider wire.
+    let project_a_ref = notarium_core::model::FolderRef {
+        space_id: space.clone(),
+        folder_id: project_a.clone(),
+    };
+    let project_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_project_a =
+        wire::loopback_provider(fixture, &human, &project_socket, 40, false).await;
+    for (tag, target) in [
+        (
+            44,
+            ProviderAttachmentTarget::Personal {
+                owner: actor.clone(),
+                space: space.clone(),
+            },
+        ),
+        (48, ProviderAttachmentTarget::Project(project_a_ref.clone())),
+    ] {
+        wire::approve_disclosure(
+            fixture,
+            &human,
+            &local_project_a,
+            tag,
+            target,
+            [DocClass::UserDoc].into(),
+        )
+        .await;
+    }
+    let selected_project_a = local_project_a
+        .provider
+        .select_provider(
+            scope.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local_project_a.resource.id.clone()),
+                model: Some(local_project_a.model.clone()),
+                project: Some(project_a_ref.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected_project_a.project_only, Some(project_a_ref));
+
+    // A chat branch carrying a Space-wide class scope fails closed under a
+    // project-confined provider policy before reaching the provider wire.
     let mut mismatched_scope = BranchEgressScope::default();
-    mismatched_scope.notes.insert(NoteEgressWitness {
-        reference: first_ref,
-        class: DocClass::UserDoc,
+    mismatched_scope.class_scopes.insert(ClassEgressScope {
+        space_id: first_ref.space_id.clone(),
         project: None,
+        class: DocClass::UserDoc,
     });
-    let (_, summary) = persist_summary(canonical, &scope, 33, mismatched_scope).await;
-    refuse(
-        &local.provider,
+    let (_, mismatched_summary) = persist_summary(canonical, &scope, 33, mismatched_scope).await;
+    let classified_project_a = |content| {
+        ProviderMessage::Chat(
+            ClassEgressFence::chat(content, scope.auth(), &selected_project_a.policy).unwrap(),
+        )
+    };
+    refuse_denied(
+        &local_project_a.provider,
         &scope,
-        &selected,
+        &selected_project_a,
         23,
-        classified_chat(summary),
+        classified_project_a(mismatched_summary),
     )
     .await;
 
@@ -225,21 +276,43 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
         )
         .await
         .unwrap();
+    // Stale direct document origin still fails with SourceMismatch even under Space-wide.
     refuse(&local.provider, &scope, &selected, 24, original).await;
-    refuse(
-        &local.provider,
+    // Under a project_only(project_a) provider, both the uncompacted and compacted
+    // chat branches referencing the moved note fail closed with AccessDenied before wire.
+    refuse_denied(
+        &local_project_a.provider,
         &scope,
-        &selected,
+        &selected_project_a,
         25,
-        classified_chat(previous_model),
+        classified_project_a(previous_model.clone()),
     )
     .await;
-    refuse(&local.provider, &scope, &selected, 26, history).await;
+    refuse_denied(
+        &local_project_a.provider,
+        &scope,
+        &selected_project_a,
+        26,
+        classified_project_a(summary_for_recheck.clone()),
+    )
+    .await;
     assert!(
-        timeout(Duration::from_millis(300), socket.accept())
+        timeout(Duration::from_millis(300), project_socket.accept())
             .await
             .is_err()
     );
+    // Under Space-wide policy, the branch referencing the moved note resolves live
+    // post-move project_b and remains sendable without false SourceMismatch refusal.
+    send(
+        &local.provider,
+        &scope,
+        &selected,
+        &socket,
+        28,
+        history,
+        "Prior note summary.",
+    )
+    .await;
 
     let fresh = canonical.get_note(scope.clone(), get).await.unwrap();
     assert_eq!(fresh.provenance.as_ref().unwrap().project, Some(project_b));
@@ -467,6 +540,27 @@ async fn send(
         assert!(finished);
     };
     tokio::join!(wire, response);
+}
+
+async fn refuse_denied(
+    provider: &ProviderService,
+    scope: &SpaceContext,
+    selected: &ProviderSelection,
+    tag: u8,
+    content: ProviderMessage,
+) {
+    let mut stream = provider
+        .complete(scope.clone(), request(selected, tag, content))
+        .await
+        .unwrap();
+    let error = stream
+        .next()
+        .await
+        .expect_err("stale disclosure unexpectedly admitted");
+    assert!(
+        matches!(error, PortError::Domain(DomainError::AccessDenied)),
+        "expected AccessDenied for project-confined moved-note branch, got {error:?}"
+    );
 }
 
 async fn refuse(

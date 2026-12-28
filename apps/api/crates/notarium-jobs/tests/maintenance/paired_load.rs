@@ -455,7 +455,7 @@ pub(super) fn artifact_files(dir: &Path) -> BTreeSet<PathBuf> {
         .filter(|path| {
             path.file_stem()
                 .and_then(|name| name.to_str())
-                .is_some_and(|id| ArtifactId::parse_v1(id).is_ok())
+                .is_some_and(|id| ArtifactId::parse(id).is_ok())
         })
         .collect()
 }

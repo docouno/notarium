@@ -1189,11 +1189,13 @@ impl CanonicalStore {
                                 &row.lifecycle_state,
                                 row.doc_class.as_deref(),
                             )?;
+                            let folder_effects =
+                                decode_folder_effects(&row.entity_type, row.folder_effects)?;
                             if matches!(entity, EntityId::Folder(_)) && row.folder_command.is_none()
                             {
                                 return Err(internal_not_committed(
                                     "missing_folder_command",
-                                    "cannot determine project boundary changes",
+                                    "missing change_commands row for folder event",
                                 ));
                             }
 
@@ -1254,10 +1256,7 @@ impl CanonicalStore {
                                 command_range,
                                 entity,
                                 kind,
-                                project_boundary_changed: matches!(
-                                    row.folder_command.as_deref(),
-                                    Some("mark_project")
-                                ),
+                                folder_effects,
                                 revision,
                                 lifecycle,
                                 class,
@@ -2336,6 +2335,7 @@ struct RawChangeLogRow {
     entity_id: String,
     op_kind: String,
     folder_command: Option<String>,
+    folder_effects: i64,
     rev_id: String,
     lifecycle_state: String,
     doc_class: Option<String>,
@@ -2380,7 +2380,8 @@ async fn load_log_rows_with_budget(
     let sql = if preload_revisions {
         "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                 cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                cl.lifecycle_state, cl.doc_class, cl.payload_id, cc.command_kind AS folder_command,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id, cl.folder_effects,
+                cc.command_kind AS folder_command,
                 cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
                 cp.effect_msgpack AS cp_msgpack,
                 r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq,
@@ -2407,7 +2408,8 @@ async fn load_log_rows_with_budget(
     } else {
         "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                 cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                cl.lifecycle_state, cl.doc_class, cl.payload_id, cc.command_kind AS folder_command,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id, cl.folder_effects,
+                cc.command_kind AS folder_command,
                 cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
                 cp.effect_msgpack AS cp_msgpack
          FROM change_log cl
@@ -2493,6 +2495,7 @@ async fn load_log_rows_with_budget(
                     entity_id: row.get("entity_id"),
                     op_kind: row.get("op_kind"),
                     folder_command: row.get("folder_command"),
+                    folder_effects: i64::from(row.get::<$int, _>("folder_effects")),
                     rev_id: row.get("rev_id"),
                     lifecycle_state: row.get("lifecycle_state"),
                     doc_class: row.get("doc_class"),
@@ -2512,6 +2515,29 @@ async fn load_log_rows_with_budget(
         }),
     }
     Ok((rows, has_more))
+}
+
+/// Validate and decode persisted `change_log.folder_effects` bits.
+pub fn decode_folder_effects(
+    entity_type: &str,
+    bits: i64,
+) -> Result<notarium_core::ports::FolderChangeEffects, PortError> {
+    let effects = u8::try_from(bits)
+        .ok()
+        .and_then(notarium_core::ports::FolderChangeEffects::from_bits)
+        .ok_or_else(|| {
+            internal_not_committed(
+                "corrupt_folder_effects",
+                format!("invalid folder_effects bitmask {bits}"),
+            )
+        })?;
+    if entity_type != "folder" && !effects.is_empty() {
+        return Err(internal_not_committed(
+            "corrupt_folder_effects",
+            "non-folder change_log row cannot carry folder_effects",
+        ));
+    }
+    Ok(effects)
 }
 
 /// Decode the event fields shared by change pages and offline verification.
@@ -3207,7 +3233,8 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
          SELECT ?1 AS space_id, ?2 AS history_incarnation, n AS space_seq, n AS command_first_seq,
                 n AS command_last_seq, 'note' AS entity_type, ?3 AS entity_id, 'edit' AS op_kind,
                 CASE n WHEN 1 THEN ?4 ELSE ?5 END AS rev_id, 'active' AS lifecycle_state,
-                'user-doc' AS doc_class, NULL AS payload_id, n AS command_id
+                'user-doc' AS doc_class, NULL AS payload_id, n AS command_id,
+                0 AS folder_effects
          FROM (SELECT 1 AS n UNION ALL SELECT 2)",
     )
     .bind(after.scope.space_id.as_str())
@@ -3290,7 +3317,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
         sqlx::query(
             "INSERT INTO change_log
              SELECT space_id, history_incarnation, ?1, ?1, ?1, entity_type, entity_id, 'move',
-                    ?2, lifecycle_state, doc_class, payload_id, ?1 FROM change_log WHERE space_seq = 1",
+                    ?2, lifecycle_state, doc_class, payload_id, ?1, folder_effects FROM change_log WHERE space_seq = 1",
         )
         .bind(i64::from(seq))
         .bind(RevisionId::from_bytes([seq + 8; 16]).as_str())

@@ -20,8 +20,8 @@ use crate::{
     codec::{new_prefixed_hex_id, normalize_slug_key, now_utc_timestamp, ordered_id_16},
     domain::{
         common::{
-            CommandDeadline, FolderAncestryCache, MAX_FOLDER_DEPTH, active_note_sibling_exists_tx,
-            build_resource_facts_tx,
+            CommandDeadline, FolderAncestryCache, MAX_FOLDER_DEPTH, build_resource_facts_tx,
+            check_folder_portable_note_collision_tx,
         },
         folder_paths::try_insert_child,
     },
@@ -121,17 +121,16 @@ impl FolderComponent {
             ctx.auth().authorize_direct_write(&facts, &facts)?;
             return Ok(Some(folder.id));
         }
-        if active_note_sibling_exists_tx(
+        check_folder_portable_note_collision_tx(
             tx,
             &space.scope.space_id,
+            &space.root_folder_id,
             &self.parent,
+            &self.slug,
             &self.folded,
-            None,
+            false,
         )
-        .await?
-        {
-            return Err(self.conflict(space));
-        }
+        .await?;
         Ok(None)
     }
 }
@@ -190,8 +189,7 @@ impl CanonicalStore {
         expected_folder_path: String,
         request: notarium_core::ports::Mutation<notarium_core::ports::RenameFolder>,
         watch_fence: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Result<notarium_core::ports::Committed<notarium_core::ports::FolderRevision>, PortError>
-    {
+    ) -> Result<notarium_core::ports::FolderWriteOutcome, PortError> {
         crate::domain::folders::rename_for_vault_note(
             self,
             ctx,
@@ -339,6 +337,7 @@ impl CanonicalStore {
                         receipt_sanitized_blob: Vec::new(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: CanonicalStore::encode_command_outcome(&folder_id)?,
+                        receipt_only: false,
                     })
                 })
             }),

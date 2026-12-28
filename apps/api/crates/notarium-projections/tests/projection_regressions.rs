@@ -718,7 +718,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         RenameProject {
             folder: live_dir.clone(),
             project_slug: Some("docs".into()),
-            display_name: None,
+            display_name: Some("Docs".into()),
         },
     );
     rename.preconditions.revision = Some(live_rev);
@@ -907,7 +907,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
                 RenameProject {
                     folder: live_dir.clone(),
                     project_slug: Some("docs".into()),
-                    display_name: None,
+                    display_name: Some("Docs Updated".into()),
                 },
             ),
         )
@@ -3330,7 +3330,7 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(held.last_seq, moved.receipt.seq());
+    assert_eq!(held.last_seq, moved.receipt().unwrap().seq());
     assert_eq!(
         engine
             .filter_live_visible(&reader, std::slice::from_ref(&note), Default::default())

@@ -738,6 +738,7 @@ fn non_utf8_vault_root_path_rejected_by_selection_json() {
         scope: scope.clone(),
         root: PathBuf::from("/tmp/valid-utf8-vault"),
         root_identity,
+        selection_generation: 1,
     };
     let encoded = serde_json::to_vec(&valid).expect("valid UTF-8 SavedVault must serialize");
     assert_eq!(
@@ -749,6 +750,7 @@ fn non_utf8_vault_root_path_rejected_by_selection_json() {
         scope,
         root: PathBuf::from(OsStr::from_bytes(b"/tmp/vault-non-utf8-\xff")),
         root_identity,
+        selection_generation: 1,
     };
     assert!(
         serde_json::to_vec(&invalid).is_err(),
@@ -1276,8 +1278,12 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
     .expect("initial bind of Space S2 must succeed");
     w_s2_a.shutdown().await.unwrap();
 
-    let s1_pending_sentinel = br#"{"generation":"sentinel","space":"s1"}"#;
-    fs::write(&pending_path, s1_pending_sentinel).unwrap();
+    let s1_pending_sentinel = serde_json::to_vec(&serde_json::json!({
+        "generation": binding_b.generation,
+        "selection": saved_b,
+    }))
+    .unwrap();
+    fs::write(&pending_path, &s1_pending_sentinel).unwrap();
 
     let roots_s2_b =
         Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&dir_s2_b)).unwrap());
@@ -1308,7 +1314,92 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
         s1_pending_sentinel,
         "real rebind of Space S2 must never clobber or delete Space S1's pending file"
     );
-    fs::remove_file(&pending_path).unwrap();
+    let saved_s2_b = notarium_vault::sync::saved_vault(&no_vault_roots)
+        .unwrap()
+        .expect("saved selection S2 B must exist");
+    assert_eq!(saved_s2_b.scope, space2_rec.scope);
+    assert_eq!(saved_s2_b.root, dir_s2_b);
+    assert!(
+        saved_s2_b.selection_generation > saved_b.selection_generation,
+        "S2 selection generation ({}) must advance past S1 ({})",
+        saved_s2_b.selection_generation,
+        saved_b.selection_generation
+    );
+
+    // Reconciling S1's older committed pending file must delete S1's pending file
+    // WITHOUT clobbering S2's newer `vault-selection.json`.
+    let after_stale_reconcile =
+        notarium_vault::sync::reconcile_saved_vault(&no_vault_roots, &fixture.store, &ctx)
+            .await
+            .expect("reconciling older S1 pending file must succeed")
+            .expect("saved selection must remain present");
+    assert_eq!(after_stale_reconcile, saved_s2_b);
+    assert!(!pending_path.exists());
+
+    // Reopening S2 B with no higher pending generation reuses its selection_generation.
+    let roots_s2_b_reopen =
+        Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&dir_s2_b)).unwrap());
+    let w_s2_b_reopen = VaultSupervisor::start(
+        roots_s2_b_reopen,
+        fixture.store.clone(),
+        VaultConfig {
+            context: ctx_s2.clone(),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: false,
+        },
+    )
+    .await
+    .expect("reopening S2 B must succeed");
+    w_s2_b_reopen.shutdown().await.unwrap();
+    assert_eq!(
+        notarium_vault::sync::saved_vault(&no_vault_roots).unwrap(),
+        Some(saved_s2_b.clone())
+    );
+
+    // If a higher-generation pending file for S1 exists, reopening S2 B (even while
+    // reusing its SQL binding) advances past that pending generation so reconciling S1
+    // later cannot roll `vault-selection.json` back to S1.
+    let mut higher_s1 = saved_b.clone();
+    higher_s1.selection_generation = saved_s2_b.selection_generation + 5;
+    fs::write(
+        &pending_path,
+        serde_json::to_vec(&serde_json::json!({
+            "generation": binding_b.generation,
+            "selection": higher_s1,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let roots_s2_b_bump =
+        Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&dir_s2_b)).unwrap());
+    let w_s2_b_bump = VaultSupervisor::start(
+        roots_s2_b_bump,
+        fixture.store.clone(),
+        VaultConfig {
+            context: ctx_s2.clone(),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: false,
+        },
+    )
+    .await
+    .expect("reopening S2 B with higher foreign pending gen must succeed");
+    w_s2_b_bump.shutdown().await.unwrap();
+    let bumped_s2_b = notarium_vault::sync::saved_vault(&no_vault_roots)
+        .unwrap()
+        .expect("bumped saved selection S2 B must exist");
+    assert_eq!(
+        bumped_s2_b.selection_generation,
+        higher_s1.selection_generation + 1
+    );
+    let after_reconcile =
+        notarium_vault::sync::reconcile_saved_vault(&no_vault_roots, &fixture.store, &ctx)
+            .await
+            .expect("reconciling superseded S1 pending file must succeed")
+            .expect("saved selection must stay at bumped S2 B");
+    assert_eq!(after_reconcile, bumped_s2_b);
+    assert!(!pending_path.exists());
 
     // 4. `vault_binding_consistent` must honor mid-wait cancellation AND
     //    deadline expiry while blocked behind an active writer transaction.

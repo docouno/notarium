@@ -551,21 +551,22 @@ impl Fixture {
                     )
                     .await?
             }
-            Transition::MoveCorpusTo(parent) => {
-                self.store
-                    .move_folder(
-                        ctx.clone(),
-                        Mutation {
-                            identity,
-                            preconditions,
-                            input: MoveFolder {
-                                folder: folder.clone(),
-                                new_parent: Some(parent.clone()),
-                            },
+            Transition::MoveCorpusTo(parent) => self
+                .store
+                .move_folder(
+                    ctx.clone(),
+                    Mutation {
+                        identity,
+                        preconditions,
+                        input: MoveFolder {
+                            folder: folder.clone(),
+                            new_parent: Some(parent.clone()),
                         },
-                    )
-                    .await?
-            }
+                    },
+                )
+                .await?
+                .into_applied()
+                .ok_or_else(|| "expected move_folder to apply".to_owned())?,
         };
         let seq = committed.receipt.seq();
         let mut view = self.projection.view.write().unwrap();

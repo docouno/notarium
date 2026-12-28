@@ -277,7 +277,7 @@ impl Artifacts {
             let Some(raw) = file.strip_suffix(".pending") else {
                 continue;
             };
-            let Ok(id) = ArtifactId::parse_v1(raw) else {
+            let Ok(id) = ArtifactId::parse(raw) else {
                 continue;
             };
             let marker = match open_regular(&self.root, file) {

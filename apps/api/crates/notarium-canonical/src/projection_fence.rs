@@ -37,7 +37,7 @@ use crate::{
     runtime::{SpaceRecord, SqlDriverState},
 };
 
-use self::source::{FolderRow, NoteRow};
+use self::source::{DeltaNoteRow, FolderRow, NoteRow};
 
 const MAX_PRIVATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DELTA_NOTES: usize = 16_384;
@@ -399,11 +399,17 @@ impl LiveState {
         }
     }
 
-    fn change_notes(&mut self, head: SpaceSeq, notes: &[NoteRow], has_folder_changes: bool) {
+    fn change_notes(&mut self, head: SpaceSeq, notes: &[DeltaNoteRow], has_folder_changes: bool) {
         if has_folder_changes {
             self.last_folder_change = head;
         }
-        self.record_revisions(head, notes.iter().map(|note| &note.id));
+        self.record_revisions(
+            head,
+            notes
+                .iter()
+                .filter(|row| row.supersedes_prior)
+                .map(|row| &row.note.id),
+        );
     }
 
     fn record_revisions<'a>(&mut self, head: SpaceSeq, notes: impl Iterator<Item = &'a NoteId>) {
@@ -1889,6 +1895,28 @@ impl CanonicalStore {
     /// Releases private lookup and fence state for an idle space. A running
     /// publisher may readmit it. In Cloud the durable owner is unchanged
     /// and must still confirm a transfer.
+    /// Advances the bounded live revision journal watermark to `head`,
+    /// simulating a cold re-seed or journal overflow (`revisions_since == None`)
+    /// while preserving the active Space gate and dense lookup.
+    #[cfg(feature = "test-support")]
+    pub async fn clear_revision_journal_for_test(&self, scope: &HistoryScope) {
+        let gate = self
+            .inner
+            .live_visibility
+            .topology
+            .read()
+            .expect("projection topology")
+            .get(&scope.space_id)
+            .cloned()
+            .expect("active projection gate");
+        let mut guard = gate.write().await;
+        let state = guard.state_mut().expect("active projection live state");
+        assert_eq!(&state.record.scope, scope);
+        state.changes_after = state.record.last_seq;
+        state.note_changes.clear();
+        state.last_revision.clear();
+    }
+
     pub async fn suspend_projection_space(
         &self,
         ctx: &MaintenanceContext,
@@ -2239,5 +2267,46 @@ mod fence_concurrency_tests {
         assert!(!state.last_revision.contains_key(&repeated));
         state.release_private_memory();
         assert_eq!(state.allocated_capacity(), initial);
+    }
+
+    #[test]
+    fn brand_new_creates_do_not_evict_prior_modified_notes_from_change_journal() {
+        let mut state = LiveState::new(active_record(&SpaceId::from_bytes([2; 16])), None).unwrap();
+        let existing = NoteId::from_bytes([0xee; 16]);
+        let cut = SpaceSeq::new(1).unwrap();
+        let edited_seq = SpaceSeq::new(2).unwrap();
+        let imported_seq = SpaceSeq::new(10_002).unwrap();
+
+        let edited = vec![DeltaNoteRow {
+            note: NoteRow {
+                id: existing.clone(),
+                parent: None,
+                class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                project_memory: false,
+            },
+            supersedes_prior: true,
+        }];
+        state.change_notes(edited_seq, &edited, false);
+
+        let created: Vec<DeltaNoteRow> = (0..(MAX_TRACKED_CHANGES + 100))
+            .map(|i| DeltaNoteRow {
+                note: NoteRow {
+                    id: NoteId::from_bytes(((i + 1) as u128).to_be_bytes()),
+                    parent: None,
+                    class: DocClass::UserDoc,
+                    lifecycle: Lifecycle::Active,
+                    project_memory: false,
+                },
+                supersedes_prior: false,
+            })
+            .collect();
+        state.change_notes(imported_seq, &created, false);
+        state.record.last_seq = imported_seq;
+
+        assert_eq!(state.changes_after, SpaceSeq::ZERO);
+        assert!(!state.revision_unchanged_since(&existing, cut));
+        assert!(state.revision_unchanged_since(&existing, edited_seq));
+        assert_eq!(state.note_changes.len(), 1);
     }
 }

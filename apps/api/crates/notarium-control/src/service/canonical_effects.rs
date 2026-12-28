@@ -23,9 +23,9 @@ impl ControlService {
         let source = ctx
             .confirmed_chat_step()
             .map(|step| step.witness().source());
-        if ctx.canonical_effect().is_some()
-            || (effect == CanonicalEffect::ConfirmedProposal) != source.is_some()
-        {
+        let is_confirmed_proposal = matches!(effect, CanonicalEffect::ConfirmedProposal);
+        let is_agent_runtime_write = matches!(effect, CanonicalEffect::AgentRuntimeWrite);
+        if ctx.canonical_effect().is_some() || is_confirmed_proposal != source.is_some() {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
         }
         if authority.is_proposal_read() || ctx.auth().is_proposal_read() {
@@ -33,10 +33,10 @@ impl ControlService {
         }
         let non_provider =
             authority.in_app_provider().is_none() && ctx.auth().in_app_provider().is_none();
-        if effect != CanonicalEffect::AgentRuntimeWrite && !non_provider {
+        if !is_agent_runtime_write && !non_provider {
             return Err(DomainError::AccessDenied.into());
         }
-        match effect {
+        match &effect {
             CanonicalEffect::ExternalCorpusWrite | CanonicalEffect::ChatStop
                 if authority.is_external_principal()
                     && ctx.auth().is_external_principal()
@@ -52,7 +52,7 @@ impl ControlService {
             CanonicalEffect::AbilityAuthoring => authority.authorize_ability_mutation()?,
             CanonicalEffect::ConfirmedProposal => authority.authorize_proposal_confirmation()?,
             CanonicalEffect::ChatRollback => authority.authorize_human_management()?,
-            CanonicalEffect::ChatInput
+            CanonicalEffect::ChatInput | CanonicalEffect::ChatInputWithSpaces(_)
                 if authority.is_interactive_direct_human()
                     && ctx.auth().is_interactive_direct_human() => {}
             CanonicalEffect::ChatRedaction
@@ -67,6 +67,7 @@ impl ControlService {
             CanonicalEffect::ExternalCorpusWrite
             | CanonicalEffect::AgentRuntimeWrite
             | CanonicalEffect::ChatInput
+            | CanonicalEffect::ChatInputWithSpaces(_)
             | CanonicalEffect::ChatStop
             | CanonicalEffect::ChatRedaction
             | CanonicalEffect::ChatClaim => {
@@ -74,12 +75,22 @@ impl ControlService {
             }
         }
         let target = &ctx.scope().space_id;
-        let spaces: Vec<_> = std::iter::once(target)
-            .chain(source.map(|scope| &scope.space_id))
-            .collect();
-        let reval_spaces: Vec<SpaceId> = spaces.iter().map(|s| (*s).clone()).collect();
+        let mut reval_set: std::collections::BTreeSet<SpaceId> = std::collections::BTreeSet::new();
+        reval_set.insert(target.clone());
+        if let Some(scope) = source {
+            reval_set.insert(scope.space_id.clone());
+        }
+        if let CanonicalEffect::ChatInputWithSpaces(extra) = &effect {
+            for space in extra {
+                reval_set.insert(space.clone());
+            }
+            if reval_set.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
+                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+            }
+        }
+        let reval_spaces: Vec<SpaceId> = reval_set.into_iter().collect();
         // Verify pre-existing scope before touching Control SQL.
-        let _ = authority.selectors_for_revocation(spaces.iter().copied())?;
+        let _ = authority.selectors_for_revocation(reval_spaces.iter())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let request = ctx.budget.request.clone();
         // Revalidate live SQL authority (and live InAppProvider consent when
@@ -87,15 +98,13 @@ impl ControlService {
         // Space membership, credential expiry, provider consent, and revocation
         // selector versions come from the same commit point without duplicate
         // provider/attachment queries.
-        let reval_all = effect == CanonicalEffect::ChatClaim
-            || effect == CanonicalEffect::ChatInput
-            || (effect == CanonicalEffect::AgentRuntimeWrite
-                && authority.in_app_provider().is_none());
+        let reval_all = matches!(effect, CanonicalEffect::ChatClaim)
+            || (is_agent_runtime_write && authority.in_app_provider().is_none());
         let reval_scope = if reval_all {
-            // `ChatClaim`, `ChatInput`, and non-provider `AgentRuntimeWrite`
+            // `ChatClaim` and non-provider `AgentRuntimeWrite`
             // (`AgentRunSupervisor::append`) may authorize cross-Space
-            // `referenced_notes` or `egress_delta` / bucket-collapse checks
-            // inside Canonical, so they must preserve all live Space grants.
+            // `referenced_notes` or `egress_delta` checks inside Canonical,
+            // so they must preserve all live Space grants.
             super::provider::selection::ProviderRevalidationScope::All
         } else {
             super::provider::selection::ProviderRevalidationScope::Spaces(&reval_spaces)
@@ -120,7 +129,7 @@ impl ControlService {
             .await?;
         let mut provider_selectors = Vec::new();
         let mut live_expiry_ms = None;
-        if effect == CanonicalEffect::AgentRuntimeWrite
+        if is_agent_runtime_write
             && let (Some(auth_iap), Some(ctx_iap)) =
                 (auth.in_app_provider(), ctx.auth().in_app_provider())
         {
@@ -157,13 +166,16 @@ impl ControlService {
         } else {
             None
         };
-        if source.is_some_and(|scope| !auth.spaces().contains_key(&scope.space_id)) {
+        if reval_spaces
+            .iter()
+            .any(|space| !auth.spaces().contains_key(space))
+        {
             return Err(DomainError::ResourceNotFound.into());
         }
         let mut selectors = if reval_all {
             auth.selectors_for_revocation(auth.spaces().keys())?
         } else {
-            auth.selectors_for_revocation(spaces)?
+            auth.selectors_for_revocation(reval_spaces.iter())?
         };
         selectors.extend(provider_selectors);
         if let PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) = ctx.auth().kind()

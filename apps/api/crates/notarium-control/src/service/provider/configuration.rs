@@ -24,7 +24,7 @@ impl ProviderService {
         request: AccountMutation<NewProviderCredential>,
     ) -> Result<ControlCommit<ProviderCredentialInfo>, PortError> {
         let mut input = request.input;
-        CredentialId::parse_v1(input.id.as_str())?;
+        CredentialId::parse(input.id.as_str())?;
         name(&input.name)?;
         injection(&mut input.injection)?;
         secret(input.secret.expose())?;
@@ -100,7 +100,7 @@ impl ProviderService {
         request: AccountMutation<UpdateProviderCredential>,
     ) -> Result<ControlCommit<ProviderCredentialInfo>, PortError> {
         let mut input = request.input;
-        CredentialId::parse_v1(input.id.as_str())?;
+        CredentialId::parse(input.id.as_str())?;
         name(&input.name)?;
         injection(&mut input.injection)?;
         limits(input.limits)?;
@@ -177,7 +177,7 @@ impl ProviderService {
         request: AccountMutation<DeleteProviderCredential>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
-        CredentialId::parse_v1(input.credential.as_str())?;
+        CredentialId::parse(input.credential.as_str())?;
         let command = Command::new(
             request.identity,
             "delete-provider-credential",
@@ -203,9 +203,9 @@ impl ProviderService {
         ),
         PortError,
     > {
-        ProviderResourceId::parse_v1(spec.id.as_str())?;
+        ProviderResourceId::parse(spec.id.as_str())?;
         if let Some(cred) = &spec.credential {
-            CredentialId::parse_v1(cred.as_str())?;
+            CredentialId::parse(cred.as_str())?;
         }
         name(&spec.name)?;
         limits(spec.limits)?;
@@ -298,7 +298,7 @@ impl ProviderService {
             "create-provider-resource",
             (resource_info(&row)?, fingerprints),
         )?;
-        let expected_id = ProviderResourceId::parse_v1(&row.id)?;
+        let expected_id = ProviderResourceId::parse(&row.id)?;
         ctx.budget = budget.context(ctx.budget.request.clone());
         self.mutate(
             ctx,
@@ -374,7 +374,7 @@ impl ProviderService {
             row.consent_epoch=if disclosure_changed {next(old.consent_epoch)?} else {old.consent_epoch};
             row.runtime_epoch=next(old.runtime_epoch)?;row.revision=next(old.revision)?;row.default_model=old.default_model;row.disabled_at=input.disabled.then_some(now);
             execute!(tx,"UPDATE provider_resources SET name=$1,wire=$2,base_url=$3,headers=$4,credential_id=$5,consent_epoch=$6,runtime_epoch=$7,timeouts=$8,rpm=$9,tpm=$10,disabled_at=$11,revision=$12 WHERE id=$13","UPDATE v1_control.provider_resources SET name=$1,wire=$2,base_url=$3,headers=$4,credential_id=$5,consent_epoch=$6,runtime_epoch=$7,timeouts=$8,rpm=$9,tpm=$10,disabled_at=$11,revision=$12 WHERE id=$13";&row.name,&row.wire,&row.base_url,&row.headers,&row.credential_id,row.consent_epoch,row.runtime_epoch,&row.timeouts,row.rpm,row.tpm,row.disabled_at,row.revision,&row.id)?;
-            Ok((resource_info(&row)?,vec![(RevocationSelector::ProviderResource(ProviderResourceId::parse_v1(&row.id)?), row.revision)]))
+            Ok((resource_info(&row)?,vec![(RevocationSelector::ProviderResource(ProviderResourceId::parse(&row.id)?), row.revision)]))
         })).await?;
         self.outbound.invalidate_provider(&resource_id)?;
         Ok(committed)
@@ -385,7 +385,7 @@ impl ProviderService {
         request: AccountMutation<DeleteProviderResource>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
-        ProviderResourceId::parse_v1(input.resource.as_str())?;
+        ProviderResourceId::parse(input.resource.as_str())?;
         let resource_id = input.resource.clone();
         let command = Command::new(
             request.identity,
@@ -408,8 +408,8 @@ impl ProviderService {
         request: AccountMutation<PutProviderModel>,
     ) -> Result<ControlCommit<ProviderModelInfo>, PortError> {
         let input = request.input;
-        ProviderResourceId::parse_v1(input.resource.as_str())?;
-        ModelProfileId::parse_v1(input.model.id.as_str())?;
+        ProviderResourceId::parse(input.resource.as_str())?;
+        ModelProfileId::parse(input.model.id.as_str())?;
         model_spec(&input.model)?;
         let expected_resource = input.resource.clone();
         let expected_model = input.model.id.clone();
@@ -448,8 +448,8 @@ impl ProviderService {
         request: AccountMutation<DeleteProviderModel>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
-        ProviderResourceId::parse_v1(input.resource.as_str())?;
-        ModelProfileId::parse_v1(input.model.as_str())?;
+        ProviderResourceId::parse(input.resource.as_str())?;
+        ModelProfileId::parse(input.model.as_str())?;
         let command = Command::new(
             request.identity,
             "delete-provider-model",

@@ -302,6 +302,7 @@ fn build(
         tantivy_commit: index.commit_id()?,
         active_index_dir: index_name(1),
         tokenizer_version: TOKENIZER_VERSION,
+        folder_dict_len: u32::try_from(dictionary.len())?,
         remote_admission: None,
         active_model: Some(ResolvedEmbeddingTarget {
             model: fixture.model.clone(),

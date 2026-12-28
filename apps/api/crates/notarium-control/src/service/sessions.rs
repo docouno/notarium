@@ -895,7 +895,7 @@ impl ControlService {
                 check_digest(&current.token_hash, &digest)?;
                 let current_user = user_read(tx, &current.user_id).await?;
                 let credential =
-                    AuthenticatedCredential::Session(AuthSessionId::parse_v1(&current.session_id)?);
+                    AuthenticatedCredential::Session(AuthSessionId::parse(&current.session_id)?);
                 let auth = self
                     .credential_context(
                         tx,
@@ -943,11 +943,11 @@ impl ControlService {
                 let current_user = user_read(tx, &observed_grant.user_id).await?;
                 let credential = AuthenticatedCredential::OAuth {
                     token: CredentialTokenId::parse(id)?,
-                    grant: OAuthGrantId::parse_v1(&current.grant_id)?,
+                    grant: OAuthGrantId::parse(&current.grant_id)?,
                     family: current
                         .family_id
                         .as_deref()
-                        .map(OAuthFamilyId::parse_v1)
+                        .map(OAuthFamilyId::parse)
                         .transpose()?,
                 };
                 let auth = self
@@ -990,7 +990,7 @@ impl ControlService {
                 let current = session(tx, &observed.session_id).await?;
                 check_digest(&current.token_hash, &digest)?;
                 let credential =
-                    AuthenticatedCredential::Session(AuthSessionId::parse_v1(&current.session_id)?);
+                    AuthenticatedCredential::Session(AuthSessionId::parse(&current.session_id)?);
                 let auth = self
                     .credential_context(
                         tx,
@@ -1061,11 +1061,11 @@ impl ControlService {
                 check_digest(&current.token_hash, &digest)?;
                 let credential = AuthenticatedCredential::OAuth {
                     token: CredentialTokenId::parse(id)?,
-                    grant: OAuthGrantId::parse_v1(&current.grant_id)?,
+                    grant: OAuthGrantId::parse(&current.grant_id)?,
                     family: current
                         .family_id
                         .as_deref()
-                        .map(OAuthFamilyId::parse_v1)
+                        .map(OAuthFamilyId::parse)
                         .transpose()?,
                 };
                 let auth = self
@@ -1163,9 +1163,7 @@ impl ControlService {
                         super::outbox::enqueue_at(
                             tx.inner_mut(),
                             event.clone(),
-                            RevocationSelector::Session(AuthSessionId::parse_v1(
-                                &current.session_id,
-                            )?),
+                            RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),
                             RevocationReason::Logout,
                             next(current.auth_version)?.max(1),
                             now,

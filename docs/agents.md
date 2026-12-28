@@ -269,30 +269,33 @@ credential and Space visibility before returning results. Provider results also
 require consent for the actual source and its project placement; reading
 instance-level abilities from `SpaceKind::Instance` is exempt from cross-space
 branch taint while still enforcing `DocClass::Skill` egress consent. Under
-`InAppProvider`, read and egress helpers in `corpus.rs` uniformly collapse
-hidden disclosure/consent failures (`ClassEgressForbidden`,
-`ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
-`Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
-A domain error for which `PendingTaint::commits_on_error` holds retains every
-admitted disclosure. This includes primary Space metadata and project listings,
-resolved link targets, historical paths, and Space-wide probes of nested project
-prefixes or aliases, even on a miss or a rejected batch item.
+`InAppProvider`, `ToolRegistry::call` enforces a single conservative exit
+chokepoint: hidden disclosure/consent failures (`ClassEgressForbidden`,
+`ProviderConsentRequired`, `AccessDenied`, `Provider::Unavailable`) collapse to
+`ResourceNotFound` via `corpus::provider_hidden` (preserving `SpaceReadOnly`
+where non-hidden). Preflight candidate filtering isolates untainted probes via
+`with_preflight_taint()`; coarse `class_scopes` and `folder_scopes` are recorded
+strictly post-admission, and exact `disclosed_notes` are recorded only on `Ok`
+content disclosures (`get_note`, `search`, `recall`, `preview_proposal`, prompt
+references, `get_ability`, `use_role`, `use_skill`). Directory and view
+listings (`list_notes`, `query_view`) record coarse `class_scopes` and
+`folder_scopes` without inserting every listed card into `disclosed_notes`.
+A monotonic `ToolEffectState` lattice (`None < PlanCached < ReplayedCommitted <
+CommittedNew`) distinguishes cached journal plans from committed canonical
+mutations. On `Err`, uncommitted transient and authentication errors discard
+pending egress and taint; `PendingTaint::commits_on_error` domain errors or
+committed mutations keep conservative post-admission `class_scopes` and
+`folder_scopes`, clear `disclosed_notes`, and commit admitted taint with zero
+post-error RPC settlement. `get_note` accepts an optional `space` selector for
+unambiguous lookup when the same `NoteId` appears across Spaces. Tool display
+text is rendered header-first (`noteId`, `spaceId`, `path`, `versionToken`,
+`nextCursor`, `truncated`) before variable-length content or item tails so
+display truncation never severs atomic tokens or skips unseen paginated items.
 `DomainError::AuthenticationFailed` is excluded from
-`PendingTaint::commits_on_error`: uncommitted authentication failures discard
-pending error egress and taint without collapsing to `ResourceNotFound`, and
-both `AgentRunSupervisor` and `KeeperTurn` abort immediately instead of
-returning a tool error reply to the model. Folder origins
-track the owning project. A visible path above that project also requires
-`space_metadata`. A Space-wide folder conflict or a Space-wide folder move or
-rename spanning a nested project conservatively requires `space_projects`.
-Rejected foreign Skills use `skill_spaces` in place of exact Skill witnesses
-and redundant Space metadata when the caller holds Space-wide consent; primary-Space,
-Keeper, and statically `project_root`-pinned callers keep exact project-pinned
-witnesses, while dynamic `project_only` consent on a secondary Space fails closed. Ready items retain their exact targets.
-Foreign reads commit external-read taint except for the Instance Space.
-Transient and authentication errors discard pending egress and taint at tool exit unless the
-tool explicitly preserves completed reads (non-auth transient failures only). Witness overflow fails closed.
-Encrypted notes are excluded from both surfaces.
+`PendingTaint::commits_on_error`, and both `AgentRunSupervisor` and
+`KeeperTurn` abort immediately instead of returning a tool error reply to the
+model. Scope overflow fails closed with `BudgetExceeded`. Encrypted notes are
+excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text
 within a run's pinned Space under the same provider, project and class consent
@@ -388,16 +391,14 @@ The displayed destination for a create remains relative to its project.
 Confirmation identifies its thread, entry and digest, and enforces the typed
 canonical effect kind recorded on the proposal row. Control revalidates
 the credential independently for read and write, so reading the tainted
-branch cannot taint the write context. Under `InAppProvider`, proposal
-preparation verifies live provider consent before reading target bodies or
-titles, stages taint (including external taint when a foreign Space was
-targeted or observed) on the per-call auth context so the single tool exit
-commits taint and exact error witnesses (Space-level witnesses alongside any
-exact note/folder lock or revision witnesses on foreign-Space rejections,
-keeping foreign `Skill` Space-level, and exact note/folder witnesses on
-primary-Space lock or class rejections) on `Ok` or `commits_on_error` domain
-rejections while rolling back cleanly on transient and authentication failures, and validates previews and proposal envelope
-size inside the rollback boundary. Canonical storage checks the exact
+branch cannot taint the write context. Under `InAppProvider`, proposal preparation verifies live provider consent
+before reading target bodies or titles, records disclosed edit previews in
+`disclosed_notes`, stages admitted taint (including external taint when a
+foreign Space was targeted or observed) on the per-call auth context so the
+single `ToolRegistry::call` exit commits admitted scope and taint on `Ok` or
+`commits_on_error` domain rejections while discarding cleanly on transient and
+authentication failures, and validates previews and proposal envelope size
+before returning. Canonical storage checks the exact
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.
 Applying a proposal requires no provider call. Revocation covers the
@@ -427,19 +428,20 @@ before cancelling that specific run, while `rollback_run` performs
 stop-and-drain for an authorized local active run.
 
 Provider dispatch rechecks every canonical source referenced by the prompt
-alongside the branch's monotonic `BranchEgressScope` (accumulated disclosed
-document classes, project confinement and bounded note/folder egress witnesses).
-Admission uses current membership, document classes, source projects and the
-selected provider's consent. A note disclosure binds the note class and nearest
-project at disclosure. A Space-relative path naming a project's parents
-requires Space-wide consent for later dispatches of the branch. Moving a
-note can invalidate its prior disclosures even when its revision and bytes
-stay the same. If admission fails, choose an
-authorized provider or an earlier clean branch. Redaction stamps
-`chat_entries.redacted_at_seq` and invalidates all descendant `Compaction`
-summaries on the branch, while provider egress verifies that no derived entry
-has an ancestor redacted after its `created_space_seq` rather than traversing
-per-edge provenance proofs.
+alongside the branch's monotonic 4-field `BranchEgressScope` (`class_scopes`,
+`folder_scopes`, `disclosed_notes`, `system_ability`).
+Admission uses current membership, document classes, live note/project
+placements (via `ProviderEgressLease::verified_disclosed_notes()`), `Active`
+lifecycle, and the selected provider's consent. Moving a disclosed note from
+project `P1` to `P2` blocks dispatch under a `project_only(P1)` provider while
+remaining valid under an authorized Space-wide provider; moving, renaming, or
+deleting unrelated notes or folders never invalidates the branch. If admission
+fails, choose an authorized provider, start a new thread, or fork from an
+earlier clean entry (compaction inherits `BranchEgressScope` monotonically).
+Redaction stamps `chat_entries.redacted_at_seq` and invalidates all descendant
+`Compaction` summaries on the branch, while provider egress verifies that no
+derived entry has an ancestor redacted after its `created_space_seq` rather
+than traversing per-edge provenance proofs.
 Automatic compaction records `compacts_through` on the `Compaction` entry and
 keeps newer turns in the next prompt using a pure `select_compaction_cut`
 selector that preserves tool-call/result groups and skips prior checkpoints.

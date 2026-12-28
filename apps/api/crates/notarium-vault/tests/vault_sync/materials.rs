@@ -792,7 +792,8 @@ async fn project_swap(manual_edit: bool) {
             )
             .await
             .unwrap()
-            .receipt
+            .receipt()
+            .unwrap()
             .seq()
     };
     rename(a.clone(), "temporary", 72).await;
@@ -936,7 +937,10 @@ async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
             )
             .await
             .unwrap();
-        let blocked = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+        let blocked = ready(&mut status, |state| {
+            state.cursor >= renamed.receipt().unwrap().seq()
+        })
+        .await;
         assert!(
             blocked
                 .conflicts
@@ -990,7 +994,8 @@ async fn project_case_rename_uses_the_current_skill_path_after_an_older_edit_is_
             )
             .await
             .unwrap()
-            .receipt
+            .receipt()
+            .unwrap()
             .seq()
     };
     let alpha = fixture.root.join("alpha/.abilities/audit.md");
@@ -1221,7 +1226,10 @@ async fn reversing_a_project_rename_retries_a_child_after_blocked_withdrawal() {
             )
             .await
             .unwrap();
-        let observed = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+        let observed = ready(&mut status, |state| {
+            state.cursor >= renamed.receipt().unwrap().seq()
+        })
+        .await;
         if name == "filed" {
             assert_eq!(disk_id(&filed).as_ref(), Some(&note));
             let blocked = observed.conflicts.iter().any(|issue| {
@@ -1922,7 +1930,9 @@ async fn nested_project_abilities_follow_parent_moves_and_detect_subtree_replace
     tokio::time::timeout(
         Duration::from_secs(8),
         ready(&mut status, |state| {
-            state.cursor >= moved.receipt.seq() && moved_path.is_file() && !initial_path.exists()
+            state.cursor >= moved.receipt().unwrap().seq()
+                && moved_path.is_file()
+                && !initial_path.exists()
         }),
     )
     .await

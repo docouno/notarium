@@ -1191,7 +1191,7 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
             )
             .await
             .unwrap();
-        let seq = moved.receipt.seq();
+        let seq = moved.receipt().unwrap().seq();
         {
             let mut view = projection.snapshot.write().unwrap();
             view.folder(id.clone(), destination.clone());

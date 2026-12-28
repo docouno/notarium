@@ -776,27 +776,6 @@ pub enum RevocationSelector {
     },
     Space(SpaceId),
 }
-impl RevocationSelector {
-    pub fn is_v1(&self) -> bool {
-        match self {
-            Self::Principal(_)
-            | Self::SearchEmbeddingDefault(_)
-            | Self::OAuthAccess(_)
-            | Self::Membership { .. }
-            | Self::Space(_) => true,
-            Self::Session(id) => id.is_v1(),
-            Self::Credential(id) => id.is_v1(),
-            Self::ProviderResource(id) => id.is_v1(),
-            Self::ProviderCall(id) => id.is_v1(),
-            Self::Schedule(id) => id.is_v1(),
-            Self::ScheduledRun(id) => id.is_v1(),
-            Self::AgentRun { run, .. } => run.is_v1(),
-            Self::Grant(id) => id.is_v1(),
-            Self::OAuthGrant(id) => id.is_v1(),
-            Self::OAuthFamily(id) => id.is_v1(),
-        }
-    }
-}
 pub type AuthorityVersion = u64;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]

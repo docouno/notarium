@@ -269,7 +269,7 @@ impl SqlColumn for ClusterId {
         SqlValue::Text(Some(self.as_str().to_owned()))
     }
     fn read(value: SqlValue) -> Result<Self, PortError> {
-        ClusterId::parse_v1(&String::read(value)?).map_err(|_| invalid_row())
+        ClusterId::parse(&String::read(value)?).map_err(|_| invalid_row())
     }
 }
 

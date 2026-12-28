@@ -232,6 +232,6 @@ impl ProjectTree {
         };
         let request = change(store, ctx, folder, input).await;
         let moved = store.move_folder(ctx.clone(), request).await.unwrap();
-        assert_eq!(&moved.value.folder, folder);
+        assert_eq!(&moved.value().folder, folder);
     }
 }

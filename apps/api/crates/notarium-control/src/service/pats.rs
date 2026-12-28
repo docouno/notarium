@@ -316,14 +316,6 @@ impl ControlService {
             if ctx.auth().is_space_narrowed() {return Err(access_denied());}
             let selector = RevocationSelector::Grant(grant("pat", request.input.token.as_str()));
             if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {
-                if super::outbox::has_event_id(
-                    tx.inner_mut(),
-                    &command.revocation_event_id(saved.events.len()),
-                )
-                .await?
-                {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
                 let mut to_flush = super::outbox::pending(tx.inner_mut(), selector).await?;
                 for event in &saved.events {
                     if !to_flush.contains(event) {

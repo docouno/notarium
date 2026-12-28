@@ -459,6 +459,7 @@ struct Disk {
     layout: Arc<SearchLayout>,
     manifest: SearchManifest,
     folders: Arc<FolderDictionary>,
+    persisted_folder_count: usize,
     lexical_path: PathBuf,
     lexical_idle_retired: bool,
     epoch: Option<VectorEpoch>,
@@ -574,26 +575,39 @@ impl Disk {
             .map_err(|_| IndexError::Inconsistent)??;
         Ok(())
     }
+
+    pub(super) fn commit_persisted_folders(
+        &mut self,
+        folders: Arc<FolderDictionary>,
+    ) -> Result<(), IndexError> {
+        let len = folders.len();
+        self.manifest.folder_dict_len = u32::try_from(len).map_err(|_| IndexError::Inconsistent)?;
+        self.folders = folders;
+        self.persisted_folder_count = len;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct BgDirty {
     pub notes: HashSet<NoteId>,
-    pub folders: BTreeSet<FolderId>,
+    pub dirty_ancestor_folders: BTreeSet<FolderId>,
+    pub needs_remote_sweep: bool,
 }
 
 impl BgDirty {
-    fn take_remote_folders(
+    fn take_remote_dirty(
         &mut self,
         target: Option<&ResolvedEmbeddingTarget>,
-    ) -> BTreeSet<FolderId> {
-        let folders = std::mem::take(&mut self.folders);
+    ) -> (BTreeSet<FolderId>, bool) {
+        let folders = std::mem::take(&mut self.dirty_ancestor_folders);
+        let sweep = std::mem::take(&mut self.needs_remote_sweep);
         if let Some(crate::ports::EmbeddingBackendTarget::Remote { .. }) =
             target.map(|target| &target.backend)
         {
-            folders
+            (folders, sweep)
         } else {
-            BTreeSet::new()
+            (BTreeSet::new(), false)
         }
     }
 }
@@ -655,9 +669,16 @@ enum LoopEvent {
     Tick,
 }
 
+enum CatchUpOutcome {
+    CaughtUp,
+    NeedsScrub,
+    RetryLater,
+}
+
 enum AdvanceOutcome {
     Resync(HistoryScope),
     Done { scrubbed: bool },
+    RetryLater,
 }
 
 struct Publisher<'a> {
@@ -905,6 +926,8 @@ async fn run_active_loop(
     let mut embedder_retry_at = Instant::now();
     let mut repair_at = Instant::now();
     let mut repair_delay = Duration::from_secs(1);
+    let mut catch_up_retry_at: Option<Instant> = None;
+    let mut catch_up_retry_delay = Duration::from_millis(250);
     let mut needs_ack = false;
     let mut pending_rebind = false;
     let mut ack_after_embed = false;
@@ -936,7 +959,7 @@ async fn run_active_loop(
     loop {
         let now = Instant::now();
         let vectors_enabled = !matches!(cx.services.config.vector_mode, VectorMode::Disabled);
-        let next_timer = next_maintenance_wake(
+        let maintenance_wake = next_maintenance_wake(
             disk.as_ref(),
             bg.is_some(),
             vectors_enabled,
@@ -945,6 +968,10 @@ async fn run_active_loop(
             embedder_retry_at,
             repair_at,
         );
+        let next_timer = match (maintenance_wake, catch_up_retry_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let timer_sleep = next_timer
             .map(|at| tokio::time::sleep_until(tokio::time::Instant::from_std(at.max(now))));
 
@@ -1043,7 +1070,15 @@ async fn run_active_loop(
                 .await?
                 {
                     AdvanceOutcome::Resync(next_scope) => return Ok(Some(next_scope)),
+                    AdvanceOutcome::RetryLater => {
+                        pending_rebind |= rebind;
+                        catch_up_retry_at = Some(Instant::now() + catch_up_retry_delay);
+                        catch_up_retry_delay =
+                            (catch_up_retry_delay * 2).min(Duration::from_secs(30));
+                    }
                     AdvanceOutcome::Done { scrubbed } => {
+                        catch_up_retry_at = None;
+                        catch_up_retry_delay = Duration::from_millis(250);
                         needs_ack = true;
                         pending_rebind |= rebind;
                         if (purge_resync || scrubbed)
@@ -1095,7 +1130,15 @@ async fn run_active_loop(
                 .await?
                 {
                     AdvanceOutcome::Resync(next_scope) => return Ok(Some(next_scope)),
+                    AdvanceOutcome::RetryLater => {
+                        pending_rebind = true;
+                        catch_up_retry_at = Some(Instant::now() + catch_up_retry_delay);
+                        catch_up_retry_delay =
+                            (catch_up_retry_delay * 2).min(Duration::from_secs(30));
+                    }
                     AdvanceOutcome::Done { scrubbed } => {
+                        catch_up_retry_at = None;
+                        catch_up_retry_delay = Duration::from_millis(250);
                         needs_ack = true;
                         pending_rebind = true;
                         if scrubbed
@@ -1161,7 +1204,14 @@ async fn run_active_loop(
                     .await?
                     {
                         AdvanceOutcome::Resync(next_scope) => return Ok(Some(next_scope)),
+                        AdvanceOutcome::RetryLater => {
+                            catch_up_retry_at = Some(Instant::now() + catch_up_retry_delay);
+                            catch_up_retry_delay =
+                                (catch_up_retry_delay * 2).min(Duration::from_secs(30));
+                        }
                         AdvanceOutcome::Done { scrubbed } => {
+                            catch_up_retry_at = None;
+                            catch_up_retry_delay = Duration::from_millis(250);
                             needs_ack = true;
                             if scrubbed
                                 && let Some(current) = &disk
@@ -1188,6 +1238,71 @@ async fn run_active_loop(
             }
             LoopEvent::Tick => {
                 let now = Instant::now();
+                if catch_up_retry_at.is_some_and(|at| now >= at) {
+                    catch_up_retry_at = None;
+                    let latest = cx.latest(scope).await?;
+                    if latest.scope != *scope {
+                        cancel_bg(bg).await;
+                        let layout_clear = layout.clone();
+                        tokio::task::spawn_blocking(move || layout_clear.clear_lexical_manifests())
+                            .await
+                            .map_err(|_| IndexError::Inconsistent)??;
+                        return Ok(Some(latest.scope));
+                    }
+                    let needs_advance = disk
+                        .as_ref()
+                        .is_none_or(|d| d.manifest.tantivy_seq < latest.after);
+                    if needs_advance {
+                        match advance_to(
+                            cx,
+                            publisher,
+                            layout,
+                            scope,
+                            &mut disk,
+                            bg,
+                            latest,
+                            false,
+                            false,
+                            &mut model_check_due,
+                            embedder_retry_at,
+                            schedule.embedder_idle,
+                            &mut repair_at,
+                            &mut repair_delay,
+                            &mut ack_after_embed,
+                        )
+                        .await?
+                        {
+                            AdvanceOutcome::Resync(next_scope) => return Ok(Some(next_scope)),
+                            AdvanceOutcome::RetryLater => {
+                                catch_up_retry_at = Some(Instant::now() + catch_up_retry_delay);
+                                catch_up_retry_delay =
+                                    (catch_up_retry_delay * 2).min(Duration::from_secs(30));
+                            }
+                            AdvanceOutcome::Done { scrubbed } => {
+                                catch_up_retry_delay = Duration::from_millis(250);
+                                needs_ack = true;
+                                if scrubbed
+                                    && let Some(current) = &disk
+                                    && current.epoch.is_none()
+                                {
+                                    let force_rebind = std::mem::take(&mut pending_rebind);
+                                    sync_subscription(
+                                        cx,
+                                        &mut subscription,
+                                        &mut delivered,
+                                        current.cursor(),
+                                        force_rebind,
+                                    )
+                                    .await?;
+                                    needs_ack = false;
+                                }
+                            }
+                        }
+                    } else {
+                        catch_up_retry_delay = Duration::from_millis(250);
+                    }
+                }
+                let now = Instant::now();
                 if let Some(current) = &mut disk {
                     // Healthy repair pauses briefly between pages. Its reader and
                     // embedder must stay usable until the next page can start.
@@ -1199,6 +1314,7 @@ async fn run_active_loop(
                             || current.sweep != FullSweep::Idle);
                     if cx.handle.active_queries.load(Ordering::Acquire) > 0
                         || cx.handle.has_align_waiters()
+                        || catch_up_retry_at.is_some()
                         || active_repair
                     {
                         current.last_activity = now;
@@ -1566,13 +1682,16 @@ async fn advance_to(
                 )
                 .await
             } else {
-                Ok(false)
+                Ok(CatchUpOutcome::CaughtUp)
             };
             drop(lexical);
             worker_pin.take();
             match catch_up_result {
-                Ok(false) => {}
-                Ok(true) => {
+                Ok(CatchUpOutcome::CaughtUp) => {}
+                Ok(CatchUpOutcome::RetryLater) => {
+                    return Ok(AdvanceOutcome::RetryLater);
+                }
+                Ok(CatchUpOutcome::NeedsScrub) => {
                     seed_at = Some(target.clone());
                     scrub = true;
                 }
@@ -1966,22 +2085,25 @@ async fn handle_bg_done(
                     missing_folders,
                 } = *built;
                 if !missing_folders.is_empty() {
-                    let folders = Arc::make_mut(&mut current.folders);
-                    let before = folders.len();
+                    let mut working_folders = current.folders.clone();
+                    let before = current.persisted_folder_count;
                     for folder in missing_folders {
-                        folders.insert(folder)?;
+                        working_folders.get_or_insert_shared(&folder)?;
                     }
-                    let layout_ref = current.layout.clone();
-                    let snapshot_folders = current.folders.clone();
-                    tokio::task::spawn_blocking(move || {
-                        build::save_new_folders(&layout_ref, &snapshot_folders, before)
-                    })
-                    .await
-                    .map_err(|_| IndexError::Inconsistent)??;
+                    if working_folders.len() != before {
+                        let layout_ref = current.layout.clone();
+                        let snapshot_folders = working_folders.clone();
+                        tokio::task::spawn_blocking(move || {
+                            build::save_new_folders(&layout_ref, &snapshot_folders, before)
+                        })
+                        .await
+                        .map_err(|_| IndexError::Inconsistent)??;
+                        current.commit_persisted_folders(working_folders)?;
+                    }
                 }
                 let seq = current.manifest.tantivy_seq;
                 let had_bg_dirty_notes = !dirty.notes.is_empty();
-                let remote_folder_dirty = !dirty.take_remote_folders(Some(&target)).is_empty();
+                let (_, remote_folder_dirty) = dirty.take_remote_dirty(Some(&target));
                 if had_bg_dirty_notes {
                     let ops: Vec<MutableOperation> = dirty
                         .notes
@@ -2088,22 +2210,27 @@ async fn handle_bg_done(
                     );
                 }
                 current.embedder_last_use = Instant::now();
+                let mut folders_changed = false;
                 if !missing_folders.is_empty() {
-                    let folders = Arc::make_mut(&mut current.folders);
-                    let before = folders.len();
+                    let mut working_folders = current.folders.clone();
+                    let before = current.persisted_folder_count;
                     for folder in missing_folders {
-                        folders.insert(folder)?;
+                        working_folders.get_or_insert_shared(&folder)?;
                     }
-                    let layout_ref = current.layout.clone();
-                    let snapshot_folders = current.folders.clone();
-                    tokio::task::spawn_blocking(move || {
-                        build::save_new_folders(&layout_ref, &snapshot_folders, before)
-                    })
-                    .await
-                    .map_err(|_| IndexError::Inconsistent)??;
+                    if working_folders.len() != before {
+                        let layout_ref = current.layout.clone();
+                        let snapshot_folders = working_folders.clone();
+                        tokio::task::spawn_blocking(move || {
+                            build::save_new_folders(&layout_ref, &snapshot_folders, before)
+                        })
+                        .await
+                        .map_err(|_| IndexError::Inconsistent)??;
+                        current.commit_persisted_folders(working_folders)?;
+                        folders_changed = true;
+                    }
                 }
-                let changed_folders =
-                    dirty.take_remote_folders(current.manifest.active_model.as_ref());
+                let (dirty_ancestor_folders, needs_remote_sweep) =
+                    dirty.take_remote_dirty(current.manifest.active_model.as_ref());
                 let seq = current.manifest.tantivy_seq;
                 let mut epoch = current.epoch.take().ok_or(IndexError::Inconsistent)?;
                 let mut ops = Vec::new();
@@ -2116,7 +2243,7 @@ async fn handle_bg_done(
                     if row
                         .ancestor_folders
                         .iter()
-                        .any(|id| changed_folders.contains(id))
+                        .any(|id| dirty_ancestor_folders.contains(id))
                     {
                         current.repairs.edit(id);
                         continue;
@@ -2164,7 +2291,7 @@ async fn handle_bg_done(
                 if was_full_sweep {
                     current.sweep.finish_page(next_sweep_after);
                 }
-                if !changed_folders.is_empty() {
+                if needs_remote_sweep {
                     current.request_full_sweep();
                 }
                 let now = Instant::now();
@@ -2183,7 +2310,7 @@ async fn handle_bg_done(
                 if vectors_changed {
                     current.manifest.vector_seq = Some(seq);
                 }
-                if vectors_changed || previous_pending != pending {
+                if vectors_changed || previous_pending != pending || folders_changed {
                     current.publish_manifest().await?;
                     publisher.publish_if_live(current, false);
                 }
@@ -2260,7 +2387,7 @@ async fn catch_up(
     target: ChangeCursor,
     mut dirty: Option<&mut BgDirty>,
     reopening: bool,
-) -> Result<bool, IndexError> {
+) -> Result<CatchUpOutcome, IndexError> {
     while disk.manifest.tantivy_seq < target.after {
         let stop_at = cx
             .handle
@@ -2270,7 +2397,7 @@ async fn catch_up(
             scope: target.scope.clone(),
             after: stop_at,
         };
-        if catch_up_to(
+        match catch_up_to(
             cx,
             disk,
             lexical,
@@ -2281,10 +2408,13 @@ async fn catch_up(
         )
         .await?
         {
-            return Ok(true);
+            CatchUpOutcome::CaughtUp => {}
+            outcome @ (CatchUpOutcome::NeedsScrub | CatchUpOutcome::RetryLater) => {
+                return Ok(outcome);
+            }
         }
     }
-    Ok(false)
+    Ok(CatchUpOutcome::CaughtUp)
 }
 
 async fn catch_up_to(
@@ -2295,7 +2425,7 @@ async fn catch_up_to(
     target: ChangeCursor,
     mut dirty: Option<&mut BgDirty>,
     reopening: bool,
-) -> Result<bool, IndexError> {
+) -> Result<CatchUpOutcome, IndexError> {
     let mut after = disk.cursor();
     let mut tail = Vec::new();
     let mut page_limit: u16 = 100;
@@ -2323,7 +2453,7 @@ async fn catch_up_to(
             return Err(IndexError::Inconsistent);
         }
         if update::requires_scrub(lexical, &page.changes).await? {
-            return Ok(true);
+            return Ok(CatchUpOutcome::NeedsScrub);
         }
         tail.extend(page.changes);
         let boundary =
@@ -2332,7 +2462,7 @@ async fn catch_up_to(
             let pending = tail.split_off(boundary);
             let complete = std::mem::replace(&mut tail, pending);
             if update::requires_scrub(lexical, &complete).await? {
-                return Ok(true);
+                return Ok(CatchUpOutcome::NeedsScrub);
             }
             let distinct_commands = complete.first().map(|c| c.command_range.last_seq)
                 != complete.last().map(|c| c.command_range.last_seq);
@@ -2355,7 +2485,7 @@ async fn catch_up_to(
                 Err(IndexError::Lexical(LexicalError::WriterUnavailable))
             ) && cx.cut_needs_scrub(&committed, true).await?
             {
-                return Ok(true);
+                return Ok(CatchUpOutcome::NeedsScrub);
             }
             if matches!(
                 updated,
@@ -2367,9 +2497,10 @@ async fn catch_up_to(
                     tail.clear();
                     continue;
                 }
-                // An indivisible command batch exceeded the single-attempt
-                // incremental deadline; fall back to paginated full seeding.
-                return Ok(true);
+                // An indivisible command batch exceeded its read deadline; keep
+                // the published index online and retry with bounded backoff rather
+                // than triggering a destructive scrub.
+                return Ok(CatchUpOutcome::RetryLater);
             }
             updated?;
             if let Some(bg_dirty) = dirty.as_deref_mut() {
@@ -2379,14 +2510,20 @@ async fn catch_up_to(
                         EntityId::Note(id) => {
                             bg_dirty.notes.insert(id.clone());
                         }
-                        EntityId::Folder(id)
-                            if change.project_boundary_changed
+                        EntityId::Folder(id) => {
+                            if change.folder_effects.project_boundary_changed
                                 || matches!(
                                     change.kind,
                                     ChangeKind::Move | ChangeKind::Trash | ChangeKind::Restore
-                                ) =>
-                        {
-                            bg_dirty.folders.insert(id.clone());
+                                )
+                            {
+                                bg_dirty.dirty_ancestor_folders.insert(id.clone());
+                            }
+                            if change.folder_effects.project_boundary_changed
+                                || matches!(change.kind, ChangeKind::Trash | ChangeKind::Restore)
+                            {
+                                bg_dirty.needs_remote_sweep = true;
+                            }
                         }
                         _ => {}
                     }
@@ -2401,7 +2538,7 @@ async fn catch_up_to(
             if !tail.is_empty() || disk.manifest.tantivy_seq != target.after {
                 return Err(IndexError::Inconsistent);
             }
-            return Ok(false);
+            return Ok(CatchUpOutcome::CaughtUp);
         }
     }
 }
@@ -2467,6 +2604,15 @@ async fn open_disk(
                         .folder_dictionary()?
                         .ok_or(IndexError::Inconsistent)?,
                 );
+                // Append-only folder dictionary may legitimately have more entries
+                // than the last published manifest after a crash between
+                // `save_new_folders` and `publish_manifest`, never fewer.
+                if folders.len() < manifest.folder_dict_len as usize {
+                    return Err(IndexError::Inconsistent);
+                }
+                let persisted_folder_count = folders.len();
+                manifest.folder_dict_len =
+                    u32::try_from(persisted_folder_count).map_err(|_| IndexError::Inconsistent)?;
                 let dir = layout_open.index_dir(&manifest)?;
                 let lexical = readers.open_owned(&dir, owner)?;
                 if lexical.commit_id()? != manifest.tantivy_commit {
@@ -2490,6 +2636,7 @@ async fn open_disk(
                         layout: layout_open.clone(),
                         manifest,
                         folders,
+                        persisted_folder_count,
                         lexical_path: dir,
                         lexical_idle_retired: false,
                         epoch: None,

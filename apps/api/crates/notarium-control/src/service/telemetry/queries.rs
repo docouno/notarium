@@ -82,8 +82,8 @@ impl ControlService {
         };
         Ok(AgentCallInfo {
             start: BeginAgentCall {
-                call: RequestId::parse_v1(&row.call_id)?,
-                request: RequestId::parse_v1(&row.request_id)?,
+                call: RequestId::parse(&row.call_id)?,
+                request: RequestId::parse(&row.request_id)?,
                 episode: row
                     .episode_id
                     .as_deref()
@@ -148,7 +148,7 @@ impl ControlService {
             let current=AccountContext::new(auth,budget.context(ctx.budget.request.clone()));
             let scope=digest(current.auth(),"agent-calls")?;
             let cursor:Option<Cursor>=page.continuation().map(parse).transpose()?;
-            if cursor.as_ref().is_some_and(|v|v.version!=1 || v.scope!=scope || !v.last.is_v1()){return Err(invalid(ValidationReason::CursorStale));}
+            if cursor.as_ref().is_some_and(|v|v.version!=1 || v.scope!=scope){return Err(invalid(ValidationReason::CursorStale));}
             let started=cursor.as_ref().map_or(i64::MIN,|c|c.started);let last=cursor.as_ref().map_or("",|c|c.last.as_str());
             let rows=rows!(tx.inner_mut(),AgentCallsRow,fetch_all,LIST_AGENT_CALLS_SQLITE_SQL,LIST_AGENT_CALLS_POSTGRES_SQL;current.auth().principal().as_str(),started,last,i64::from(page.limit())+1)?;
             Ok((current, scope, rows))

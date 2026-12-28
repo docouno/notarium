@@ -250,11 +250,12 @@ See [history and causal reads](core-contracts.md#history-and-causal-reads).
 
 External URI targets create no link candidates or graph edges.
 
-A stable note ID in the current format resolves only to that identity.
-A bare folder ID never creates a note edge or backlink. Qualify the name
-with a path such as `./<id>.md` to link to a note named after a folder ID.
-A legacy-shaped name checks for an exact live legacy ID before applying the
-human-name rules. An unqualified name tries its source folder, then the Space's
+A stable note ID in the native v1 format (`nt_<32hex>`) resolves only to that
+identity. A bare folder ID (`fld_<32hex>`) never creates a note edge or
+backlink; qualify the name with a path such as `./<id>.md` to link to a note
+named after a folder ID. Every non-v1 target name — including 12-character
+authored words — resolves strictly by human-name rules. An unqualified name
+tries its source folder, then the Space's
 filenames, titles, frontmatter slugs, authored aliases and historical note
 aliases. Explicit paths preserve their directory qualification. They check
 filenames, titles and frontmatter slugs within the live folder, then historical

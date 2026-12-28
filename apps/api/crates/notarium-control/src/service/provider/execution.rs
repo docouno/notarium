@@ -250,7 +250,7 @@ impl Job {
             if let Some(scope) = part.egress_scope_arc()
                 && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
             {
-                scope.validate(BranchEgressScope::MAX_WITNESSES)?;
+                scope.validate()?;
                 for space in scope.spaces() {
                     if space != primary.space_id {
                         extra_spaces.insert(space);

@@ -455,16 +455,16 @@ fn check_both(db: &Connection, valid: bool, case: &str) {
 fn service_folders() -> Connection {
     let db = trusted(true).unwrap();
     db.execute_batch(
-        "INSERT INTO spaces VALUES('s',zeroblob(16),'root','s','s','personal','owner','active',1,0,0,'{}',0,0);
+        "INSERT INTO spaces VALUES('sp_00000000000000000000000000000001',zeroblob(16),'fld_00000000000000000000000000000001','s','s','personal','principal_00000000000000000000000000000001','active',1,0,0,'{}',0,0);
          INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
              is_project,project_slug,project_slug_fold,project_marked_seq,lifecycle_state,rev_seq,head_rev_id,
              created_seq,updated_seq,updated_at_sec,updated_at_nsec)
-         VALUES ('s','root',NULL,1,'root','root','/',1,'home','home',1,'active',0,'rev',0,0,0,0),
-                ('s','team','root',0,'team','team','Team',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0),
-                ('s','subproject01','team',0,'docs','docs','Docs',1,'con','con',1,'active',0,'rev',0,0,0,0),
-                ('s','directory001','root',0,'.abilities','.abilities','a',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0),
-                ('s','directory002','root',0,'.project-abilities','.project-abilities','b',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0),
-                ('s','directory003','subproject01',0,'.abilities','.abilities','c',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0);"
+         VALUES ('sp_00000000000000000000000000000001','fld_00000000000000000000000000000001',NULL,1,'root','root','/',1,'home','home',1,'active',0,'rev_00000000000000000000000000000001',0,0,0,0),
+                ('sp_00000000000000000000000000000001','fld_00000000000000000000000000000002','fld_00000000000000000000000000000001',0,'team','team','Team',0,NULL,NULL,NULL,'active',0,'rev_00000000000000000000000000000001',0,0,0,0),
+                ('sp_00000000000000000000000000000001','fld_00000000000000000000000000000003','fld_00000000000000000000000000000002',0,'docs','docs','Docs',1,'con','con',1,'active',0,'rev_00000000000000000000000000000001',0,0,0,0),
+                ('sp_00000000000000000000000000000001','fld_00000000000000000000000000000011','fld_00000000000000000000000000000001',0,'.abilities','.abilities','a',0,NULL,NULL,NULL,'active',0,'rev_00000000000000000000000000000001',0,0,0,0),
+                ('sp_00000000000000000000000000000001','fld_00000000000000000000000000000012','fld_00000000000000000000000000000001',0,'.project-abilities','.project-abilities','b',0,NULL,NULL,NULL,'active',0,'rev_00000000000000000000000000000001',0,0,0,0),
+                ('sp_00000000000000000000000000000001','fld_00000000000000000000000000000013','fld_00000000000000000000000000000003',0,'.abilities','.abilities','c',0,NULL,NULL,NULL,'active',0,'rev_00000000000000000000000000000001',0,0,0,0);"
     ).unwrap();
     db
 }
@@ -480,10 +480,10 @@ fn projects_cannot_claim_instance_or_reserved_paths() {
     for change in [
         "UPDATE spaces SET space_kind='instance'",
         "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL WHERE is_root=1",
-        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='directory001'",
-        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='directory002'",
-        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='directory003'",
-        "UPDATE folder_heads SET parent_folder_id='directory001' WHERE folder_id='team'",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='fld_00000000000000000000000000000011'",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='fld_00000000000000000000000000000012'",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='fld_00000000000000000000000000000013'",
+        "UPDATE folder_heads SET parent_folder_id='fld_00000000000000000000000000000011' WHERE folder_id='fld_00000000000000000000000000000002'",
     ] {
         db.execute_batch("SAVEPOINT change").unwrap();
         assert_eq!(db.execute(change, []).unwrap(), 1);
@@ -502,18 +502,18 @@ fn separate_ability_limits_use_active_skills_in_each_structural_directory() {
          INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
              head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
              created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
-         SELECT 's',substr(folder_id,10)||printf('%09d',i),folder_id,'skill-'||i,'skill-'||i,'','','skill',
-                'revision0001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal001'
-         FROM folder_heads, seq WHERE folder_id LIKE 'directory%'",
+         SELECT 'sp_00000000000000000000000000000001','nt_'||substr(folder_id,35,2)||printf('%030x',i),folder_id,'skill-'||i,'skill-'||i,'','','skill',
+                'rev_00000000000000000000000000000001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal_00000000000000000000000000000001'
+         FROM folder_heads, seq WHERE folder_id IN ('fld_00000000000000000000000000000011','fld_00000000000000000000000000000012','fld_00000000000000000000000000000013')",
          [cap as i64]
     ).unwrap();
     db.execute_batch(
         "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
              head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
              created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
-         VALUES('s','extraSkill01','directory003','purged-extraSkill01','purged-extraSkill01','','','skill',
-                'revision0002',NULL,0,'purged',1,1,0,0,0,0,'principal001');
-         INSERT INTO revision_purge_fences VALUES('s',zeroblob(16),'extraSkill01',1,'purged',NULL,0,0,0);"
+         VALUES('sp_00000000000000000000000000000001','nt_0000000000000000000000000000ff01','fld_00000000000000000000000000000013','purged-nt_0000000000000000000000000000ff01','purged-nt_0000000000000000000000000000ff01','','','skill',
+                'rev_00000000000000000000000000000002',NULL,0,'purged',1,1,0,0,0,0,'principal_00000000000000000000000000000001');
+         INSERT INTO revision_purge_fences VALUES('sp_00000000000000000000000000000001',zeroblob(16),'nt_0000000000000000000000000000ff01',1,'purged',NULL,0,0,0);"
     ).unwrap();
     check_both(
         &db,
@@ -530,17 +530,21 @@ fn separate_ability_limits_use_active_skills_in_each_structural_directory() {
     db.execute_batch(
         "DELETE FROM revision_purge_fences;
          UPDATE note_heads SET lifecycle_state='active',slug='extra',slug_fold='extra',content_blake3=zeroblob(32)
-         WHERE note_id='extraSkill01';"
+         WHERE note_id='nt_0000000000000000000000000000ff01';"
     ).unwrap();
-    for dir in ["directory001", "directory002", "directory003"] {
+    for dir in [
+        "fld_00000000000000000000000000000011",
+        "fld_00000000000000000000000000000012",
+        "fld_00000000000000000000000000000013",
+    ] {
         db.execute(
-            "UPDATE note_heads SET parent_folder_id=?1 WHERE note_id='extraSkill01'",
+            "UPDATE note_heads SET parent_folder_id=?1 WHERE note_id='nt_0000000000000000000000000000ff01'",
             [dir],
         )
         .unwrap();
         check_both(&db, false, dir);
     }
-    db.execute_batch("UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL WHERE folder_id='subproject01'").unwrap();
+    db.execute_batch("UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL WHERE folder_id='fld_00000000000000000000000000000003'").unwrap();
     check_both(&db, true, "ordinary directory below an unmarked folder");
 }
 
@@ -552,17 +556,54 @@ fn project_memory_requires_a_project_even_when_the_parent_exists() {
              head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
              created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id,
              memory_slot_kind,memory_slot_owner,memory_slot_category)
-         VALUES('s','memoryNote01','subproject01','memo','memo','','','agent-memory',
-                'revision0001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal001',
-                'project','subproject01','memo');"
+         VALUES('sp_00000000000000000000000000000001','nt_0000000000000000000000000000ee01','fld_00000000000000000000000000000003','memo','memo','','','agent-memory',
+                'rev_00000000000000000000000000000001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal_00000000000000000000000000000001',
+                'project','fld_00000000000000000000000000000003','memo');"
     ).unwrap();
     check_both(&db, true, "project owns the slot");
     db.execute_batch(
         "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL
-                      WHERE folder_id='subproject01'",
+                      WHERE folder_id='fld_00000000000000000000000000000003'",
     )
     .unwrap();
     check_both(&db, false, "ordinary folder cannot own the slot");
+}
+
+#[test]
+fn portable_physical_namespace_rejects_active_md_folder_colliding_with_active_note() {
+    let db = service_folders();
+    db.execute_batch(
+        "INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+         VALUES('sp_00000000000000000000000000000001','fld_0000000000000000000000000000aa01','fld_00000000000000000000000000000001',0,'guide','guide','guide',0,'active',1,'rev_00000000000000000000000000000001',1,1,0,0);
+         INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+             created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         VALUES('sp_00000000000000000000000000000001','nt_0000000000000000000000000000aa01','fld_00000000000000000000000000000001','guide','guide','','','user-doc',
+                'rev_00000000000000000000000000000001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal_00000000000000000000000000000001');",
+    )
+    .unwrap();
+    check_both(&db, true, "folder 'guide' and note 'guide' coexist cleanly");
+    db.execute_batch(
+        "UPDATE folder_heads SET slug='guide.md', slug_fold='guide.md'
+         WHERE folder_id='fld_0000000000000000000000000000aa01'",
+    )
+    .unwrap();
+    check_both(
+        &db,
+        false,
+        "active folder 'guide.md' cannot coexist with active note 'guide'",
+    );
+    db.execute_batch(
+        "UPDATE folder_heads SET lifecycle_state='trashed'
+         WHERE folder_id='fld_0000000000000000000000000000aa01'",
+    )
+    .unwrap();
+    check_both(
+        &db,
+        true,
+        "trashed folder 'guide.md' can coexist with active note 'guide'",
+    );
 }
 
 #[test]

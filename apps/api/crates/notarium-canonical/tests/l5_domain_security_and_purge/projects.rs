@@ -33,6 +33,7 @@ async fn project_mutations_on_both_drivers() {
         hidden_profile(&store, &ctx, &root).await;
         mixed_classes(&store, &ctx).await;
         hidden_sibling_collisions(&store, &ctx).await;
+        portable_physical_namespace(&store, &ctx).await;
 
         let shared = store
             .create_space(CreateSpaceSpec {
@@ -614,7 +615,7 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
             .await,
         Err(PortError::Domain(DomainError::RevisionConflict { .. }))
     ));
-    let request = archive(renamed.value.revision, true);
+    let request = archive(renamed.value().revision.clone(), true);
     let archived = store
         .set_project_archived(ctx.clone(), request.clone())
         .await
@@ -654,8 +655,12 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
     let effects = store
         .resolve_receipt_effects(
             scope,
-            &ReceiptSet::new([committed.receipt, renamed.receipt, archived.receipt.clone()])
-                .unwrap(),
+            &ReceiptSet::new([
+                committed.receipt,
+                renamed.receipt().unwrap().clone(),
+                archived.receipt.clone(),
+            ])
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -713,8 +718,6 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
 }
 
 async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
-    use notarium_core::ports::{FolderChangePreflight, FolderPreflightOutcome};
-
     let scope = ctx.scope();
     let owner = ctx.auth().principal();
     let create = async |id, parent: Option<&FolderId>, name: &str, project: bool| {
@@ -764,25 +767,6 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                 } else {
                     format!("free-{id}")
                 };
-                let change = if moving {
-                    FolderChangePreflight::Move {
-                        new_parent: Some(parent.clone()),
-                    }
-                } else {
-                    FolderChangePreflight::Rename { name: name.clone() }
-                };
-                let preview = store
-                    .preflight_folder_change(
-                        caller.clone(),
-                        source.clone(),
-                        revision.clone(),
-                        change,
-                    )
-                    .await;
-                assert_eq!(
-                    store.read_space(&scope.space_id).await.unwrap().last_seq,
-                    seq
-                );
                 let result = if moving {
                     store
                         .move_folder(
@@ -815,33 +799,15 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                         .await
                 };
                 if !occupied && blocker.is_none() {
-                    let preview_outcome = preview.unwrap();
-                    assert!(
-                        matches!(
-                            preview_outcome,
-                            FolderPreflightOutcome::WouldApply {
-                                contains_project: _
-                            }
-                        ),
-                        "expected WouldApply preflight outcome: {preview_outcome:?}"
-                    );
-                    let preview_contains = match preview_outcome {
-                        FolderPreflightOutcome::WouldApply { contains_project } => contains_project,
-                        FolderPreflightOutcome::Unchanged { contains_project } => contains_project,
-                    };
-                    assert!(
-                        !preview_contains,
-                        "plain subtree without child project must report contains_project == false"
-                    );
                     let committed = result.unwrap();
+                    assert!(!committed.is_unchanged(), "distinct move/rename must apply");
                     assert!(
-                        !committed.value.contains_project,
+                        !committed.value().contains_project,
                         "committed plain subtree must report contains_project == false"
                     );
                     continue;
                 }
                 let err = result.unwrap_err();
-                assert_eq!(preview.unwrap_err(), err);
                 if caller.auth().can_access_space_wide(&scope.space_id) {
                     assert!(matches!(
                         err,
@@ -861,49 +827,223 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
         }
     }
 
-    // Explicitly verify `contains_project == true` on a successful preflight + rename
-    // for a folder containing a nested project so both boolean branches are pinned
-    // independently of each other.
+    // Explicitly verify `contains_project == true` on a no-op + rename + replay
+    // for a folder containing a nested project so both boolean branches and
+    // receipt-only no-ops are pinned independently.
     let parent_with_proj = create(140, Some(&origin), "has-nested", false).await;
     create(141, Some(&parent_with_proj), "nested-child", true).await;
     let nested_rev = get(store, ctx, &parent_with_proj).await.revision;
-    let nested_preview = store
-        .preflight_folder_change(
-            ctx.clone(),
-            parent_with_proj.clone(),
-            nested_rev.clone(),
-            FolderChangePreflight::Rename {
-                name: "has-nested-renamed".into(),
-            },
-        )
+    let seq_before_noop = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let noop_rename_cmd = next_mutation_rev(
+        scope,
+        owner,
+        nested_rev.clone(),
+        RenameFolder {
+            folder: parent_with_proj.clone(),
+            name: "has-nested".into(),
+        },
+    );
+    let noop_first = store
+        .rename_folder(ctx.clone(), noop_rename_cmd.clone())
         .await
         .unwrap();
+    assert!(noop_first.is_unchanged());
+    assert!(!noop_first.replayed());
+    assert!(noop_first.receipt().is_none());
+    assert!(noop_first.value().contains_project);
+    assert_eq!(noop_first.value().revision, nested_rev);
     assert_eq!(
-        nested_preview,
-        FolderPreflightOutcome::WouldApply {
-            contains_project: true,
-        },
-        "subtree containing a nested project must report contains_project == true in preflight"
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        seq_before_noop,
+        "no-op folder rename must not allocate a new SpaceSeq"
     );
+
     let nested_committed = store
         .rename_folder(
             ctx.clone(),
             next_mutation_rev(
                 scope,
                 owner,
-                nested_rev,
+                nested_rev.clone(),
                 RenameFolder {
-                    folder: parent_with_proj,
+                    folder: parent_with_proj.clone(),
                     name: "has-nested-renamed".into(),
                 },
             ),
         )
         .await
         .unwrap();
+    assert!(!nested_committed.is_unchanged());
     assert!(
-        nested_committed.value.contains_project,
+        nested_committed.value().contains_project,
         "committed rename of subtree containing a nested project must report contains_project == true"
     );
+    let seq_after_rename = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    assert_eq!(seq_after_rename.get(), seq_before_noop.get() + 1);
+
+    // Replaying the earlier no-op after a subsequent rename returns the
+    // original unchanged outcome with 0 new SpaceSeq and preserves contains_project.
+    let noop_replay = store
+        .rename_folder(ctx.clone(), noop_rename_cmd.clone())
+        .await
+        .unwrap();
+    assert!(noop_replay.is_unchanged());
+    assert!(noop_replay.replayed());
+    assert!(noop_replay.value().contains_project);
+    assert_eq!(noop_replay.value().revision, nested_rev);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        seq_after_rename
+    );
+    // Project-pinned callers must still be denied replay of a contains_project no-op.
+    assert_eq!(
+        store
+            .rename_folder(pin.clone(), noop_rename_cmd)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+}
+
+async fn portable_physical_namespace(store: &CanonicalStore, ctx: &SpaceContext) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let create_dir = async |id: u8, parent: Option<&FolderId>, name: &str, project: bool| {
+        let mut spec = folder(ctx, id, parent, name);
+        spec.is_project = project;
+        spec.project_slug = project.then(|| format!("pns-{id}"));
+        store.create_folder(spec).await
+    };
+    let parent_proj = create_dir(150, None, "pns-root", true)
+        .await
+        .unwrap()
+        .0
+        .folder_id;
+    let pin = pinned(ctx, &parent_proj);
+
+    // 1. Folder `guide` and note `guide` coexist cleanly.
+    let guide_dir = create_dir(151, Some(&parent_proj), "guide", false)
+        .await
+        .unwrap()
+        .0
+        .folder_id;
+    let guide_note = sample_note_id(151);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: guide_note.clone(),
+                    parent: Some(parent_proj.clone()),
+                    slug: "guide".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Guide\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 2. Active note `guide` blocks folder `guide.md` on create, ensure, rename, move, and restore.
+    assert!(matches!(
+        create_dir(152, Some(&parent_proj), "guide.md", false).await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
+    assert!(matches!(
+        store
+            .ensure_folder_path(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    notarium_core::ports::EnsureFolderPath {
+                        base: Some(parent_proj.clone()),
+                        path: "guide.md".into(),
+                    },
+                ),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
+    let guide_rev = get(store, ctx, &guide_dir).await.revision;
+    assert!(matches!(
+        store
+            .rename_folder(
+                ctx.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    guide_rev,
+                    RenameFolder {
+                        folder: guide_dir.clone(),
+                        name: "GUIDE.MD".into(),
+                    },
+                ),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
+
+    // 3. Active folder `manual.md` blocks note `manual` on create & rename.
+    create_dir(153, Some(&parent_proj), "manual.md", false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_note(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(153),
+                        parent: Some(parent_proj.clone()),
+                        slug: "manual".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Manual\n".into(),
+                    },
+                ),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
+
+    // 4. Hidden nested project folder `secret.md` must mask note `secret` creation
+    //    as ResourceNotFound for a parent-pinned caller while returning PathConflict
+    //    to a Space-wide caller.
+    create_dir(154, Some(&parent_proj), "secret.md", true)
+        .await
+        .unwrap();
+    let secret_note_cmd = |id: u8| {
+        next_mutation(
+            scope,
+            owner,
+            CreateNote {
+                folder_page: false,
+                note: sample_note_id(id),
+                parent: Some(parent_proj.clone()),
+                slug: "secret".into(),
+                class: DocClass::UserDoc,
+                carrier: "# Secret\n".into(),
+            },
+        )
+    };
+    assert_eq!(
+        store
+            .create_note(pin.clone(), secret_note_cmd(154))
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "hidden nested project folder `secret.md` must not leak via PathConflict on note `secret`"
+    );
+    assert!(matches!(
+        store.create_note(ctx.clone(), secret_note_cmd(155)).await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
 }
 
 async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderId) {
@@ -1043,7 +1183,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
     let display = next_mutation_rev(
         scope,
         owner,
-        renamed.value.revision,
+        renamed.into_value().revision,
         RenameProject {
             folder: id.clone(),
             project_slug: None,
@@ -1062,7 +1202,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
             next_mutation_rev(
                 scope,
                 owner,
-                display.value.revision,
+                display.into_value().revision,
                 RenameProject {
                     folder: id.clone(),
                     project_slug: Some("AUX".into()),
@@ -1089,7 +1229,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
                 next_mutation_rev(
                     scope,
                     owner,
-                    case_slug.value.revision.clone(),
+                    case_slug.value().revision.clone(),
                     RenameFolder {
                         folder: id.clone(),
                         name: "other".into(),
@@ -1107,7 +1247,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
             next_mutation_rev(
                 scope,
                 owner,
-                case_slug.value.revision,
+                case_slug.into_value().revision,
                 RenameFolder {
                     folder: id.clone(),
                     name: "Docs".into(),
@@ -1127,7 +1267,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
             next_mutation_rev(
                 scope,
                 owner,
-                spelled.value.revision,
+                spelled.into_value().revision,
                 RenameFolder {
                     folder: id.clone(),
                     name: "docs".into(),
@@ -1142,7 +1282,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
             next_mutation_rev(
                 scope,
                 owner,
-                restored_spell.value.revision,
+                restored_spell.into_value().revision,
                 RenameProject {
                     folder: id.clone(),
                     project_slug: Some("aux".into()),
@@ -1176,7 +1316,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
             },
         )
     };
-    let request = archive(restored_slug.value.revision, true);
+    let request = archive(restored_slug.into_value().revision, true);
     assert_eq!(
         store
             .set_project_archived(editor_ctx, request.clone())
@@ -1639,7 +1779,7 @@ async fn hidden_profile(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
     }
     assert_eq!(
         get(store, ctx, &parent.folder_id).await.revision,
-        committed.value.revision
+        committed.value().revision
     );
     let deletion = |revision, disposition| {
         next_mutation_rev(
@@ -1919,12 +2059,13 @@ async fn races(store: &CanonicalStore, ctx: &SpaceContext) {
         ),
         store.rename_folder(ctx.clone(), rename),
     );
-    let (result, conflict) = match pair {
-        (Ok(committed), Err(error)) | (Err(error), Ok(committed)) => (committed, error),
+    let (winner_rev, conflict) = match pair {
+        (Ok(committed), Err(error)) => (committed.value.revision, error),
+        (Err(error), Ok(outcome)) => (outcome.into_value().revision, error),
         result => panic!("expected exactly one revision, got {result:?}"),
     };
     assert!(
-        matches!(conflict, PortError::Domain(DomainError::RevisionConflict{current,..}) if current == result.value.revision)
+        matches!(conflict, PortError::Domain(DomainError::RevisionConflict{current,..}) if current == winner_rev)
     );
     assert_eq!(
         store
@@ -2964,12 +3105,13 @@ async fn cut_and_fingerprint_regressions(
         .rename_project(ctx.clone(), rename_proj)
         .await
         .unwrap();
+    let renamed_seq = renamed.receipt().unwrap().seq();
     let stale_after_row_update = store
         .check_project_folder_cut(
             nested_pin_all.clone(),
             nested.folder_id.clone(),
             cut_now,
-            renamed.receipt.seq(),
+            renamed_seq,
         )
         .await;
     assert_validation_err(&stale_after_row_update, ValidationReason::CursorStale);
@@ -2977,8 +3119,8 @@ async fn cut_and_fingerprint_regressions(
         .check_project_folder_cut(
             nested_pin_all.clone(),
             nested.folder_id.clone(),
-            renamed.receipt.seq(),
-            renamed.receipt.seq(),
+            renamed_seq,
+            renamed_seq,
         )
         .await
         .expect("check_project_folder_cut must accept cut at updated project row seq");
@@ -3114,7 +3256,7 @@ async fn cut_and_fingerprint_regressions(
             )
             .await
             .unwrap();
-        alias_folders.push((fref, renamed.value.revision));
+        alias_folders.push((fref, renamed.into_value().revision));
     }
     // Sort by folder_id so indices 0..32 occupy page 1 and index 32 lands on page 2.
     alias_folders.sort_by(|(a, _), (b, _)| a.folder_id.as_str().cmp(b.folder_id.as_str()));
@@ -3221,25 +3363,11 @@ async fn cut_and_fingerprint_regressions(
         live_alias_rev, alias_folders[0].1,
         "trash+restore must have advanced alias_folders[0] revision"
     );
-    assert_eq!(
-        store
-            .preflight_folder_change(
-                revoked_ctx,
-                alias_folders[0].0.folder_id.clone(),
-                live_alias_rev.clone(),
-                notarium_core::ports::FolderChangePreflight::Rename {
-                    name: "revoked-preflight".into(),
-                },
-            )
-            .await
-            .unwrap_err(),
-        PortError::Domain(DomainError::AccessDenied),
-        "preflight_folder_change must fail closed when canonical_effect is revoked before entry"
-    );
+    drop(revoked_ctx);
 
     // Mid-read revocation: a lease that passes the entry check and revokes
-    // before the exit check must reject BOTH successful preflight and
-    // `RevisionConflict` error exits without leaking the current revision.
+    // before the exit check must reject BOTH successful and error exits without
+    // leaking the current revision.
     struct CountdownLease {
         remaining: std::sync::atomic::AtomicUsize,
         checks: std::sync::atomic::AtomicUsize,
@@ -3281,28 +3409,6 @@ async fn cut_and_fingerprint_regressions(
         (fenced, lease)
     };
 
-    // Positive controls on the unrevoked credential prove both calls succeed
-    // (`WouldApply` / `Ok`) before `CountdownLease` revokes mid-read.
-    let valid_display_rename = notarium_core::ports::FolderChangePreflight::RenameProject {
-        project_slug: None,
-        display_name: Some("Mid Revoked Display".into()),
-    };
-    let control_preflight = store
-        .preflight_folder_change(
-            cred_ctx.clone(),
-            alias_folders[0].0.folder_id.clone(),
-            live_alias_rev.clone(),
-            valid_display_rename.clone(),
-        )
-        .await
-        .expect("positive control RenameProject preflight must succeed");
-    assert!(
-        matches!(
-            control_preflight,
-            notarium_core::ports::FolderPreflightOutcome::WouldApply { .. }
-        ),
-        "positive control RenameProject preflight must return WouldApply, got {control_preflight:?}"
-    );
     store
         .authorize_folder_subtree_write(
             cred_ctx.clone(),
@@ -3311,51 +3417,6 @@ async fn cut_and_fingerprint_regressions(
         )
         .await
         .expect("positive control authorize_folder_subtree_write must succeed on live revision");
-
-    let (mid_ok_ctx, mid_ok_lease) = make_mid_revoked_ctx();
-    assert_eq!(
-        store
-            .preflight_folder_change(
-                mid_ok_ctx,
-                alias_folders[0].0.folder_id.clone(),
-                live_alias_rev.clone(),
-                valid_display_rename,
-            )
-            .await
-            .unwrap_err(),
-        PortError::Domain(DomainError::AccessDenied),
-        "preflight_folder_change must recheck canonical_effect after successful WouldApply read tx"
-    );
-    assert_eq!(
-        mid_ok_lease
-            .checks
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "preflight_folder_change must execute both entry and exit canonical_effect checks"
-    );
-
-    let (mid_err_ctx, mid_err_lease) = make_mid_revoked_ctx();
-    assert_eq!(
-        store
-            .preflight_folder_change(
-                mid_err_ctx,
-                alias_folders[0].0.folder_id.clone(),
-                alias_folders[0].1.clone(),
-                notarium_core::ports::FolderChangePreflight::Rename {
-                    name: "mid-revoked-stale".into(),
-                },
-            )
-            .await
-            .unwrap_err(),
-        PortError::Domain(DomainError::AccessDenied),
-        "preflight_folder_change must not leak RevisionConflict after mid-read revocation"
-    );
-    assert_eq!(
-        mid_err_lease
-            .checks
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
 
     let (mid_sub_ok_ctx, mid_sub_ok_lease) = make_mid_revoked_ctx();
     assert_eq!(
@@ -3499,9 +3560,9 @@ async fn cut_and_fingerprint_regressions(
         .rename_folder(ctx.clone(), rename_live_cmd.clone())
         .await
         .unwrap();
-    assert!(!renamed_fresh.replayed);
+    assert!(!renamed_fresh.replayed());
     assert!(
-        !renamed_fresh.value.contains_project,
+        !renamed_fresh.value().contains_project,
         "fresh rename before child mark must record contains_project == false"
     );
     let child_snap = store
@@ -3529,9 +3590,9 @@ async fn cut_and_fingerprint_regressions(
         .rename_folder(ctx.clone(), rename_live_cmd.clone())
         .await
         .unwrap();
-    assert!(renamed_replay_wide.replayed);
+    assert!(renamed_replay_wide.replayed());
     assert!(
-        renamed_replay_wide.value.contains_project,
+        renamed_replay_wide.value().contains_project,
         "applied replay must merge live subtree contains_project == true"
     );
     let parent_only_ctx = ctx
@@ -3591,7 +3652,7 @@ async fn cut_and_fingerprint_regressions(
         .rename_folder(ctx.clone(), rename_hist_cmd.clone())
         .await
         .unwrap();
-    assert!(hist_fresh.value.contains_project);
+    assert!(hist_fresh.value().contains_project);
     // Move the nested project out of `hist_box` to root so live subtree has no nested projects.
     store
         .move_folder(
@@ -3620,8 +3681,8 @@ async fn cut_and_fingerprint_regressions(
         .rename_folder(ctx.clone(), rename_hist_cmd)
         .await
         .unwrap();
-    assert!(hist_wide_replay.replayed);
-    assert!(hist_wide_replay.value.contains_project);
+    assert!(hist_wide_replay.replayed());
+    assert!(hist_wide_replay.value().contains_project);
 
     // CatalogPort::projects cursor must bind `after` into `scope` and reject
     // tampered or stale cursors with CursorStale.

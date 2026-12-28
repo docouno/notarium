@@ -305,7 +305,7 @@ async fn within<T>(
 }
 
 pub(crate) fn call_key(call: &ProviderToolCall) -> Result<CommandKey, PortError> {
-    Ok(CommandKey::parse_v1(call.id.as_str())?)
+    Ok(CommandKey::parse(call.id.as_str())?)
 }
 
 /// Compute a per-tool (max_bytes, max_tokens) display budget so an unsplittable

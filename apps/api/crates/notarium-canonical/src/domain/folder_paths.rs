@@ -1373,6 +1373,7 @@ pub(super) async fn ensure(
                         receipt_sanitized_blob: bytes.clone(),
                         receipt_owner_note_ids: vec![],
                         response_bytes: bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -1386,7 +1387,9 @@ pub(super) async fn ensure(
             folder: result.value,
             created: true,
         }),
-        Err(PortError::Domain(DomainError::PathConflict { .. })) => {
+        Err(PortError::Domain(DomainError::PathConflict { target }))
+            if target.component.is_empty() =>
+        {
             ctx.budget.remaining = deadline.remaining(&budget)?;
             let base_cl = base.clone();
             let parts_cl = parts.clone();
@@ -2230,6 +2233,16 @@ pub(crate) async fn try_insert_child(
     check_new_child(space, auth, parent, folded, create_project_abilities)?;
     // The physical leaf becomes the new folder's display name.
     notarium_syntax::ability::validate_project_display_name(slug)?;
+    super::common::check_folder_portable_note_collision_tx(
+        tx,
+        &space.scope.space_id,
+        &space.root_folder_id,
+        parent,
+        slug,
+        folded,
+        true,
+    )
+    .await?;
     let revision = new_revision_id()?;
     let (sec, nsec) = encode_timestamp_parts(now);
     let scope = &space.scope;
@@ -2311,6 +2324,7 @@ pub(crate) async fn try_insert_child(
         rev_id: revision,
         lifecycle: Lifecycle::Active,
         doc_class: None,
+        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
     }))
 }
 

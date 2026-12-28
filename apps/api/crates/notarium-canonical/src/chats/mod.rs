@@ -130,39 +130,12 @@ impl StoredCommittedChatThreadV1 {
     }
 }
 
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatThreadV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_chat_thread(&self.value.id) {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed chat thread receipt does not match target thread",
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn deserialize_v1_command_key<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<CommandKey, D::Error> {
-    let raw = String::deserialize(deserializer)?;
-    CommandKey::parse_v1(&raw).map_err(serde::de::Error::custom)
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum StoredChatEntryKindV1 {
     Human,
     Model,
-    Tool {
-        #[serde(deserialize_with = "deserialize_v1_command_key")]
-        call_id: CommandKey,
-    },
+    Tool { call_id: CommandKey },
     Compaction,
     Redacted,
 }
@@ -313,41 +286,6 @@ impl StoredCommittedChatEntryV1 {
     }
 }
 
-fn verify_replayed_chat_entry(
-    entry: &StoredChatEntryV1,
-    idemp: &crate::writer::CommandIdentitySpec,
-) -> Result<(), PortError> {
-    let is_redacted_kind = matches!(entry.kind, StoredChatEntryKindV1::Redacted);
-    let is_redacted_body = matches!(entry.body, StoredChatBodyV1::Redacted);
-    let redaction_consistent = if is_redacted_kind {
-        is_redacted_body && entry.compacts_through.is_none() && entry.referenced_notes.is_empty()
-    } else {
-        !is_redacted_body && idemp.matches_chat_kind(&ChatEntryKind::from(entry.kind.clone()))
-    };
-    if !idemp.matches_chat_thread(&entry.thread)
-        || !idemp.matches_chat_appended_meta(entry.parent)
-        || entry.author != idemp.actor
-        || !redaction_consistent
-    {
-        return Err(crate::writer::replay::corrupt_replayed_target(
-            "replayed chat entry receipt does not match thread, parent, kind, redaction, or actor",
-        ));
-    }
-    Ok(())
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatEntryV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        verify_replayed_chat_entry(&self.value, idemp)
-    }
-}
-
 struct PendingChatInput {
     id: PendingInputId,
     thread: ChatThreadId,
@@ -422,36 +360,6 @@ impl StoredCommittedConsumedPendingV1 {
     }
 }
 
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedConsumedPendingV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.is_chat_policy() {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed pending chat receipt policy mismatch",
-            ));
-        }
-        match &self.value {
-            StoredConsumedPendingV1::AppendedWithIntervention { entry, .. } => {
-                verify_replayed_chat_entry(entry, idemp)?;
-            }
-            StoredConsumedPendingV1::BranchChanged { current, .. } => {
-                if !idemp.matches_chat_leaf(*current) {
-                    return Err(crate::writer::replay::corrupt_replayed_target(
-                        "replayed branch-changed chat receipt does not match expected leaf",
-                    ));
-                }
-            }
-            StoredConsumedPendingV1::AlreadyConsumed => {}
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredRedactedChatV1 {
@@ -483,25 +391,6 @@ impl StoredCommittedRedactedChatV1 {
             receipt: self.receipt,
             replayed,
         }
-    }
-}
-
-impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedRedactedChatV1 {
-    fn verify_replayed(
-        &self,
-        scope: &HistoryScope,
-        canonical_seq: SpaceSeq,
-        idemp: &crate::writer::CommandIdentitySpec,
-    ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_chat_thread(&self.value.thread)
-            || !idemp.matches_chat_entry(self.value.entry)
-        {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed redacted chat receipt does not match target thread or entry",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -1213,7 +1102,7 @@ fn entry_kind_from_db(
             let raw = tool_call_id.ok_or_else(|| {
                 internal_not_committed("corrupt_tool_call_id", "tool entry missing tool_call_id")
             })?;
-            let key = CommandKey::parse_v1(&raw)
+            let key = CommandKey::parse(&raw)
                 .map_err(|_| internal_not_committed("corrupt_tool_key", "invalid CommandKey"))?;
             Ok(ChatEntryKind::Tool { call_id: key })
         }
@@ -1363,7 +1252,6 @@ struct ParentSkipInfo {
     anc_256: Option<ThreadEntrySeq>,
     parent_tainted: bool,
     parent_egress_anchor: Option<ThreadEntrySeq>,
-    parent_egress_scope: Option<std::sync::Arc<notarium_core::ports::BranchEgressScope>>,
     parent_run_id: Option<String>,
 }
 
@@ -1371,7 +1259,6 @@ async fn compute_skip_pointers_for_parent_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
-    thread_kind: ChatThreadKind,
     parent: ThreadEntrySeq,
 ) -> Result<ParentSkipInfo, PortError> {
     if parent == ThreadEntrySeq::ZERO {
@@ -1382,26 +1269,13 @@ async fn compute_skip_pointers_for_parent_tx(
             anc_256: None,
             parent_tainted: false,
             parent_egress_anchor: None,
-            parent_egress_scope: None,
             parent_run_id: None,
         });
     }
-    type ParentSkipRow = (
-        i64,
-        i64,
-        Option<i64>,
-        i64,
-        Option<String>,
-        Option<i64>,
-        i64,
-        String,
-    );
+    type ParentSkipRow = (i64, i64, Option<i64>, Option<String>);
     let parent_row: Option<ParentSkipRow> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
-            "SELECT branch_depth, ext_space_tainted, egress_anchor_seq,
-                    CASE WHEN branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_egress_json,
-                    agent_run_id, parent_seq, human_origin,
-                    CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END AS kind
+            "SELECT branch_depth, ext_space_tainted, egress_anchor_seq, agent_run_id
              FROM chat_entries
              WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
         )
@@ -1412,10 +1286,7 @@ async fn compute_skip_pointers_for_parent_tx(
         .await
         .map_err(|err| internal_not_committed("sqlite_parent_skip_info", err.to_string()))?,
         BackendConn::Postgres(conn) => sqlx::query_as(
-            "SELECT branch_depth::BIGINT, ext_space_tainted::BIGINT, egress_anchor_seq,
-                    CASE WHEN branch_egress_json IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END AS has_egress_json,
-                    agent_run_id, parent_seq, human_origin::BIGINT,
-                    CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END AS kind
+            "SELECT branch_depth::BIGINT, ext_space_tainted::BIGINT, egress_anchor_seq, agent_run_id
              FROM chat_entries
              WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
         )
@@ -1426,43 +1297,12 @@ async fn compute_skip_pointers_for_parent_tx(
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_parent_skip_info", err))?,
     };
-    let Some((
-        parent_depth_raw,
-        parent_tainted_raw,
-        anchor_raw,
-        has_egress_json,
-        parent_run_id,
-        grandparent_seq,
-        parent_human_origin,
-        parent_kind,
-    )) = parent_row
-    else {
+    let Some((parent_depth_raw, parent_tainted_raw, anchor_raw, parent_run_id)) = parent_row else {
         return Err(DomainError::ResourceNotFound.into());
     };
     let parent_depth = u32::try_from(parent_depth_raw)
         .map_err(|_| internal_not_committed("corrupt_branch_depth", "invalid branch_depth"))?;
-    let parent_depth_i32 = i32::try_from(parent_depth_raw)
-        .map_err(|_| internal_not_committed("corrupt_branch_depth", "invalid branch_depth"))?;
-    let parent_human_origin_i32 = i32::try_from(parent_human_origin)
-        .map_err(|_| internal_not_committed("corrupt_human_origin", "invalid human_origin"))?;
     let parent_egress_anchor = anchor_raw.map(queue::seq_from_db).transpose()?;
-    let parent_egress_scope = content::verify_single_entry_egress_anchor_tx(
-        tx,
-        space_id,
-        thread_id,
-        thread_kind,
-        content::AnchorCheckRow {
-            entry_seq: parent.get() as i64,
-            parent_seq: grandparent_seq,
-            kind: &parent_kind,
-            human_origin: parent_human_origin_i32,
-            agent_run_id: parent_run_id.as_deref(),
-            branch_depth: parent_depth_i32,
-            has_branch_egress_json: i32::from(has_egress_json != 0),
-            egress_anchor_seq: anchor_raw,
-        },
-    )
-    .await?;
     let depth = parent_depth
         .checked_add(1)
         .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?;
@@ -1499,7 +1339,6 @@ async fn compute_skip_pointers_for_parent_tx(
         anc_256,
         parent_tainted: parent_tainted_raw != 0,
         parent_egress_anchor,
-        parent_egress_scope,
         parent_run_id,
     })
 }
@@ -1793,12 +1632,14 @@ async fn create_chat_impl(
                         rev_id,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -2034,12 +1875,14 @@ async fn fork_chat_impl(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -2151,7 +1994,6 @@ async fn append_chat_impl(
     if request.input.kind == ChatEntryKind::Redacted {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
-    let expected_kind = request.input.kind.clone();
     let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp = derive_command_identity_spec(
         &ctx,
@@ -2161,11 +2003,9 @@ async fn append_chat_impl(
     )
     .with_preconditions(&request.preconditions)
     .with_chat_body(&request.input.body, &request.input.referenced_notes)
-    .for_chat_append(
+    .for_chat(
         ctx.auth(),
         &request.input.thread,
-        request.input.parent,
-        expected_kind,
         request.input.referenced_notes.clone(),
         &boundary,
     );
@@ -2710,83 +2550,33 @@ async fn validate_compaction_cut_tx_with_limits(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn compute_entry_egress_tx(
     tx: &mut BackendConn<'_>,
-    auth: &EngineAuthContext,
     space_id: &SpaceId,
-    chat_space_seq: SpaceSeq,
+    thread_id: &ChatThreadId,
     entry_seq: ThreadEntrySeq,
     inherited_anchor: Option<ThreadEntrySeq>,
-    inherited_scope: Option<&notarium_core::ports::BranchEgressScope>,
     delta: Option<&notarium_core::ports::BranchEgressScope>,
-    boundary: &crate::runtime::taint::BoundaryTaint,
-) -> Result<
-    (
-        Option<String>,
-        Option<ThreadEntrySeq>,
-        notarium_core::auth::PendingTaint,
-    ),
-    PortError,
-> {
+) -> Result<(Option<String>, Option<ThreadEntrySeq>), PortError> {
     let Some(delta) = delta.filter(|d| !d.is_empty()) else {
-        return Ok((
-            None,
-            inherited_anchor,
-            notarium_core::auth::PendingTaint::CLEAN,
-        ));
+        return Ok((None, inherited_anchor));
     };
-    let mut merged = inherited_scope.cloned().unwrap_or_default();
-
-    if inherited_anchor.is_some() && merged.contains_all(delta) {
-        let (covered_notes, covered_folders) = merged.witnesses_covered_by_buckets(delta);
-        let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
-        if !covered_notes.is_empty() || !covered_folders.is_empty() {
-            let verified = crate::catalog::egress::verify_witnesses_for_collapse_tx(
-                tx,
-                auth,
-                space_id,
-                chat_space_seq,
-                &covered_notes,
-                &covered_folders,
-                boundary,
-            )
-            .await?;
-            merged.check_bucket_incarnations(&verified.watermarks)?;
-            collapse_taint.merge(verified.taint);
-            if merged.absorb_note_bucket_services(&verified.note_bucket_services) {
-                let encoded = content::encode_egress_scope(&merged)?;
-                return Ok((Some(encoded), Some(entry_seq), collapse_taint));
-            }
+    let mut merged = match inherited_anchor {
+        Some(anchor_seq) => {
+            (*content::load_egress_anchor_by_seq_tx(tx, space_id, thread_id, anchor_seq).await?)
+                .clone()
         }
-        return Ok((None, inherited_anchor, collapse_taint));
+        None => notarium_core::ports::BranchEgressScope::default(),
+    };
+
+    if inherited_anchor.is_some() && merged.covers(delta) {
+        return Ok((None, inherited_anchor));
     }
 
     merged.merge_from(delta);
     content::check_egress_spaces(space_id, &merged)?;
-    let preserve_exact_skills = matches!(auth.kind(), PrincipalKind::Keeper(_));
-    let (collapse_notes, collapse_folders) = merged.plan_bucket_collapse(preserve_exact_skills);
-    let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
-    if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
-        let verified = crate::catalog::egress::verify_witnesses_for_collapse_tx(
-            tx,
-            auth,
-            space_id,
-            chat_space_seq,
-            &collapse_notes,
-            &collapse_folders,
-            boundary,
-        )
-        .await?;
-        merged.collapse_oversized_buckets_with_watermarks(
-            &verified.watermarks,
-            &verified.note_bucket_services,
-            preserve_exact_skills,
-        )?;
-        collapse_taint.merge(verified.taint);
-    }
     let encoded = content::encode_egress_scope(&merged)?;
-    Ok((Some(encoded), Some(entry_seq), collapse_taint))
+    Ok((Some(encoded), Some(entry_seq)))
 }
 
 async fn append_chat_tx(
@@ -2858,21 +2648,16 @@ async fn append_chat_tx(
         }
         .into());
     }
-    let skip = match compute_skip_pointers_for_parent_tx(
-        tx,
-        &scope.space_id,
-        &input.thread,
-        th.kind,
-        input.parent,
-    )
-    .await
-    {
-        Ok(skip) => skip,
-        Err(err) => {
-            thread_taint.discard();
-            return Err(err);
-        }
-    };
+    let skip =
+        match compute_skip_pointers_for_parent_tx(tx, &scope.space_id, &input.thread, input.parent)
+            .await
+        {
+            Ok(skip) => skip,
+            Err(err) => {
+                thread_taint.discard();
+                return Err(err);
+            }
+        };
 
     // Validate local thread compaction and proposal ancestry BEFORE touching
     // any foreign Space's `referenced_notes` or egress collapse so local
@@ -3074,37 +2859,27 @@ async fn append_chat_tx(
 
     let entry_seq = th.next_entry_seq;
     let next_entry_seq = entry_seq.checked_next()?;
-    let (preview_seq, _) = item_ctx.preview_seq_range(1)?;
-    let (inherited_anchor, inherited_scope) = if th.kind == ChatThreadKind::KeeperLog
+    let inherited_anchor = if th.kind == ChatThreadKind::KeeperLog
         && skip.parent_run_id.as_deref() != run_opt.as_ref().map(AgentRunId::as_str)
     {
-        (None, None)
+        None
     } else {
-        (
-            skip.parent_egress_anchor,
-            skip.parent_egress_scope.as_deref(),
-        )
+        skip.parent_egress_anchor
     };
-    let (branch_egress_json, egress_anchor_seq, collapse_taint) = compute_entry_egress_tx(
+    let (branch_egress_json, egress_anchor_seq) = compute_entry_egress_tx(
         tx,
-        &auth,
         &scope.space_id,
-        preview_seq,
+        &input.thread,
         entry_seq,
         inherited_anchor,
-        inherited_scope,
         input.egress_delta.as_ref(),
-        &boundary,
     )
     .await?;
-    let collapse_bits = collapse_taint.bits();
-    boundary.stage(collapse_taint);
 
     // Single authoritative snapshot of ambient caller taint after all read-`.await`
     // steps and strictly before allocating sequence numbers or mutating rows/blobs.
     let caller_taint_bits = auth.taint().bits();
-    let mut new_taint_bits: u32 =
-        th.taint_mask() | caller_taint_bits | pending_ref_bits | collapse_bits;
+    let mut new_taint_bits: u32 = th.taint_mask() | caller_taint_bits | pending_ref_bits;
     if input.tainted || (skip.parent_tainted && new_taint_bits == 0) {
         new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
     }
@@ -3116,7 +2891,6 @@ async fn append_chat_tx(
     }
 
     let seq = item_ctx.alloc_next_seq()?;
-    debug_assert_eq!(seq, preview_seq);
     let entry_rev = new_revision_id()?;
     let new_thread_rev = new_revision_id()?;
     let now_ts = now_utc_timestamp()?;
@@ -3303,12 +3077,14 @@ async fn append_chat_tx(
             rev_id: new_thread_rev,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         }],
         change_payload: Some(cp),
         receipt_detail_blob: Some(full_bytes.clone()),
         receipt_sanitized_blob: sanitized_bytes,
         receipt_owner_note_ids: owner_notes,
         response_bytes: full_bytes,
+        receipt_only: false,
     })
 }
 
@@ -3707,12 +3483,14 @@ async fn enqueue_chat_tx(
             rev_id: ev_rev,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         }],
         change_payload: Some(cp),
         receipt_detail_blob: None,
         receipt_sanitized_blob: resp_bytes.clone(),
         receipt_owner_note_ids: Vec::new(),
         response_bytes: resp_bytes,
+        receipt_only: false,
     })
 }
 
@@ -3750,12 +3528,7 @@ async fn consume_chat_input_impl(
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "consume_chat_input", fp.as_bytes())
             .with_preconditions(&request.preconditions)
-            .for_chat_consume(
-                ctx.auth(),
-                &request.input.thread,
-                request.input.current_leaf,
-                &boundary,
-            );
+            .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
 
     let replayed = match deadline
         .prepare(&ctx.budget, || {
@@ -3923,12 +3696,14 @@ async fn consume_chat_input_impl(
                             rev_id: ev_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     });
                 }
                 if status != "pending" {
@@ -4025,12 +3800,14 @@ async fn consume_chat_input_impl(
                             rev_id: ev_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     });
                 }
 
@@ -4047,7 +3824,6 @@ async fn consume_chat_input_impl(
                     tx,
                     &scope.space_id,
                     &input.thread,
-                    th.kind,
                     input.current_leaf,
                 )
                 .await?;
@@ -4305,12 +4081,14 @@ async fn consume_chat_input_impl(
                         rev_id: new_thread_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: Some(full_bytes.clone()),
                     receipt_sanitized_blob: sanitized_bytes,
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: full_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -4372,12 +4150,7 @@ async fn redact_chat_entry_impl(
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "redact_chat_entry", fp.as_bytes())
             .with_preconditions(&request.preconditions)
-            .for_chat_redaction(
-                ctx.auth(),
-                &request.input.thread,
-                request.input.entry,
-                &boundary,
-            );
+            .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
 
     if idemp.canonical_effect().is_none() {
         let replayed = match deadline
@@ -4780,12 +4553,14 @@ async fn redact_chat_entry_impl(
                         rev_id: new_thread_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),

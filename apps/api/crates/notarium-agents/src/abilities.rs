@@ -15,8 +15,7 @@ use notarium_core::{
         SpaceContext,
         catalog::{
             AbilitySummary, CatalogDisclosure, CatalogFolder, CatalogNote, CatalogSpace,
-            ControlCatalogPort, EnsureCatalogSpace, FolderChangePreflight, FolderPreflightOutcome,
-            FolderWriteCheck, ScheduleAbilityLease,
+            ControlCatalogPort, EnsureCatalogSpace, FolderWriteCheck, ScheduleAbilityLease,
         },
         control::*,
         provider::{
@@ -336,17 +335,6 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
             .authorize_folder_subtree_write(ctx, folder, check)
     }
 
-    fn preflight_folder_change(
-        &self,
-        ctx: SpaceContext,
-        folder: FolderId,
-        expected_revision: RevisionId,
-        change: FolderChangePreflight,
-    ) -> PortFuture<'_, FolderPreflightOutcome> {
-        self.owned
-            .preflight_folder_change(ctx, folder, expected_revision, change)
-    }
-
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {
         self.owned.note(ctx, note)
     }
@@ -471,6 +459,15 @@ impl ProviderEgressLease for SystemEgressLease {
 
     fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
         self.inner.verified_spaces()
+    }
+
+    fn verified_disclosed_notes(
+        &self,
+    ) -> &std::collections::BTreeMap<
+        notarium_core::model::NoteRef,
+        notarium_core::ports::ResolvedDisclosedNote,
+    > {
+        self.inner.verified_disclosed_notes()
     }
 
     fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {

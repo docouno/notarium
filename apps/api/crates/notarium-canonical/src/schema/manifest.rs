@@ -598,8 +598,9 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("doc_class", Text, true),
             col("payload_id", Text, true),
             col("committed_at_ms", Int, false),
+            col("folder_effects", Int, false),
         ],
-        indexes: &["idx_change_log_egress_fence", "idx_change_log_folder_cuts"],
+        indexes: &["idx_change_log_folder_cuts"],
         history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {
@@ -1211,6 +1212,7 @@ pub const NARROW_PG_INTEGERS: &[(&str, &str)] = &[
     ("blob_retirement_targets", "target_completed"),
     ("backup_holds", "scoped_export"),
     ("command_receipts", "envelope_version"),
+    ("change_log", "folder_effects"),
     ("change_payloads", "erased_by_purge"),
     ("agent_run_heads", "updated_at_nsec"),
     ("chat_threads", "created_at_nsec"),

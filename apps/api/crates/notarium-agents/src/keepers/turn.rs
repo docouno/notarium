@@ -532,11 +532,7 @@ impl KeeperTurn<'_> {
         self.lease.check()?;
         match result {
             Ok(result) if result.proposal().is_none() => Ok((
-                bounded_tool_text_within(
-                    &result.content[0].text,
-                    display_budget.0,
-                    display_budget.1,
-                ),
+                result.bounded_display(display_budget.0, display_budget.1),
                 result.egress,
             )),
             Ok(_) => Err(invalid(ValidationReason::InvalidAuthority)),

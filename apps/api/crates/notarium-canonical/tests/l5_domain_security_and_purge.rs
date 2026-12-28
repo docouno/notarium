@@ -3188,7 +3188,7 @@ async fn run_purge_and_mint_suite(
         .await
         .expect("create note_keep");
 
-    let note_purge = notarium_core::ids::NoteId::parse("Legacy_A0001").unwrap();
+    let note_purge = sample_note_id(0xa0);
     let created_purge = store
         .create_note(
             ctx.clone(),
@@ -3287,10 +3287,17 @@ async fn run_purge_and_mint_suite(
         );
     }
 
-    // Rank membership uses both ends of view:key:target. Legacy IDs are case-sensitive
-    // and an underscore is part of the identifier.
-    let neighbor_keys = ["LegacyXA0001:view:other", "other:view:legacy_A0001"];
-    let owned_keys = ["Legacy_A0001:view:other", "other:view:Legacy_A0001"];
+    // Rank membership uses both ends of view:key:target, matching exact note IDs
+    // without confusing neighboring note IDs or underscore separators.
+    let neighbor_note = sample_note_id(0xa1);
+    let neighbor_keys = [
+        format!("{neighbor_note}:view:other"),
+        format!("other:view:{neighbor_note}"),
+    ];
+    let owned_keys = [
+        format!("{note_purge}:view:other"),
+        format!("other:view:{note_purge}"),
+    ];
     for (i, key) in neighbor_keys.iter().chain(&owned_keys).enumerate() {
         store
             .execute_diagnostic_write_sql_for_test(&format!(

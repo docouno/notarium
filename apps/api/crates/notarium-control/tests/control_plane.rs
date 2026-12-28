@@ -499,6 +499,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         CanonicalEffect::ExternalCorpusWrite,
         CanonicalEffect::ChatStop,
         CanonicalEffect::ChatInput,
+        CanonicalEffect::ChatInputWithSpaces(vec![personal_space.id.clone()]),
         CanonicalEffect::ChatRedaction,
     ] {
         let iap_space =
@@ -506,7 +507,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         assert!(
             matches!(
                 plane
-                    .fence_canonical_effect(iap_auth.clone(), iap_space, effect)
+                    .fence_canonical_effect(iap_auth.clone(), iap_space, effect.clone())
                     .await,
                 Err(PortError::Domain(DomainError::AccessDenied))
             ),
@@ -517,7 +518,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         assert!(
             matches!(
                 plane
-                    .fence_canonical_effect(proposal_ro_auth.clone(), ro_space, effect)
+                    .fence_canonical_effect(proposal_ro_auth.clone(), ro_space, effect.clone())
                     .await,
                 Err(PortError::Domain(DomainError::AccessDenied))
             ),

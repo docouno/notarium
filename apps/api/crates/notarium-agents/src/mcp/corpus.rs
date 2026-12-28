@@ -1,4 +1,4 @@
-use super::{CachedFolderWitness, HiddenFolderKey, ToolCallContext, invalid, session};
+use super::{ToolCallContext, invalid, session};
 use notarium_core::{
     DomainError,
     classes::{
@@ -9,8 +9,8 @@ use notarium_core::{
     ids::{FolderId, NoteId, SpaceId},
     model::{FolderRef, Lifecycle, NoteRef},
     ports::{
-        AccountContext, CatalogDisclosure, CatalogFolder, CatalogNote, FolderSnapshot,
-        ProviderErrorCode, ProviderSelection, SpaceContext,
+        AccountContext, CatalogDisclosure, CatalogFolder, CatalogNote, ClassEgressScope,
+        FolderEgressScope, FolderSnapshot, ProviderErrorCode, ProviderSelection, SpaceContext,
     },
 };
 use serde_json::Value;
@@ -67,65 +67,17 @@ pub(super) async fn note_in_space_preflight(
     Ok(note)
 }
 
-pub(super) struct DeferredNoteCollision {
-    pub(super) foreign:
-        std::sync::Arc<std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>>,
-    pub(super) known_notes: std::sync::Arc<
-        [(
-            notarium_core::model::HistoryScope,
-            notarium_core::auth::ResourceFacts,
-        )],
-    >,
-    pub(super) observed_histories: std::sync::Arc<[notarium_core::model::HistoryScope]>,
-    pub(super) error: PortError,
-}
-
-pub(super) enum PreflightNoteLocation {
-    Single(Box<(SpaceContext, CatalogNote)>),
-    Collision(DeferredNoteCollision),
-}
-
-pub(super) async fn locate_note_preflight_deferred(
+pub(super) async fn locate_note_preflight(
     call: &ToolCallContext<'_>,
     id: &NoteId,
-) -> Result<PreflightNoteLocation, PortError> {
+) -> Result<(SpaceContext, CatalogNote), PortError> {
     let candidates = call
         .registry
         .catalog
         .locate_notes(call.account(), id.clone())
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    let is_keeper = matches!(
-        call.auth.kind(),
-        notarium_core::auth::PrincipalKind::Keeper(_)
-    );
-    let is_foreign_wide = |scope: &SpaceContext| {
-        let space_id = &scope.scope().space_id;
-        call.auth.pinned_write_space() != Some(space_id)
-            && !is_keeper
-            && scope.auth().can_access_space_wide(space_id)
-    };
-    let mut first: Option<(SpaceContext, CatalogNote)> = None;
-    let mut collided = false;
-    let mut foreign = std::collections::BTreeMap::new();
-    let mut known_notes = Vec::new();
-    let mut witness_targets = Vec::new();
-    let mut push_collision_entry =
-        |scope: SpaceContext, note: CatalogNote| -> Result<(), PortError> {
-            let note_class = note.facts.class;
-            known_notes.push((scope.scope().clone(), note.facts));
-            if is_foreign_wide(&scope) {
-                let kind = if note_class == DocClass::Skill {
-                    super::ForeignSpaceWitnessKind::Skill
-                } else {
-                    super::ForeignSpaceWitnessKind::Metadata
-                };
-                super::merge_foreign_space(&mut foreign, scope.scope().space_id.clone(), kind);
-            } else {
-                witness_targets.push(super::compact_space_context(&scope)?);
-            }
-            Ok(())
-        };
+    let mut matched: Vec<(SpaceContext, CatalogNote)> = Vec::new();
     for note in candidates {
         if note.reference.note_id != *id || note.facts.space.id != note.reference.space_id {
             return Err(invalid(ValidationReason::SourceMismatch));
@@ -164,90 +116,28 @@ pub(super) async fn locate_note_preflight_deferred(
         } else {
             scope
         };
-        if !collided {
-            if let Some((first_scope, first_note)) = first.take() {
-                collided = true;
-                if !call.is_in_app() {
-                    break;
-                }
-                push_collision_entry(first_scope, first_note)?;
-                push_collision_entry(scope, note)?;
-            } else {
-                first = Some((scope, note));
-            }
-        } else {
-            push_collision_entry(scope, note)?;
-        }
-    }
-    if !collided {
-        return match first {
-            None => Err(DomainError::ResourceNotFound.into()),
-            Some((scope, note)) => Ok(PreflightNoteLocation::Single(Box::new((scope, note)))),
-        };
-    }
-    let error = invalid(ValidationReason::ScopeMismatch);
-    if !call.is_in_app() {
-        return Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
-            foreign: std::sync::Arc::new(std::collections::BTreeMap::new()),
-            known_notes: std::sync::Arc::from([]),
-            observed_histories: std::sync::Arc::from([]),
-            error,
-        }));
-    }
-    let cp = call.egress_checkpoint();
-    let mut witness_err = None;
-    for scope in &witness_targets {
-        if let Err(err) = record_note_origin_scope_by_id(call, scope, id).await {
-            let collapsed = call.collapse_hidden(err);
-            if !notarium_core::auth::PendingTaint::commits_on_error(&collapsed) {
-                call.rollback_egress(cp);
-                return Err(collapsed);
-            }
-            witness_err = Some(collapsed);
+        matched.push((scope, note));
+        if matched.len() > 1 && !call.is_in_app() {
             break;
         }
     }
-    let observed_histories: std::sync::Arc<[notarium_core::model::HistoryScope]> = known_notes
-        .iter()
-        .map(|(history, _)| history.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .into();
-    Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
-        foreign: std::sync::Arc::new(foreign),
-        known_notes: known_notes.into(),
-        observed_histories,
-        error: witness_err.unwrap_or(error),
-    }))
-}
-
-pub(super) async fn locate_note_preflight(
-    call: &ToolCallContext<'_>,
-    id: &NoteId,
-) -> Result<(SpaceContext, CatalogNote), PortError> {
-    let cp = call.egress_checkpoint();
-    match locate_note_preflight_deferred(call, id).await? {
-        PreflightNoteLocation::Single(found) => Ok(*found),
-        PreflightNoteLocation::Collision(collision) => {
-            if !call.is_in_app() {
-                return Err(collision.error);
+    match matched.len() {
+        0 => Err(DomainError::ResourceNotFound.into()),
+        1 => Ok(matched.into_iter().next().expect("checked length")),
+        _ => {
+            if call.is_in_app() {
+                for (scope, note) in &matched {
+                    call.record_class_scope(ClassEgressScope {
+                        space_id: scope.scope().space_id.clone(),
+                        project: note.facts.project.clone(),
+                        class: note.facts.class,
+                    })?;
+                    if scope.auth().can_access_space_wide(&scope.scope().space_id) {
+                        call.record_space_metadata(&scope.scope().space_id)?;
+                    }
+                }
             }
-            let known_scopes: Vec<_> = collision
-                .known_notes
-                .iter()
-                .map(|(history, facts)| super::RejectedKnownScope::NoteFacts { history, facts })
-                .collect();
-            let settled = call
-                .settle_rejected_error_egress(
-                    cp.clone(),
-                    cp,
-                    &known_scopes,
-                    (*collision.foreign).clone(),
-                    collision.error,
-                )
-                .await?;
-            Err(settled)
+            Err(invalid(ValidationReason::ScopeMismatch))
         }
     }
 }
@@ -415,7 +305,7 @@ pub(super) fn witness_space_metadata(
     if !scope.auth().can_access_space_wide(id) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    call.record_space_metadata_witness(id)
+    call.record_space_metadata(id)
 }
 
 fn probes_prefix(home_path: &str, path: &str) -> bool {
@@ -532,7 +422,7 @@ pub(super) async fn resolve_existing_project_folder(
         }
         let Some(folder) = lookup_folder_path(call, scope, None, path).await? else {
             if !path.is_empty() {
-                call.record_space_metadata_witness(id)?;
+                call.record_space_metadata(id)?;
             }
             return Ok((None, !path.is_empty()));
         };
@@ -542,7 +432,7 @@ pub(super) async fn resolve_existing_project_folder(
         let crossed = non_root_project
             || (alias && alias_crossed_project(call, scope, &folder, path).await?);
         if crossed {
-            call.record_space_metadata_witness(id)?;
+            call.record_space_metadata(id)?;
         }
         let probed = crossed || folder.project.is_none();
         return Ok((Some(folder), probed));
@@ -555,7 +445,7 @@ pub(super) async fn resolve_existing_project_folder(
     let resolved = |folder: FolderSnapshot, probed| {
         if folder.project.as_ref() != Some(project) {
             if wide {
-                call.record_space_metadata_witness(id)?;
+                call.record_space_metadata(id)?;
             }
             return Ok((Some(folder), true));
         }
@@ -588,7 +478,7 @@ pub(super) async fn resolve_existing_project_folder(
             && folder.project.as_ref() == Some(project)
             && alias_crossed_project(call, scope, &folder, &lookup_path).await?
         {
-            call.record_space_metadata_witness(id)?;
+            call.record_space_metadata(id)?;
             probed = true;
         }
         return resolved(folder, probed);
@@ -596,7 +486,7 @@ pub(super) async fn resolve_existing_project_folder(
     if !wide {
         return Ok((None, probed));
     }
-    call.record_space_metadata_witness(id)?;
+    call.record_space_metadata(id)?;
     if home.is_root {
         return Ok((None, true));
     }
@@ -798,7 +688,7 @@ pub(super) async fn admit_search_card(
     Ok(())
 }
 
-async fn admit_metadata(
+pub(super) async fn admit_metadata(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     metadata: &ClassifiedMetadata,
@@ -847,41 +737,9 @@ pub(super) fn record_note_path(
     metadata: &ClassifiedMetadata,
 ) -> Result<(), PortError> {
     if call.is_in_app() && metadata.path_requires_space_wide(scope.auth()) {
-        call.record_space_metadata_witness(&metadata.reference().space_id)?;
+        call.record_space_metadata(&metadata.reference().space_id)?;
     }
     Ok(())
-}
-
-pub(super) async fn record_note_origin_scope_by_id(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    note: &NoteId,
-) -> Result<Option<(Option<FolderId>, DocClass)>, PortError> {
-    if !call.is_in_app() {
-        return Ok(None);
-    }
-    let scope = call
-        .confine_scope(scope.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let observed = call
-        .registry
-        .engine
-        .get_note_metadata(
-            scope.with_preflight_taint(),
-            notarium_core::ports::GetNote {
-                note: note.clone(),
-                revision: None,
-                causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
-            },
-        )
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    note_metadata(call, &scope, &observed.metadata).await?;
-    Ok(Some((
-        observed.metadata.current_project().map(|p| p.folder_id),
-        observed.metadata.current_class(),
-    )))
 }
 
 // Folder paths and ancestor witnesses must use the same grant as the
@@ -902,8 +760,6 @@ pub(super) async fn record_folder_origin(
 
 pub(super) struct FolderOrigin {
     pub project: Option<FolderId>,
-    pub ancestor_folders: Vec<FolderId>,
-    pub wide: bool,
 }
 
 pub(super) async fn record_folder_origin_info(
@@ -971,88 +827,19 @@ async fn admit_folder_origin_proof(
         // mutating `call.egress` so rejected items never retain preloaded
         // witnesses before their own admission checkpoint.
         if record_egress {
-            call.record_egress_with(Some(id), |egress| {
-                egress.insert_folder_witness(notarium_core::ports::FolderEgressWitness {
-                    reference: reference.clone(),
-                    project: project.clone(),
-                });
-                if wide && !egress.skill_spaces.contains(id) {
-                    egress.space_metadata.insert(id.clone());
-                }
+            call.record_folder_scope(FolderEgressScope {
+                space_id: id.clone(),
+                project: project.clone(),
             })?;
+            if wide {
+                call.record_space_metadata(id)?;
+            }
         }
         return Ok(FolderOrigin {
             project: project.clone(),
-            ancestor_folders: ancestor_folders.clone(),
-            wide,
         });
     }
     Err(DomainError::ResourceNotFound.into())
-}
-
-pub(super) fn folder_witness_key(
-    project_pin: &Option<FolderId>,
-    folder: &FolderRef,
-) -> HiddenFolderKey {
-    (
-        folder.space_id.clone(),
-        project_pin.clone(),
-        folder.folder_id.clone(),
-    )
-}
-
-pub(super) async fn preload_folder_origins(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    project_pin: &Option<FolderId>,
-    folders: &[FolderRef],
-) -> Result<(), PortError> {
-    let mut missing: std::collections::BTreeSet<_> = {
-        let cache = call.hidden_folder_witnesses();
-        folders
-            .iter()
-            .filter(|folder| !cache.contains_key(&folder_witness_key(project_pin, folder)))
-            .cloned()
-            .collect()
-    };
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let proofs = call
-        .registry
-        .catalog
-        .folder_disclosures(
-            metadata_account(call, scope),
-            missing.iter().cloned().collect(),
-        )
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    for proof in proofs {
-        let ProviderCurrentContent::Folder { reference, .. } = proof.current() else {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        };
-        let folder = missing
-            .take(reference)
-            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-        let witness = match admit_folder_origin_proof(call, scope, &folder, proof, false).await {
-            Ok(origin) => CachedFolderWitness::Visible {
-                project: origin.project,
-                wide: origin.wide,
-            },
-            Err(error) if hidden(&error) => CachedFolderWitness::Hidden,
-            Err(error) => return Err(error),
-        };
-        call.hidden_folder_witnesses()
-            .insert(folder_witness_key(project_pin, &folder), witness);
-    }
-    let mut cache = call.hidden_folder_witnesses();
-    for folder in missing {
-        cache.insert(
-            folder_witness_key(project_pin, &folder),
-            CachedFolderWitness::Hidden,
-        );
-    }
-    Ok(())
 }
 
 pub(super) async fn note_document(
@@ -1064,6 +851,7 @@ pub(super) async fn note_document(
     if let Some(selection) = note_policy(call, scope, &metadata).await? {
         let content = ClassEgressFence::provider(document.clone(), scope.auth(), &selection.policy)
             .map_err(|err| call.collapse_hidden(err.into()))?;
+        call.record_note_metadata(&metadata)?;
         call.record_note_document(document)?;
         Ok(content.text().to_owned())
     } else {
@@ -1118,6 +906,8 @@ pub(super) async fn search_part_with_selection(
                 .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_note_metadata(card)?;
         call.record_note_metadata(document)?;
+        call.record_disclosed_note(card.reference().clone())?;
+        call.record_disclosed_note(document.reference().clone())?;
         Ok(content.text().to_owned())
     } else {
         ClassEgressFence::mcp_note_metadata(card, scope.auth())?;
@@ -1130,7 +920,6 @@ pub(super) async fn search_part_with_selection(
 }
 
 pub(super) struct FolderMetadataProof {
-    pub project: Option<FolderId>,
     pub(super) card: Value,
     pub(super) revision: notarium_core::ids::RevisionId,
     pub(super) ancestor_folders: Vec<FolderId>,
@@ -1167,7 +956,6 @@ pub(super) async fn folder_metadata_proof(
         reference,
         history,
         revision,
-        project,
         ancestor_folders,
         ancestor_revisions,
         ..
@@ -1179,7 +967,6 @@ pub(super) async fn folder_metadata_proof(
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     scope.scope().check(history)?;
-    let project = project.clone();
     let revision = revision.clone();
     let ancestor_folders = ancestor_folders.clone();
     let ancestor_revisions = ancestor_revisions.clone();
@@ -1192,7 +979,6 @@ pub(super) async fn folder_metadata_proof(
     Ok(FolderMetadataProof {
         card,
         revision,
-        project,
         ancestor_folders,
         ancestor_revisions,
         visible_project_pin,
@@ -1224,11 +1010,6 @@ pub(super) async fn folder_project_metadata(
     admit_folder_disclosure(call, scope, folder, &target, proof).await
 }
 
-pub(super) fn is_cursor_stale(error: &PortError) -> bool {
-    matches!(error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
-        if diagnostic.reason == ValidationReason::CursorStale)
-}
-
 /// Ancestor revision slice relevant to a folder's visible placement.
 ///
 /// For a direct child project of the Space root (and its descendants), the
@@ -1256,35 +1037,10 @@ pub(super) fn visible_placement_revisions<'a>(
     ancestor_revisions
 }
 
-pub(super) async fn witness_stale_child(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    parent_project: Option<&FolderId>,
-    folder: &FolderSnapshot,
-) -> Result<(), PortError> {
-    let space_id = &scope.scope().space_id;
-    let wide = scope.auth().can_access_space_wide(space_id);
-    if !call.is_in_app() || (!wide && parent_project == folder.project.as_ref()) {
-        return Ok(());
-    }
-    call.invalidate_provider_selection(space_id);
-    match record_folder_origin_info(call, scope, &folder.reference).await {
-        Ok(Some(origin)) if origin.project == folder.project => return Ok(()),
-        Err(error) if !hidden(&error) => return Err(error),
-        _ => {}
-    }
-    if wide {
-        admit_space_root_boundary(call, scope, None).await?;
-        call.record_space_metadata_witness(space_id)?;
-    }
-    Ok(())
-}
-
 pub(super) async fn folder_metadata_batch(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
     folders: &[FolderSnapshot],
-    stale_child: &mut Option<FolderSnapshot>,
 ) -> Result<Vec<Value>, PortError> {
     if folders.is_empty() {
         return Ok(Vec::new());
@@ -1345,10 +1101,6 @@ pub(super) async fn folder_metadata_batch(
         match card {
             Ok(card) => out.push(card),
             Err(error) if hidden(&error) => (),
-            Err(error) if is_cursor_stale(&error) => {
-                *stale_child = Some(folder.clone());
-                return Err(error);
-            }
             Err(error) => return Err(error),
         }
     }
@@ -1577,324 +1329,6 @@ pub(super) fn sanitize_activation(display: &mut Value) {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum ReadOnlyReconfinement {
-    Immediate,
-    DeferredToBatchCut,
-}
-
-pub(super) struct FolderWriteCheck<'a> {
-    pub target: &'a FolderRef,
-    pub expected_project: Option<&'a FolderId>,
-    pub class: DocClass,
-    pub required_read: Option<DocClass>,
-    pub reconfinement: ReadOnlyReconfinement,
-}
-
-pub(super) async fn record_folder_origin_checking_drift(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    folder: &FolderRef,
-    expected_project: Option<&FolderId>,
-) -> Result<(), PortError> {
-    if let Some(origin) = record_folder_origin_info(call, scope, folder)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?
-        && origin.project.as_ref() != expected_project
-    {
-        witness_folder_project_change(call, scope).map_err(|err| call.collapse_hidden(err))?;
-    }
-    Ok(())
-}
-
-pub(super) async fn reconfine_folder_readonly_witness(
-    witness_call: &ToolCallContext<'_>,
-    witness_scope: &SpaceContext,
-    target: &FolderRef,
-    folder_project: Option<&FolderId>,
-    required_read: Option<DocClass>,
-    ro_cp: &notarium_core::ports::BranchEgressScope,
-) -> Result<(), PortError> {
-    if !witness_call.is_in_app() {
-        return Ok(());
-    }
-    witness_call.invalidate_provider_selection(&witness_scope.scope().space_id);
-    let post_check: Result<(), PortError> = async {
-        let fresh = witness_call
-            .confine_scope(witness_scope.clone())
-            .await
-            .map_err(|e| witness_call.collapse_hidden(e))?;
-        admit_folder_boundary(witness_call, &fresh, target, folder_project, required_read)
-            .await
-            .map_err(|e| witness_call.collapse_hidden(e))?;
-        if !crate::mcp::egress_allowed_under_scope(&fresh, &witness_call.egress_delta_since(ro_cp))
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(post_err) = post_check {
-        witness_call.rollback_egress(ro_cp.clone());
-        return Err(post_err);
-    }
-    Ok(())
-}
-
-pub(super) async fn witness_folder_readonly_in_writable_space(
-    witness_call: &ToolCallContext<'_>,
-    witness_scope: &SpaceContext,
-    write_scope: &SpaceContext,
-    target: &FolderRef,
-    facts: &notarium_core::auth::ResourceFacts,
-    expected_project: Option<&FolderId>,
-) -> Result<(), PortError> {
-    if witness_call.is_in_app()
-        && write_scope
-            .auth()
-            .authorize_direct_class_write(&facts.space, facts.class, false)
-            .is_ok()
-    {
-        let origin = record_folder_origin_info(witness_call, witness_scope, target)
-            .await
-            .map_err(|err| witness_call.collapse_hidden(err))?;
-        let folder_project = facts.project.as_ref();
-        let project_changed = folder_project != expected_project
-            || origin
-                .as_ref()
-                .is_some_and(|info| info.project.as_ref() != expected_project);
-        if project_changed {
-            witness_folder_project_change(witness_call, witness_scope)
-                .map_err(|err| witness_call.collapse_hidden(err))?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn record_nearest_live_folder_origin(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    base: Option<FolderId>,
-    suffix: &str,
-) -> Result<Option<FolderOrigin>, PortError> {
-    if !call.is_in_app() {
-        return Ok(None);
-    }
-    let scope = &call
-        .confine_scope(scope.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let (anchor, _) = resolve_nearest_live_folder(call, scope, base, suffix)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let origin = record_folder_origin_info(call, scope, &anchor.reference).await?;
-    if origin
-        .as_ref()
-        .is_some_and(|info| info.project != anchor.project)
-    {
-        witness_folder_project_change(call, scope).map_err(|err| call.collapse_hidden(err))?;
-    }
-    Ok(origin)
-}
-
-pub(super) fn witness_folder_project_change(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-) -> Result<(), PortError> {
-    if !call.is_in_app() {
-        return Ok(());
-    }
-    let space_id = &scope.scope().space_id;
-    if !scope.auth().can_access_space_wide(space_id) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    call.record_space_metadata_witness(space_id)?;
-    call.record_space_projects_witness(space_id)
-}
-
-pub(super) async fn witness_readonly_folder_or_trashed_ancestry(
-    call: &ToolCallContext<'_>,
-    post_scope: &SpaceContext,
-    folder: &FolderRef,
-    expected_project: Option<&FolderId>,
-) -> Result<(), PortError> {
-    if !call.is_in_app() {
-        return Ok(());
-    }
-    let post_scope = &call
-        .confine_scope(post_scope.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let space_id = &post_scope.scope().space_id;
-    let can_wide = post_scope.auth().can_access_space_wide(space_id);
-    match record_folder_origin_info(call, post_scope, folder).await {
-        Ok(Some(origin)) => {
-            if origin.project.as_ref() != expected_project {
-                witness_folder_project_change(call, post_scope)?;
-            }
-            return Ok(());
-        }
-        Ok(None) => return Err(DomainError::ResourceNotFound.into()),
-        Err(error) if hidden(&error) => {}
-        Err(error) => return Err(error),
-    }
-    let trashed = call
-        .registry
-        .catalog
-        .trashed_folder_ancestry(metadata_account(call, post_scope), folder.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    if trashed.reference != *folder || trashed.ancestors.first() != Some(&folder.folder_id) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    if let Some(folder_id) = trashed.nearest_active_ancestor {
-        let ancestor = FolderRef {
-            space_id: space_id.clone(),
-            folder_id,
-        };
-        match record_folder_origin_info(call, post_scope, &ancestor).await {
-            Ok(Some(origin)) => {
-                if origin.project != trashed.project || trashed.project.as_ref() != expected_project
-                {
-                    witness_folder_project_change(call, post_scope)?;
-                }
-                return Ok(());
-            }
-            Ok(None) => return Err(DomainError::ResourceNotFound.into()),
-            Err(error) if hidden(&error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    if !can_wide {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    admit_space_root_boundary(call, post_scope, None).await?;
-    witness_folder_project_change(call, post_scope)
-}
-
-pub(super) async fn witness_destination_readonly_on_writable_space(
-    call: &ToolCallContext<'_>,
-    post_scope: &SpaceContext,
-    base: Option<FolderId>,
-    suffix: &str,
-    replayed_parent: Option<FolderRef>,
-    expected_project: Option<&FolderId>,
-    executed_wide: bool,
-) -> Result<(), PortError> {
-    if !call.is_in_app() {
-        return Ok(());
-    }
-    if let Some(parent) = replayed_parent {
-        return witness_readonly_folder_or_trashed_ancestry(
-            call,
-            post_scope,
-            &parent,
-            expected_project,
-        )
-        .await;
-    }
-    let post_scope = &call
-        .confine_scope(post_scope.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let can_wide = post_scope
-        .auth()
-        .can_access_space_wide(&post_scope.scope().space_id);
-    // Only an uncommitted command can still be resolved by its requested path.
-    let (anchor_snap, _) = resolve_nearest_live_folder(call, post_scope, base.clone(), suffix)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let anchor = load_active_folder(call, post_scope, &anchor_snap.reference)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let mut drifted = anchor_snap.project.as_ref() != expected_project
-        || anchor.project.as_ref() != expected_project;
-    let mut locked = anchor.write_locked.then_some(anchor.reference.clone());
-    if locked.is_none()
-        && !suffix.is_empty()
-        && let Some(aliased) = lookup_folder_path(call, post_scope, base, suffix)
-            .await
-            .map_err(|err| call.collapse_hidden(err))?
-        && aliased.reference != anchor.reference
-    {
-        let alias = load_active_folder(call, post_scope, &aliased.reference)
-            .await
-            .map_err(|err| call.collapse_hidden(err))?;
-        drifted |= aliased.project.as_ref() != expected_project
-            || alias.project.as_ref() != expected_project;
-        locked = alias.write_locked.then_some(alias.reference);
-    }
-    if let Some(folder) = locked {
-        let origin = record_folder_origin_info(call, post_scope, &folder)
-            .await?
-            .ok_or(DomainError::ResourceNotFound)?;
-        if drifted || origin.project.as_ref() != expected_project {
-            witness_folder_project_change(call, post_scope)?;
-        }
-        return Ok(());
-    }
-    if executed_wide && !can_wide {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    if can_wide {
-        witness_folder_project_change(call, post_scope)?;
-    }
-    record_folder_origin(call, post_scope, &anchor.reference).await
-}
-
-pub(super) async fn witness_nearest_live_folder_readonly(
-    call: &ToolCallContext<'_>,
-    post_scope: &SpaceContext,
-    origin_scope: &SpaceContext,
-    project: &FolderId,
-    suffix: &str,
-    proof: notarium_core::ports::Mutation<notarium_core::ports::CreateNoteAtProof>,
-    executed_wide: bool,
-) -> Result<(), PortError> {
-    let space = call
-        .registry
-        .catalog
-        .space(call.budget(), post_scope.scope().space_id.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    match post_scope
-        .auth()
-        .authorize_direct_class_write(&space.space, proof.input.class, false)
-    {
-        Ok(()) => {
-            // The read-only lookup still checks write grants. Preflight would drop them.
-            let replayed_parent = call
-                .registry
-                .engine
-                .replay_note_placement_parent(
-                    call.refresh_space(post_scope)?.with_staged_taint(),
-                    notarium_core::ports::Mutation {
-                        identity: proof.identity,
-                        preconditions: proof.preconditions,
-                        input: notarium_core::ports::NotePlacementReplayProof::CreateAt(
-                            proof.input,
-                        ),
-                    },
-                )
-                .await
-                .map_err(|err| call.collapse_hidden(err))?;
-            witness_destination_readonly_on_writable_space(
-                call,
-                origin_scope,
-                Some(project.clone()),
-                suffix,
-                replayed_parent,
-                Some(project),
-                executed_wide,
-            )
-            .await?;
-        }
-        Err(DomainError::SpaceReadOnly) => {}
-        Err(err) => return Err(call.collapse_hidden(err.into())),
-    }
-    Ok(())
-}
-
 async fn load_active_folder(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -1941,49 +1375,6 @@ pub(super) async fn authorize_active_folder_direct_write(
 ) -> Result<CatalogFolder, PortError> {
     let (folder, facts) = load_active_folder_direct_write_facts(call, scope, target, class).await?;
     scope.auth().authorize_direct_write(&facts, &facts)?;
-    Ok(folder)
-}
-
-pub(super) async fn authorize_folder_direct_write_with_witness(
-    write_call: &ToolCallContext<'_>,
-    write_scope: &SpaceContext,
-    provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
-    check: FolderWriteCheck<'_>,
-) -> Result<CatalogFolder, PortError> {
-    let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
-    let ro_cp = witness_call.egress_checkpoint();
-    let (folder, facts) =
-        load_active_folder_direct_write_facts(write_call, write_scope, check.target, check.class)
-            .await?;
-    if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
-        if matches!(error, DomainError::SpaceReadOnly) {
-            if let Err(err) = witness_folder_readonly_in_writable_space(
-                witness_call,
-                witness_scope,
-                write_scope,
-                check.target,
-                &facts,
-                check.expected_project,
-            )
-            .await
-            {
-                witness_call.rollback_egress(ro_cp);
-                return Err(err);
-            }
-            if check.reconfinement == ReadOnlyReconfinement::Immediate {
-                reconfine_folder_readonly_witness(
-                    witness_call,
-                    witness_scope,
-                    check.target,
-                    folder.project.as_ref(),
-                    check.required_read,
-                    &ro_cp,
-                )
-                .await?;
-            }
-        }
-        return Err(error.into());
-    }
     Ok(folder)
 }
 
@@ -2095,7 +1486,6 @@ pub(super) async fn authorize_nearest_folder_write(
     base: Option<FolderId>,
     path: &str,
     class: DocClass,
-    reconfinement: ReadOnlyReconfinement,
 ) -> Result<(FolderSnapshot, String, bool), PortError> {
     let confined_write = call.confine_scope(write_scope.clone()).await?;
     let (mut anchor, tail) = resolve_nearest_live_folder(call, &confined_write, base, path).await?;
@@ -2107,22 +1497,15 @@ pub(super) async fn authorize_nearest_folder_write(
         class,
     )
     .await?;
-    let live_folder = authorize_folder_direct_write_with_witness(
-        call,
-        &confined_write,
-        Some((call, read_scope)),
-        FolderWriteCheck {
-            target: &anchor.reference,
-            expected_project: anchor.project.as_ref(),
-            class,
-            required_read: Some(class),
-            reconfinement,
-        },
-    )
-    .await?;
+    call.record_folder_scope(FolderEgressScope {
+        space_id: anchor.reference.space_id.clone(),
+        project: anchor.project.clone(),
+    })?;
+    let live_folder =
+        authorize_active_folder_direct_write(call, &confined_write, &anchor.reference, class)
+            .await?;
     let project_drifted = live_folder.project != anchor.project;
     if project_drifted {
-        witness_folder_project_change(call, read_scope)?;
         admit_folder_write(
             call,
             read_scope,
@@ -2131,6 +1514,16 @@ pub(super) async fn authorize_nearest_folder_write(
             class,
         )
         .await?;
+        call.record_folder_scope(FolderEgressScope {
+            space_id: anchor.reference.space_id.clone(),
+            project: live_folder.project.clone(),
+        })?;
+        if read_scope
+            .auth()
+            .can_access_space_wide(&anchor.reference.space_id)
+        {
+            call.record_space_metadata(&anchor.reference.space_id)?;
+        }
         anchor.project = live_folder.project;
         anchor.ancestor_folders = live_folder.ancestor_folders;
     }

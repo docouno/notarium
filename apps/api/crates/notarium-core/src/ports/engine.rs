@@ -174,17 +174,17 @@ pub trait NoteWritePort: Send + Sync {
         &self,
         ctx: SpaceContext,
         request: Mutation<MoveFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_folder(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_project(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameProject>,
-    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    ) -> PortFuture<'_, FolderWriteOutcome>;
     fn mark_project(
         &self,
         ctx: SpaceContext,

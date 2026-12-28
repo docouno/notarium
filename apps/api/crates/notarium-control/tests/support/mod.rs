@@ -651,15 +651,6 @@ impl ControlCatalogPort for Catalog {
             Ok(false)
         })
     }
-    fn preflight_folder_change(
-        &self,
-        _: SpaceContext,
-        _: FolderId,
-        _: RevisionId,
-        _: notarium_core::ports::FolderChangePreflight,
-    ) -> PortFuture<'_, notarium_core::ports::FolderPreflightOutcome> {
-        Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
-    }
     fn change_lifecycle(
         &self,
         _: CallBudget,

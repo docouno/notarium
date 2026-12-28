@@ -116,12 +116,15 @@ pub(super) async fn seed_lexical(
         .await
         .map_err(|_| IndexError::Inconsistent)??;
         let now = Instant::now();
+        let persisted_folder_count = folders.len();
         let manifest = SearchManifest {
             scope: cutoff.scope.clone(),
             tantivy_seq: cutoff.after,
             tantivy_commit: commit_id,
             active_index_dir: index_name(generation),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: u32::try_from(persisted_folder_count)
+                .map_err(|_| IndexError::Inconsistent)?,
             remote_admission: None,
             active_model: None,
             vector_seq: None,
@@ -133,6 +136,7 @@ pub(super) async fn seed_lexical(
                 layout: layout.clone(),
                 manifest,
                 folders: Arc::new(folders),
+                persisted_folder_count,
                 lexical_path,
                 lexical_idle_retired: false,
                 epoch: None,
@@ -349,7 +353,7 @@ async fn seed_vectors(
         if cancel.is_cancelled() {
             return Err(ModelError::Embedding(EmbeddingError::Cancelled));
         }
-        let page = note_page_raw(services, cancel, cutoff, after, 100).await?;
+        let (page, _) = note_page_raw(services, cancel, cutoff, after, 100).await?;
         for note in page.notes {
             if cancel.is_cancelled() {
                 return Err(ModelError::Embedding(EmbeddingError::Cancelled));
@@ -641,7 +645,7 @@ pub(super) async fn publish_seed(
     .map_err(|_| IndexError::Inconsistent)?
 }
 
-async fn seed_notes(
+pub(super) async fn seed_notes(
     cx: &Context<'_>,
     layout: &Arc<SearchLayout>,
     lexical: &Arc<LexicalIndex>,
@@ -652,7 +656,8 @@ async fn seed_notes(
     let mut after = None;
     let mut page_limit: u16 = 100;
     loop {
-        let page = note_page_raw(cx.services, &cx.handle.stop, cutoff, after, page_limit).await?;
+        let (page, effective_limit) =
+            note_page_raw(cx.services, &cx.handle.stop, cutoff, after, page_limit).await?;
         let returned = page.notes.len();
         let before = folders.len();
         let mut prepared = Vec::with_capacity(returned);
@@ -697,8 +702,12 @@ async fn seed_notes(
         if after.is_none() {
             return Ok(());
         }
-        if returned < usize::from(page_limit) {
-            page_limit = u16::try_from(returned).unwrap_or(100).max(1);
+        if page.truncated_by_budget {
+            page_limit = u16::try_from(page.examined_keys)
+                .unwrap_or(effective_limit)
+                .clamp(1, effective_limit);
+        } else if effective_limit < page_limit {
+            page_limit = effective_limit;
         } else {
             page_limit = page_limit.saturating_mul(2).min(100);
         }
@@ -762,10 +771,10 @@ pub(super) async fn note_page_raw(
     cutoff: &ChangeCursor,
     after: Option<NoteId>,
     page_size: u16,
-) -> Result<crate::ports::SearchNotesSeedPage, IndexError> {
+) -> Result<(crate::ports::SearchNotesSeedPage, u16), IndexError> {
     let clock = Clock::new(&new_budget(cancel))?;
     let mut limit = PageLimit::new(page_size)?;
-    let page = clock
+    let (page, effective_limit) = clock
         .within(async {
             let mut retries = 0;
             loop {
@@ -791,7 +800,8 @@ pub(super) async fn note_page_raw(
                         limit = PageLimit::new(smaller_page(usize::from(limit.get())) as u16)?;
                         tokio::time::sleep(Duration::from_millis(25 * retries)).await;
                     }
-                    result => return result,
+                    Ok(page) => return Ok((page, limit.get())),
+                    Err(err) => return Err(err),
                 }
             }
         })
@@ -799,7 +809,7 @@ pub(super) async fn note_page_raw(
     if page.cutoff != *cutoff {
         return Err(IndexError::Inconsistent);
     }
-    Ok(page)
+    Ok((page, effective_limit))
 }
 
 async fn seed_chats(

@@ -47,7 +47,7 @@ impl ProviderService {
             {
                 return Err(invalid(ValidationReason::CursorStale));
             }
-            RequestId::parse_v1(&cursor.id)?;
+            RequestId::parse(&cursor.id)?;
             cursor
         } else {
             Cursor {
@@ -71,7 +71,7 @@ impl ProviderService {
             cursor.created = observed.created_at;
             cursor.id = observed.call_id.clone();
             let step = async {
-                let id = RequestId::parse_v1(&observed.call_id)?;
+                let id = RequestId::parse(&observed.call_id)?;
                 let mut tx = self.control.store.write(budget.clone()).await?;
                 let row = budget
                     .run(

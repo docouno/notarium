@@ -45,7 +45,7 @@ pub(super) async fn assert_folder_boundary(
     assert!(
         folders
             .iter()
-            .all(|change| change.project_boundary_changed == expected)
+            .all(|change| change.folder_effects.project_boundary_changed == expected)
     );
 }
 

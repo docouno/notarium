@@ -1,4 +1,4 @@
-use notarium_core::ports::ChatProposalWitness;
+use notarium_core::ports::{ChatProposalWitness, ClassEgressScope};
 
 use crate::mcp::EgressTarget;
 
@@ -86,14 +86,7 @@ async fn authorize_confirmed_link(
             super::super::super::note_tools::authorize_note_write(scope, &source.facts)?;
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-            let (class, _) = authorize_trashed_replay_source(
-                call,
-                scope,
-                &plan.source,
-                None,
-                corpus::ReadOnlyReconfinement::Immediate,
-            )
-            .await?;
+            let (class, _) = authorize_trashed_replay_source(call, scope, &plan.source).await?;
             super::super::super::note_tools::authorize_proposal_note_class(class)?;
         }
         Err(error) => return Err(error),
@@ -114,31 +107,12 @@ async fn authorize_confirmed_link(
     Ok(None)
 }
 
-pub(in crate::mcp) struct LinkProposalContext<'a> {
-    pub trigger_foreign_spaces:
-        &'a std::collections::BTreeMap<SpaceId, super::super::super::ForeignSpaceWitnessKind>,
-    pub trigger_histories: &'a std::collections::BTreeSet<HistoryScope>,
-}
-
 pub(in crate::mcp) async fn plan_links(
     call: &ToolCallContext<'_>,
     provider: &ToolCallContext<'_>,
     args: Value,
     note_scope: Option<notarium_core::model::HistoryScope>,
-    ctx: LinkProposalContext<'_>,
-    observed_histories_out: &mut std::collections::BTreeSet<HistoryScope>,
-    already_settled: &mut bool,
-) -> Result<
-    (
-        Vec<ProposalLink>,
-        std::collections::BTreeMap<SpaceId, super::super::super::ForeignSpaceWitnessKind>,
-    ),
-    PortError,
-> {
-    let LinkProposalContext {
-        trigger_foreign_spaces,
-        trigger_histories,
-    } = ctx;
+) -> Result<Vec<ProposalLink>, PortError> {
     human(call)?;
     let name = provider.tool;
     let links = match name {
@@ -149,46 +123,16 @@ pub(in crate::mcp) async fn plan_links(
     if links.is_empty() || links.len() > 100 {
         return Err(invalid(ValidationReason::InvalidLimit));
     }
-    let mut observed_non_primary_spaces =
-        std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
     let mut invalidated_spaces = std::collections::HashSet::<SpaceId>::new();
     let mut observed = BTreeMap::<Source, (RevisionId, Option<FolderId>)>::new();
-    type CachedPreflight = (
-        corpus::PreflightNoteLocation,
-        Option<std::sync::Arc<crate::mcp::SharedCollisionEgress>>,
-    );
-    let mut source_preflight_cache =
-        BTreeMap::<NoteId, Option<std::sync::Arc<CachedPreflight>>>::new();
+    enum CachedPreflight {
+        Single(Box<(SpaceContext, notarium_core::ports::CatalogNote)>),
+        Collision,
+        Hidden,
+    }
+    let mut source_preflight_cache = BTreeMap::<NoteId, CachedPreflight>::new();
     let mut planned = Vec::with_capacity(links.len());
-    let batch_checkpoint = provider.egress_checkpoint();
-    let mut rejected_deltas = Vec::<crate::mcp::RejectedProposalDelta>::new();
-    let reconfinement = if name == ToolName::LinkMany {
-        corpus::ReadOnlyReconfinement::DeferredToBatchCut
-    } else {
-        corpus::ReadOnlyReconfinement::Immediate
-    };
     for link in links {
-        let item_checkpoint = provider.egress_checkpoint();
-        let mut item_non_primary_space: Option<(
-            SpaceId,
-            super::super::super::ForeignSpaceWitnessKind,
-        )> = None;
-        let mut item_shared_collision: Option<std::sync::Arc<crate::mcp::SharedCollisionEgress>> =
-            None;
-        let mut item_required_scopes: Vec<(
-            notarium_core::model::HistoryScope,
-            DocClass,
-            Option<FolderId>,
-        )> = Vec::new();
-        let mut item_known_notes: Option<
-            std::sync::Arc<
-                [(
-                    notarium_core::model::HistoryScope,
-                    notarium_core::auth::ResourceFacts,
-                )],
-            >,
-        > = None;
-        let mut item_observed_histories: std::sync::Arc<[HistoryScope]> = std::sync::Arc::from([]);
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
@@ -196,8 +140,6 @@ pub(in crate::mcp) async fn plan_links(
                 let target_scope = note_scope
                     .as_ref()
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                observed_histories_out.insert(target_scope.clone());
-                item_observed_histories = std::sync::Arc::from([target_scope.clone()]);
                 let provider_scope = provider.confined_space(target_scope.clone()).await?;
                 let provider_note =
                     corpus::note_in_space_preflight(provider, &provider_scope, &source)
@@ -205,82 +147,38 @@ pub(in crate::mcp) async fn plan_links(
                         .map_err(|err| provider.collapse_hidden(err))?;
                 (provider_scope, provider_note)
             } else {
-                let cached = if let Some(entry) = source_preflight_cache.get(&source) {
-                    entry.as_ref()
-                } else {
-                    let collision_cp = provider.egress_checkpoint();
-                    let located = match corpus::locate_note_preflight_deferred(provider, &source)
+                if !source_preflight_cache.contains_key(&source) {
+                    let entry = match corpus::locate_note_preflight(provider, &source)
                         .await
                         .map_err(|err| provider.collapse_hidden(err))
                     {
-                        Ok(found) => {
-                            let shared_collision = match &found {
-                                corpus::PreflightNoteLocation::Single(single) => {
-                                    observed_histories_out.insert(single.0.scope().clone());
-                                    None
-                                }
-                                corpus::PreflightNoteLocation::Collision(collision) => {
-                                    observed_histories_out
-                                        .extend(collision.observed_histories.iter().cloned());
-                                    let delta = provider.take_egress_since(collision_cp);
-                                    Some(std::sync::Arc::new(crate::mcp::SharedCollisionEgress {
-                                        delta,
-                                        foreign: std::sync::Arc::clone(&collision.foreign),
-                                    }))
-                                }
-                            };
-                            Some(std::sync::Arc::new((found, shared_collision)))
+                        Ok((scope, note)) => CachedPreflight::Single(Box::new((scope, note))),
+                        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                            if diagnostic.reason == ValidationReason::ScopeMismatch =>
+                        {
+                            CachedPreflight::Collision
                         }
-                        Err(err) if corpus::hidden(&err) => None,
+                        Err(err) if corpus::hidden(&err) => CachedPreflight::Hidden,
                         Err(err) => return Err(err),
                     };
-                    source_preflight_cache
-                        .entry(source.clone())
-                        .or_insert(located)
-                        .as_ref()
-                };
-                match cached.map(std::sync::Arc::as_ref) {
-                    Some((corpus::PreflightNoteLocation::Single(found), _)) => {
-                        item_observed_histories = std::sync::Arc::from([found.0.scope().clone()]);
-                        (found.0.clone(), found.1.clone())
+                    source_preflight_cache.insert(source.clone(), entry);
+                }
+                match source_preflight_cache.get(&source).expect("inserted above") {
+                    CachedPreflight::Single(found) => (found.0.clone(), found.1.clone()),
+                    CachedPreflight::Collision => {
+                        return Err(invalid(ValidationReason::ScopeMismatch));
                     }
-                    Some((corpus::PreflightNoteLocation::Collision(collision), shared)) => {
-                        item_shared_collision = shared.clone();
-                        item_observed_histories =
-                            std::sync::Arc::clone(&collision.observed_histories);
-                        item_known_notes = Some(std::sync::Arc::clone(&collision.known_notes));
-                        return Err(collision.error.clone());
-                    }
-                    None => return Err(DomainError::ResourceNotFound.into()),
+                    CachedPreflight::Hidden => return Err(DomainError::ResourceNotFound.into()),
                 }
             };
-            let is_non_primary_space_wide = provider
-                .auth
-                .pinned_write_space()
-                .is_some_and(|pin| pin != &provider_scope.scope().space_id)
-                && provider_scope
-                    .auth()
-                    .can_access_space_wide(&provider_scope.scope().space_id);
-            if is_non_primary_space_wide {
-                item_non_primary_space = Some((
-                    provider_scope.scope().space_id.clone(),
-                    super::super::super::ForeignSpaceWitnessKind::Metadata,
-                ));
-            }
             corpus::admit_provider_note_read(provider, &provider_scope, &provider_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            item_required_scopes.push((
-                provider_scope.scope().clone(),
-                provider_note.facts.class,
-                provider_note.facts.project.clone(),
-            ));
-            if is_non_primary_space_wide && provider_note.facts.class == DocClass::Skill {
-                item_non_primary_space = Some((
-                    provider_scope.scope().space_id.clone(),
-                    super::super::super::ForeignSpaceWitnessKind::Skill,
-                ));
-            }
+            provider.record_class_scope(ClassEgressScope {
+                space_id: provider_scope.scope().space_id.clone(),
+                project: provider_note.facts.project.clone(),
+                class: provider_note.facts.class,
+            })?;
             let scope = call.confined_space(provider_scope.scope().clone()).await?;
             let source_note = corpus::note_in_space(call, &scope, &source).await?;
             if provider.is_in_app()
@@ -295,44 +193,20 @@ pub(in crate::mcp) async fn plan_links(
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            item_required_scopes.push((
-                provider_scope.scope().clone(),
-                source_note.facts.class,
-                source_note.facts.project.clone(),
-            ));
-            if is_non_primary_space_wide && source_note.facts.class == DocClass::Skill {
-                item_non_primary_space = Some((
-                    provider_scope.scope().space_id.clone(),
-                    super::super::super::ForeignSpaceWitnessKind::Skill,
-                ));
-            }
-            let mut target_scopes = std::collections::BTreeSet::new();
-            let plan_res = plan_link_located(
+            provider.record_class_scope(ClassEgressScope {
+                space_id: provider_scope.scope().space_id.clone(),
+                project: source_note.facts.project.clone(),
+                class: source_note.facts.class,
+            })?;
+            let plan = plan_link_located(
                 call,
                 Some((provider, &provider_scope)),
                 scope,
                 source_note,
                 &link.edge,
                 true,
-                None,
-                &mut target_scopes,
-                reconfinement,
             )
-            .await;
-            for (target_project, target_class) in target_scopes {
-                item_required_scopes.push((
-                    provider_scope.scope().clone(),
-                    target_class,
-                    target_project,
-                ));
-                if is_non_primary_space_wide && target_class == DocClass::Skill {
-                    item_non_primary_space = Some((
-                        provider_scope.scope().space_id.clone(),
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    ));
-                }
-            }
-            let plan = plan_res?;
+            .await?;
             let revision = plan
                 .expected_revision
                 .clone()
@@ -363,13 +237,6 @@ pub(in crate::mcp) async fn plan_links(
         .await;
         match attempted {
             Ok(plan) => {
-                if let Some((space_id, kind)) = item_non_primary_space {
-                    super::super::super::merge_foreign_space(
-                        &mut observed_non_primary_spaces,
-                        space_id,
-                        kind,
-                    );
-                }
                 planned.push(ProposalLink::Ready(Box::new(plan)));
             }
             Err(PortError::Domain(error))
@@ -379,214 +246,21 @@ pub(in crate::mcp) async fn plan_links(
                         error.clone(),
                     )) =>
             {
-                let delta = provider.take_egress_since(item_checkpoint);
-                let mut foreign = std::collections::BTreeMap::new();
-                if let Some((id, kind)) = item_non_primary_space {
-                    super::super::super::merge_foreign_space(&mut foreign, id, kind);
-                }
-                let hidden = corpus::provider_hidden(&PortError::Domain(error.clone()));
-                let required_scopes = if hidden {
-                    Vec::new()
-                } else {
-                    item_required_scopes
-                };
-                let known_notes = if hidden {
-                    None
-                } else {
-                    item_known_notes.filter(|notes| !notes.is_empty())
-                };
-                let observed_histories = if known_notes.is_some() {
-                    std::sync::Arc::from([])
-                } else {
-                    item_observed_histories
-                };
-                let index = planned.len();
-                if provider.is_in_app()
-                    && (!delta.is_empty()
-                        || !foreign.is_empty()
-                        || item_shared_collision.is_some()
-                        || !required_scopes.is_empty()
-                        || known_notes.is_some()
-                        || !observed_histories.is_empty())
-                {
-                    rejected_deltas.push(crate::mcp::RejectedProposalDelta {
-                        index,
-                        delta,
-                        foreign,
-                        shared_collision: item_shared_collision,
-                        required_scopes,
-                        known_notes,
-                        observed_histories,
-                    });
-                }
                 let code = provider.batch_domain_error_code(&error);
                 planned.push(ProposalLink::Rejected {
                     error: code.to_owned(),
                 });
             }
-            Err(error) => {
-                let mut extra_item_foreign = std::collections::BTreeMap::new();
-                if let Some(shared) = item_shared_collision {
-                    for (id, kind) in &*shared.foreign {
-                        super::super::super::merge_foreign_space(
-                            &mut extra_item_foreign,
-                            id.clone(),
-                            *kind,
-                        );
-                    }
-                    if notarium_core::auth::PendingTaint::commits_on_error(&error)
-                        && !provider.egress_overflowed()
-                        && !shared.delta.is_empty()
-                    {
-                        let _ = provider.merge_egress(shared.delta.clone());
-                    }
-                }
-                if let Some((id, kind)) = item_non_primary_space {
-                    super::super::super::merge_foreign_space(&mut extra_item_foreign, id, kind);
-                }
-                for (id, kind) in observed_non_primary_spaces {
-                    super::super::super::merge_foreign_space(&mut extra_item_foreign, id, kind);
-                }
-                if name == ToolName::LinkMany {
-                    for (id, kind) in trigger_foreign_spaces {
-                        if provider.auth.pinned_write_space() != Some(id)
-                            && provider.auth.can_access_space_wide(id)
-                        {
-                            super::super::super::merge_foreign_space(
-                                &mut extra_item_foreign,
-                                id.clone(),
-                                *kind,
-                            );
-                        }
-                    }
-                }
-                let known_count = item_known_notes.as_deref().map_or(0, |notes| notes.len());
-                let mut extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> = Vec::with_capacity(
-                    item_required_scopes.len()
-                        + known_count
-                        + planned.len()
-                        + item_observed_histories.len()
-                        + trigger_histories.len()
-                        + 1,
-                );
-                let mut seen_ready = std::collections::BTreeSet::<&HistoryScope>::new();
-                for item in &planned {
-                    if let ProposalLink::Ready(plan) = item
-                        && seen_ready.insert(&plan.scope)
-                    {
-                        extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
-                    }
-                }
-                for history in trigger_histories {
-                    if seen_ready.insert(history) {
-                        extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
-                    }
-                }
-                for history in item_observed_histories.iter() {
-                    if seen_ready.insert(history) {
-                        extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
-                    }
-                }
-                for (history, class, project) in &item_required_scopes {
-                    extra_known.push(crate::mcp::RejectedKnownScope::Boundary {
-                        history,
-                        class: Some(*class),
-                        project: Some(crate::mcp::RequiredProjectScope::from_option(
-                            project.as_ref(),
-                        )),
-                    });
-                }
-                if let Some(known_notes) = item_known_notes.as_deref() {
-                    for (history, facts) in known_notes {
-                        extra_known
-                            .push(crate::mcp::RejectedKnownScope::NoteFacts { history, facts });
-                    }
-                }
-                let settled = provider
-                    .settle_proposal_fatal_error(
-                        batch_checkpoint,
-                        None,
-                        &extra_known,
-                        &rejected_deltas,
-                        extra_item_foreign,
-                        error,
-                    )
-                    .await;
-                if name == ToolName::LinkMany {
-                    *already_settled = true;
-                }
-                return Err(settled);
-            }
+            Err(error) => return Err(error),
         }
     }
     if planned
         .iter()
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
-        let trigger_known: Vec<crate::mcp::RejectedKnownScope<'_>> = trigger_histories
-            .iter()
-            .map(crate::mcp::RejectedKnownScope::SpaceOnly)
-            .collect();
-        if let Err(err) = provider
-            .settle_batch_proposal_egress(
-                batch_checkpoint,
-                None,
-                &trigger_known,
-                rejected_deltas,
-                observed_non_primary_spaces,
-                trigger_foreign_spaces.clone(),
-            )
-            .await
-        {
-            *already_settled = true;
-            return Err(err);
-        }
-        *already_settled = true;
         return Err(DomainError::ResourceNotFound.into());
     }
-    let mut ready_scopes = std::collections::BTreeSet::<&HistoryScope>::new();
-    let mut ready_known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = planned
-        .iter()
-        .filter_map(|item| match item {
-            ProposalLink::Ready(plan) if ready_scopes.insert(&plan.scope) => {
-                Some(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope))
-            }
-            _ => None,
-        })
-        .collect();
-    for history in trigger_histories {
-        if ready_scopes.insert(history) {
-            ready_known_scopes.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
-        }
-    }
-    let (collapse_indices, live_foreign) = match provider
-        .settle_batch_proposal_egress(
-            batch_checkpoint,
-            None,
-            &ready_known_scopes,
-            rejected_deltas,
-            observed_non_primary_spaces.clone(),
-            trigger_foreign_spaces.clone(),
-        )
-        .await
-    {
-        Ok(settled) => settled,
-        Err(error) => {
-            if name == ToolName::LinkMany {
-                *already_settled = true;
-            }
-            return Err(error);
-        }
-    };
-    for (id, kind) in live_foreign {
-        super::super::super::merge_foreign_space(&mut observed_non_primary_spaces, id, kind);
-    }
-    for index in collapse_indices {
-        planned[index] = ProposalLink::Rejected {
-            error: DomainError::ResourceNotFound.code().to_owned(),
-        };
-    }
-    Ok((planned, observed_non_primary_spaces))
+    Ok(planned)
 }
 
 pub(in crate::mcp) async fn describe_links(
@@ -613,26 +287,10 @@ pub(in crate::mcp) async fn describe_links(
             &scope,
             &plan.source,
             plan.source_project.as_ref(),
-            None,
             false,
-            None,
-            None,
-            corpus::ReadOnlyReconfinement::Immediate,
         )
         .await?;
-        authorize_target(
-            call,
-            &scope,
-            &plan.source,
-            &plan.target,
-            false,
-            None,
-            None,
-            None,
-            None,
-            corpus::ReadOnlyReconfinement::Immediate,
-        )
-        .await?;
+        authorize_target(call, &scope, &plan.target, false, None).await?;
         super::super::super::note_tools::authorize_proposal_note_class(class)?;
         let endpoints = groups.entry(&plan.scope).or_default();
         endpoints.push(PreviewEndpoint {
@@ -804,19 +462,20 @@ pub(in crate::mcp) async fn apply_links(
                 applied.insert(source, revision);
             }
             Err(error @ PortError::Domain(DomainError::AuthenticationFailed)) => return Err(error),
-            Err(error) if single || !PendingTaint::commits_on_error(&error) => {
+            Err(error) if !PendingTaint::commits_on_error(&error) => {
                 return Err(if call.has_committed() {
                     finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
                 } else {
-                    call.map_write_error(LABEL, error)
+                    error
                 });
             }
-            Err(error) => match call.map_write_error(LABEL, error) {
+            Err(error) if !single => match call.map_write_error(LABEL, error) {
                 PortError::Domain(domain) => {
                     output.push(json!({"index": index, "ok": false, "error": domain.code()}));
                 }
-                other => return Err(other),
+                operational => return Err(operational),
             },
+            Err(error) => return Err(call.map_write_error(LABEL, error)),
         }
     }
     Ok(json!({"results": output}))

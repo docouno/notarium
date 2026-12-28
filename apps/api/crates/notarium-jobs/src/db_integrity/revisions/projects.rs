@@ -1383,7 +1383,26 @@ impl Partition<'_> {
     ) -> Result<(), PortError> {
         let r = SpoolRow(row);
         match table {
-            "folder_heads" => self.observe_folder_tree(row)?,
+            "folder_heads" => {
+                self.observe_folder_tree(row)?;
+                if r.int(const { col("folder_heads", "is_root") })? == 0
+                    && r.text(const { col("folder_heads", "lifecycle_state") })? == "active"
+                    && let Some(parent) =
+                        r.opt_text(const { col("folder_heads", "parent_folder_id") })?
+                    && let Some(note_fold) = r
+                        .text(const { col("folder_heads", "slug_fold") })?
+                        .strip_suffix(".md")
+                    && !note_fold.is_empty()
+                {
+                    let space = r.text(const { col("folder_heads", "space_id") })?;
+                    self.domain_key(
+                        "portable_sibling",
+                        &[space, parent, note_fold],
+                        &[],
+                        FORBIDDEN,
+                    );
+                }
+            }
             "project_aliases" => {
                 check_alias(r.text(const { col("project_aliases", "old_project_slug_fold") })?)?;
                 self.domain_key(
@@ -1399,12 +1418,20 @@ impl Partition<'_> {
             "note_heads" => {
                 let space = r.text(const { col("note_heads", "space_id") })?;
                 let parent = r.text(const { col("note_heads", "parent_folder_id") })?;
+                let active = r.text(const { col("note_heads", "lifecycle_state") })? == "active";
+                if active {
+                    let slug_fold = r.text(const { col("note_heads", "slug_fold") })?;
+                    self.domain_key(
+                        "portable_sibling",
+                        &[space, parent, slug_fold],
+                        &[],
+                        PRESENT,
+                    );
+                }
                 if r.opt_text(const { col("note_heads", "memory_slot_kind") })? == Some("project") {
                     self.domain_key("project_folder", &[space, parent], &[], REQUIRED);
                 }
-                if r.text(const { col("note_heads", "doc_class") })? == "skill"
-                    && r.text(const { col("note_heads", "lifecycle_state") })? == "active"
-                {
+                if r.text(const { col("note_heads", "doc_class") })? == "skill" && active {
                     self.history.folders.observe_skill(space, parent)?;
                 }
             }

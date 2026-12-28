@@ -1147,7 +1147,6 @@ async fn oldest_prefix(
                             tx,
                             &scope.space_id,
                             &request.thread,
-                            th.kind,
                             &payloads,
                             &mut anchor_bytes,
                         )

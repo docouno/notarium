@@ -551,42 +551,6 @@ impl ControlCatalogPort for CanonicalStore {
             result
         })
     }
-    fn preflight_folder_change(
-        &self,
-        ctx: SpaceContext,
-        folder: FolderId,
-        expected_revision: RevisionId,
-        change: FolderChangePreflight,
-    ) -> PortFuture<'_, FolderPreflightOutcome> {
-        Box::pin(async move {
-            let effect = ctx.canonical_effect().cloned();
-            if let Some(effect) = &effect {
-                effect.check()?;
-            }
-            let budget = ctx.budget.clone();
-            let result = self
-                .with_read_tx_budget(Some(&budget), move |tx| {
-                    Box::pin(async move {
-                        let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                        ctx.check_current(&space.scope)?;
-                        crate::domain::folders::preflight_folder_change_tx(
-                            tx,
-                            &space,
-                            ctx.auth(),
-                            &folder,
-                            expected_revision,
-                            change,
-                        )
-                        .await
-                    })
-                })
-                .await;
-            if let Some(effect) = &effect {
-                effect.check()?;
-            }
-            result
-        })
-    }
     fn note(&self, ctx: AccountContext, reference: NoteRef) -> PortFuture<'_, CatalogNote> {
         Box::pin(async move {
             let budget = ctx.budget.clone();

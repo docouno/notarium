@@ -2064,83 +2064,40 @@ fn resolve_approved_abilities_enforces_all_fail_closed_guards() {
 }
 
 #[test]
-fn branch_egress_scope_preserves_exact_skills_for_keepers() {
+fn branch_egress_scope_enforces_exact_disclosed_notes_and_pure_set_union() {
     use notarium_core::{
         classes::DocClass,
-        ids::{FolderId, HistoryIncarnation, NoteId, SpaceId, SpaceSeq},
+        ids::{FolderId, NoteId, SpaceId},
         model::NoteRef,
-        ports::{BranchEgressScope, NoteEgressWitness},
+        ports::{BranchEgressScope, ClassEgressScope},
     };
-    use std::collections::BTreeMap;
 
     let space_id = SpaceId::from_bytes([0x51; 16]);
-    let mut scope = BranchEgressScope::default();
-    // 33 approved Skill notes in one bucket (densest bucket!) + 270 UserDoc notes
-    // across 9 projects (30 each).
+    let project = FolderId::from_bytes([0x20; 16]);
+    let mut parent = BranchEgressScope::default();
+    parent.insert_class_scope(ClassEgressScope {
+        space_id: space_id.clone(),
+        project: Some(project.clone()),
+        class: DocClass::UserDoc,
+    });
     for i in 0..33u8 {
-        scope.notes.insert(NoteEgressWitness {
-            reference: NoteRef {
-                space_id: space_id.clone(),
-                note_id: NoteId::from_bytes([0x10, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-            },
-            class: DocClass::Skill,
-            project: None,
+        parent.insert_disclosed_note(NoteRef {
+            space_id: space_id.clone(),
+            note_id: NoteId::from_bytes([0x10, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
         });
     }
-    for proj in 0..9u8 {
-        let project = FolderId::from_bytes([0x20, proj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        for i in 0..30u8 {
-            scope.notes.insert(NoteEgressWitness {
-                reference: NoteRef {
-                    space_id: space_id.clone(),
-                    note_id: NoteId::from_bytes([
-                        0x30, proj, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                },
-                class: DocClass::UserDoc,
-                project: Some(project.clone()),
-            });
-        }
-    }
-    let (plan_notes, _) = scope.plan_bucket_collapse(true);
-    assert!(
-        !plan_notes.iter().any(|n| n.class == DocClass::Skill),
-        "Keeper bucket collapse must never plan collapsing DocClass::Skill witnesses"
-    );
-    let watermarks = BTreeMap::from([(
-        space_id,
-        (
-            HistoryIncarnation::from_bytes([0x52; 16]),
-            SpaceSeq::new(10).unwrap(),
-        ),
-    )]);
-    let services = plan_notes
-        .iter()
-        .map(|note| (note.bucket_key(), false))
-        .collect();
-    scope
-        .collapse_oversized_buckets_with_watermarks(&watermarks, &services, true)
-        .unwrap();
-    assert!(
-        !scope
-            .note_buckets
-            .iter()
-            .any(|b| b.class == DocClass::Skill),
-        "Keeper collapse must never create a DocClass::Skill bucket witness"
-    );
-    assert_eq!(
-        scope
-            .notes
-            .iter()
-            .filter(|n| n.class == DocClass::Skill)
-            .count(),
-        33,
-        "all 33 exact Skill note witnesses must be preserved"
-    );
-    assert!(
-        scope.notes.len() <= BranchEgressScope::MAX_EXACT_NOTES,
-        "non-Skill buckets must still collapse to respect MAX_EXACT_NOTES"
-    );
+    let mut child = parent.clone();
+    // Adding Space-wide `project: None` must NOT absorb `Some(project)` in pure set union.
+    child.insert_class_scope(ClassEgressScope {
+        space_id: space_id.clone(),
+        project: None,
+        class: DocClass::UserDoc,
+    });
+    assert!(child.covers(&parent));
+    assert!(!parent.covers(&child));
+    assert_eq!(child.class_scopes.len(), 2);
+    assert_eq!(child.disclosed_notes.len(), 33);
+    child.validate().unwrap();
 }
 
 #[test]

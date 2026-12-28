@@ -11,7 +11,7 @@ use crate::{
     classes::{DocClass, ProviderCurrentContent, ProviderMessage, ProviderOrigin},
     error::ValidationReason,
     ids::*,
-    model::FolderRef,
+    model::{FolderRef, NoteRef},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -666,6 +666,22 @@ impl ProviderRevocationScope {
     }
 }
 
+/// Live canonical classification and placement of a note referenced in a chat
+/// branch's `BranchEgressScope::disclosed_notes`, resolved atomically under the
+/// canonical egress snapshot and forwarded to Control for provider policy
+/// validation (`allowed_classes`, `project_only`, `space_ability`, `Profile`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedDisclosedNote {
+    pub class: DocClass,
+    pub project: Option<FolderId>,
+    pub space_ability: bool,
+}
+impl ResolvedDisclosedNote {
+    pub fn matches_project(&self, space_id: &SpaceId, project: &FolderRef) -> bool {
+        space_id == &project.space_id && self.project.as_ref() == Some(&project.folder_id)
+    }
+}
+
 /// The canonical owner verifies current metadata (class, lifecycle, provenance,
 /// project ancestry and current ability revisions) atomically under a short
 /// read-only snapshot. On local SQLite, an in-memory Space disclosure pin
@@ -696,6 +712,10 @@ pub trait ProviderEgressLease: Send {
     /// Verified active Spaces pinned by this egress snapshot, including Spaces
     /// referenced only through chat branch egress scopes.
     fn verified_spaces(&self) -> &[crate::auth::Space];
+    /// Live resolved classification and placement for every `NoteRef` present
+    /// in any chat branch's `BranchEgressScope::disclosed_notes`, verified under
+    /// the canonical egress snapshot.
+    fn verified_disclosed_notes(&self) -> &BTreeMap<NoteRef, ResolvedDisclosedNote>;
     fn check(&self) -> DomainResult<()>;
 }
 pub const MAX_APPROVED_EGRESS_ABILITIES: usize = super::MAX_ATTACHED_SKILLS + 1;

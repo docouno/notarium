@@ -231,7 +231,7 @@ impl ControlService {
             }
         }
         Ok(ContextSetInfo {
-            id: ContextSetId::parse_v1(&row.set_id)?,
+            id: ContextSetId::parse(&row.set_id)?,
             owner: PrincipalId::parse(&row.owner_id)?,
             home,
             name: row.name,

@@ -174,7 +174,7 @@ pub(super) async fn model_read(
 }
 pub(crate) fn credential_info(row: &CredentialsRow) -> Result<ProviderCredentialInfo, PortError> {
     Ok(ProviderCredentialInfo {
-        id: CredentialId::parse_v1(&row.id)?,
+        id: CredentialId::parse(&row.id)?,
         name: row.name.clone(),
         injection: parse_closed(&row.injection)?,
         has_secret: !row.secret.is_empty(),
@@ -229,7 +229,7 @@ pub(super) fn scope(
 pub(crate) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResourceInfo, PortError> {
     let headers: BTreeMap<String, String> = parse_closed(&row.headers)?;
     Ok(ProviderResourceInfo {
-        id: ProviderResourceId::parse_v1(&row.id)?,
+        id: ProviderResourceId::parse(&row.id)?,
         owner: PrincipalId::parse(&row.owner_id)?,
         name: row.name.clone(),
         wire: wire(&row.wire)?,
@@ -237,7 +237,7 @@ pub(crate) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResour
         credential: row
             .credential_id
             .as_deref()
-            .map(CredentialId::parse_v1)
+            .map(CredentialId::parse)
             .transpose()?,
         secret_headers: headers.into_keys().collect(),
         limits: stored_limits(row.rpm, row.tpm)?,
@@ -248,7 +248,7 @@ pub(crate) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResour
         default_model: row
             .default_model
             .as_deref()
-            .map(ModelProfileId::parse_v1)
+            .map(ModelProfileId::parse)
             .transpose()?,
     })
 }
@@ -273,7 +273,7 @@ pub(crate) fn model_info(row: &ProviderModelsRow) -> Result<ProviderModelInfo, P
         _ => return Err(invalid(ValidationReason::InvalidState)),
     };
     let model = ProviderModelSpec {
-        id: ModelProfileId::parse_v1(&row.model_id)?,
+        id: ModelProfileId::parse(&row.model_id)?,
         wire_name: row.wire_model_name.clone(),
         kind,
         accounting: TokenAccountingProfile::ConservativeModelCapV1,
@@ -289,7 +289,7 @@ pub(crate) fn model_info(row: &ProviderModelsRow) -> Result<ProviderModelInfo, P
     };
     model_spec(&model)?;
     Ok(ProviderModelInfo {
-        resource: ProviderResourceId::parse_v1(&row.resource_id)?,
+        resource: ProviderResourceId::parse(&row.resource_id)?,
         model,
         revision: ControlRevision::new(row.revision as u64)?,
     })
@@ -365,8 +365,8 @@ pub(crate) fn attachment_info(
     row: &ProviderAttachmentsRow,
 ) -> Result<ProviderAttachmentInfo, PortError> {
     Ok(ProviderAttachmentInfo {
-        id: RequestId::parse_v1(&row.id)?,
-        resource: ProviderResourceId::parse_v1(&row.resource_id)?,
+        id: RequestId::parse(&row.id)?,
+        resource: ProviderResourceId::parse(&row.resource_id)?,
         target: attachment_target(row)?,
         disclosure: parse_closed(&row.disclosure)?,
         state: match row.state.as_str() {
@@ -383,7 +383,7 @@ pub(crate) fn attachment_info(
 }
 
 pub(crate) fn validate_stored_credential(row: &CredentialsRow) -> Result<(), PortError> {
-    CredentialId::parse_v1(&row.id)?;
+    CredentialId::parse(&row.id)?;
     PrincipalId::parse(&row.owner_id)?;
     name(&row.name).map_err(|_| invalid(ValidationReason::InvalidState))?;
     if row.secret.is_empty()

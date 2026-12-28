@@ -90,7 +90,7 @@ fn validate(
 fn schedule_info(row: &AgentSchedulesRow) -> Result<AgentSchedule, PortError> {
     let space = SpaceId::parse(&row.space_id)?;
     Ok(AgentSchedule {
-        id: ScheduleId::parse_v1(&row.schedule_id)?,
+        id: ScheduleId::parse(&row.schedule_id)?,
         owner: PrincipalId::parse(&row.owner_id)?,
         definition: ScheduleDefinition {
             space: space.clone(),
@@ -124,8 +124,8 @@ fn schedule_info(row: &AgentSchedulesRow) -> Result<AgentSchedule, PortError> {
 }
 fn receipt(row: &AgentScheduleRunsRow) -> Result<ScheduleRunReceipt, PortError> {
     Ok(ScheduleRunReceipt {
-        schedule: ScheduleId::parse_v1(&row.schedule_id)?,
-        run: AgentRunId::parse_v1(&row.run_id)?,
+        schedule: ScheduleId::parse(&row.schedule_id)?,
+        run: AgentRunId::parse(&row.run_id)?,
         lease: LeaseEpoch::new(row.lease_epoch as u64)?,
         slot: timestamp(row.slot_utc_ms)?,
         reserved_next_slot: row.reserved_next_slot.map(timestamp).transpose()?,

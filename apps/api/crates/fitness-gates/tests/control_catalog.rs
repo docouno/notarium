@@ -518,8 +518,7 @@ async fn exercise(pg: bool) {
     projects::exercise(&canonical, &first, &scoped).await;
     projects::display_names(&canonical, &control, &first, &scoped).await;
 
-    // Model an existing catalog entry whose legacy ID must retain its spelling.
-    let shared = SpaceId::parse("abcdef123456").unwrap();
+    let shared = SpaceId::from_bytes([31; 16]);
     let id = support::command(&owner, &owner, 31, ControlRevision::ZERO);
     let create = EnsureCatalogSpace {
         identity: id.clone(),
@@ -608,34 +607,9 @@ async fn exercise(pg: bool) {
         .await
         .unwrap()
         .revision;
-    // A case variant is a different legacy ID but would occupy the same
-    // folded slug. Reject the new ID before staging any operation. The same
-    // client key and revision must remain available for the valid request.
-    let conflict = control
-        .create_space(
-            account.clone(),
-            AccountMutation {
-                identity: support::command(&owner, &owner, 40, owner_revision),
-                input: CreateSpace {
-                    id: SpaceId::parse("ABCDEF123456").unwrap(),
-                    kind: SpaceKind::Shared,
-                    name: "Different team".into(),
-                },
-            },
-        )
-        .await;
-    assert_eq!(
-        fixture
-            .observer
-            .count("SELECT count(*) FROM control_operations WHERE state <> 'committed'")
-            .await,
-        0,
-    );
-    assert!(matches!(
-        conflict,
-        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
-    ));
+    // Legacy Space IDs are rejected at the type boundary before reaching Control.
+    assert!(SpaceId::parse("ABCDEF123456").is_err());
+    assert!(SpaceId::parse("abcdef123456").is_err());
     let managed = control
         .create_space(
             account,

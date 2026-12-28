@@ -285,7 +285,7 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     assert_eq!(page.changes.len(), 2);
     for (change, boundary) in page.changes.iter().zip([true, false]) {
         assert_eq!(change.kind, ChangeKind::Edit);
-        assert_eq!(change.project_boundary_changed, boundary);
+        assert_eq!(change.folder_effects.project_boundary_changed, boundary);
         assert!(matches!(
             change.effect,
             MutationEffect::AwaitProjection {

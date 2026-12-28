@@ -275,9 +275,12 @@ Key schema invariants enforced directly in the v1 baseline:
   in SQL (while the CAS runtime enforces the `64 MiB` verified decode cap and
   `16 MiB` aggregate hydration bounds for chat content and search reads);
   `chat_entries` also stores `compacts_through` for compaction cuts,
-  `branch_egress_json` and `egress_anchor_seq` for branch disclosure proofs
-  (decoded under a shared `8 MiB` cross-Space aggregate anchor cap in
-  `acquire_egress`), partial index `idx_chat_entries_compaction`
+  `branch_egress_json` and `egress_anchor_seq` for monotonic branch disclosure
+  scopes (loaded in O(1) by anchor sequence at append time, decoded under a
+  shared `8 MiB` cross-Space aggregate anchor cap in `acquire_egress`, and
+  checked for semantic monotonic containment and `human_origin = 0` on
+  untrusted archives, restore, and `fsck`), partial index
+  `idx_chat_entries_compaction`
   (`WHERE kind = 'compaction' AND checkpoint_stale = 0`) for branch compaction
   lookup by `entry_seq` alongside `idx_chat_entries_thread_compaction_created`
   for creation-sequence scans, and `redacted_at_seq` (indexed per-thread by
@@ -509,10 +512,18 @@ rule under their writer savepoints.
   `visibility_seq <= cutoff` via `(space_id, entity_type, entity_key, visibility_seq DESC)`
   after verifying that `cutoff` is `0`, `spaces.last_seq` or a committed
   `change_commands.last_seq`; mid-command cutoffs return `InvalidCutoff`.
-- **Gapless change log and erasable payloads:** `change_log` records gapless
-  ID-only envelopes across `[1, last_seq]`, with the partial index
-  `idx_change_log_egress_fence` over `(space_id, space_seq)` backing O(1)
-  collapsed-bucket egress watermark invalidation checks. Bounded semantic
+- **Gapless change log, folder effects, and erasable payloads:** `change_log`
+  records gapless ID-only envelopes across `[1, last_seq]`, storing a 1-byte
+  `folder_effects` bitmask (`physical_path_changed = 1`,
+  `project_boundary_changed = 2`, `project_metadata_changed = 4`) on folder
+  events so Search and Vault distinguish metadata-only project renames and
+  intra-project moves from physical path or project-boundary changes.
+  Unchanged folder `move`, `rename`, and `rename_project` commands commit a
+  receipt-only `command_receipts` row at `current_effective_cut` without
+  allocating a synthetic `change_log` event. Active sibling paths enforce the
+  portable physical namespace across all canonical write paths and archive
+  verification: an active note `guide` (serialized as `guide.md`) cannot
+  coexist with an active folder `guide.md` in the same parent. Bounded semantic
   overlays (`EffectEnvelopeV1`, at most 8 notes and `<= 64 KiB`) live in
   erasable `change_payloads` indexed by `payload_owners (space_id, note_id, payload_kind, payload_id)`.
 - A scoped change feed checks current authority and the command-end location

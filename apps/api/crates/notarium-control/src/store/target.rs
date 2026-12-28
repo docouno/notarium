@@ -75,16 +75,6 @@ macro_rules! impl_parse_brand {
     };
 }
 
-macro_rules! impl_parse_brand_v1 {
-    ($($ty:ty),* $(,)?) => {
-        $(impl ParseBrand for $ty {
-            fn check(value: &str) -> Result<(), PortError> {
-                <$ty>::parse_v1(value).map(|_| ()).map_err(Into::into)
-            }
-        })*
-    };
-}
-
 impl_parse_brand!(
     PrincipalId,
     SpaceId,
@@ -93,9 +83,6 @@ impl_parse_brand!(
     NoteId,
     ChatThreadId,
     EpisodeId,
-);
-
-impl_parse_brand_v1!(
     InstallationId,
     AuthSessionId,
     OAuthGrantId,

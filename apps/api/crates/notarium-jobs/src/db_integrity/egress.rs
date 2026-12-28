@@ -3,7 +3,7 @@
 
 use super::*;
 use notarium_canonical::chats::verify_chat_egress_scope;
-use notarium_core::ids::SpaceId;
+use notarium_core::{ids::SpaceId, ports::BranchEgressScope};
 
 fn bad_anchor() -> PortError {
     invalid(ValidationReason::InvalidArchive)
@@ -15,15 +15,35 @@ pub(super) fn scope(
     json: Option<&str>,
     anchor: Option<i64>,
     consume: bool,
-) -> Result<(), PortError> {
-    if json.is_some() != (anchor == Some(seq)) || (consume && json.is_some()) {
+    human_origin: i64,
+) -> Result<Option<BranchEgressScope>, PortError> {
+    if json.is_some() != (anchor == Some(seq))
+        || (consume && json.is_some())
+        || (human_origin != 0 && json.is_some())
+    {
         return Err(bad_anchor());
     }
-    if let Some(raw) = json {
-        let space = SpaceId::parse(space).map_err(|_| bad_anchor())?;
-        verify_chat_egress_scope(&space, raw).map_err(|_| bad_anchor())?;
+    let Some(raw) = json else {
+        return Ok(None);
+    };
+    let space = SpaceId::parse(space).map_err(|_| bad_anchor())?;
+    let parsed = verify_chat_egress_scope(&space, raw).map_err(|_| bad_anchor())?;
+    Ok(Some(parsed))
+}
+
+pub(super) fn check_monotone(
+    child: &BranchEgressScope,
+    parent: &BranchEgressScope,
+) -> Result<(), PortError> {
+    if !child.covers(parent) {
+        return Err(bad_anchor());
     }
     Ok(())
+}
+
+pub(super) fn decode_anchor_scope(space: &str, raw: &str) -> Result<BranchEgressScope, PortError> {
+    let space = SpaceId::parse(space).map_err(|_| bad_anchor())?;
+    verify_chat_egress_scope(&space, raw).map_err(|_| bad_anchor())
 }
 
 pub(super) fn inherited(
@@ -61,6 +81,10 @@ impl Anchor {
             keeper_append && self.run != parent.run,
         )
     }
+
+    pub(super) fn is_keeper_reset(self, parent: Self, keeper_append: bool) -> bool {
+        keeper_append && self.run != parent.run
+    }
 }
 
 #[cfg(test)]
@@ -70,7 +94,10 @@ mod tests {
     use notarium_canonical::codec::{ThreadRevisionMetadata, chat_thread_kind_to_db};
     use notarium_core::{
         ids::{ChatThreadId, ThreadEntrySeq},
-        ports::{BranchEgressScope, ChatThreadKind, MAX_PROVIDER_SOURCE_SPACES},
+        ports::{
+            BranchEgressScope, ChatThreadKind, ClassEgressScope, FolderEgressScope,
+            MAX_PROVIDER_SOURCE_SPACES,
+        },
     };
 
     fn chat_log(kind: ChatThreadKind) -> Connection {
@@ -83,17 +110,18 @@ mod tests {
         };
         let sys_json = serde_json::to_string(&sys_scope).unwrap();
         let mut meta_scope = BranchEgressScope::default();
-        meta_scope
-            .space_metadata
-            .insert(SpaceId::parse("legacySpace1").unwrap());
+        meta_scope.insert_folder_scope(FolderEgressScope {
+            space_id: SpaceId::parse("sp_00000000000000000000000000000001").unwrap(),
+            project: None,
+        });
         let meta_json = serde_json::to_string(&meta_scope).unwrap();
         db.execute_batch(
             &format!(
                 r#"INSERT INTO spaces VALUES
-                 ('legacySpace1',zeroblob(16),'root','space','space','personal','legacyActor1','active',1,8,0,'{{}}',0,0);
+                 ('sp_00000000000000000000000000000001',zeroblob(16),'root','space','space','personal','principal_00000000000000000000000000000001','active',1,8,0,'{{}}',0,0);
                INSERT INTO chat_threads VALUES
-                 ('legacySpace1',zeroblob(16),'legacyThread','keeper_log','legacyActor1',NULL,'Chat',
-                  6,'legacyRev008',7,NULL,0,1,8,0,0,0,0,NULL,NULL);
+                 ('sp_00000000000000000000000000000001',zeroblob(16),'thr_00000000000000000000000000000001','keeper_log','principal_00000000000000000000000000000001',NULL,'Chat',
+                  6,'rev_00000000000000000000000000000008',7,NULL,0,1,8,0,0,0,0,NULL,NULL);
                WITH entries(seq,parent,depth,kind,scope,anchor) AS (VALUES
                  (1,NULL,0,'model','{sys_json}',1),
                  (2,1,1,'model',NULL,NULL),
@@ -105,8 +133,8 @@ mod tests {
                  (space_id,thread_id,entry_seq,parent_seq,revision_id,kind,author_id,agent_run_id,
                   inline_text,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,
                   created_space_seq,redacted_at_seq,branch_egress_json,egress_anchor_seq,human_origin)
-               SELECT 'legacySpace1','legacyThread',seq,parent,'legacyEntry'||seq,kind,'legacyActor1',
-                      CASE seq WHEN 1 THEN 'legacyRun001' ELSE 'legacyRun002' END,
+               SELECT 'sp_00000000000000000000000000000001','thr_00000000000000000000000000000001',seq,parent,printf('rev_%032x', 100 + seq),kind,'principal_00000000000000000000000000000001',
+                      CASE seq WHEN 1 THEN 'run_00000000000000000000000000000001' ELSE 'run_00000000000000000000000000000002' END,
                       CASE WHEN seq<>3 THEN 'message' END,'[]',0,1,depth,seq+1,
                       CASE WHEN seq=3 THEN 8 END,scope,anchor,0 FROM entries;"#
             ),
@@ -120,9 +148,10 @@ mod tests {
         for seq in 1_u32..=8 {
             let metadata = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(
                 ThreadRevisionMetadata {
-                    thread_id: ChatThreadId::parse("legacyThread").unwrap(),
+                    thread_id: ChatThreadId::parse("thr_00000000000000000000000000000001").unwrap(),
                     kind,
-                    owner_id: PrincipalId::parse("legacyActor1").unwrap(),
+                    owner_id: PrincipalId::parse("principal_00000000000000000000000000000001")
+                        .unwrap(),
                     project_folder_id: None,
                     title: "Chat".into(),
                     head_leaf_seq: ThreadEntrySeq::new(u64::from((seq - 1).min(6))).unwrap(),
@@ -131,12 +160,13 @@ mod tests {
             ))
             .encode()
             .unwrap();
-            let parent = (seq > 1).then(|| format!("legacyRev00{}", seq - 1));
+            let parent =
+                (seq > 1).then(|| format!("rev_0000000000000000000000000000000{}", seq - 1));
             db.execute(
                 "INSERT INTO revisions
                    (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
                     parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-                 VALUES ('legacySpace1',zeroblob(16),'legacyRev00'||?1,'thread','legacyThread',?1,?1,?2,?3,'legacyActor1',0,0)",
+                 VALUES ('sp_00000000000000000000000000000001',zeroblob(16),'rev_0000000000000000000000000000000'||?1,'thread','thr_00000000000000000000000000000001',?1,?1,?2,?3,'principal_00000000000000000000000000000001',0,0)",
                 params![seq, parent, metadata],
             ).unwrap();
         }
@@ -148,7 +178,7 @@ mod tests {
              INSERT INTO change_log
              SELECT space_id,space_seq,history_incarnation,'c'||space_seq,space_seq,space_seq,
                     'thread',entity_key,CASE space_seq WHEN 1 THEN 'create' WHEN 8 THEN 'redact'
-                         ELSE 'edit' END,rev_id,'active',NULL,NULL,0 FROM revisions;",
+                         ELSE 'edit' END,rev_id,'active',NULL,NULL,0,0 FROM revisions;",
         )
         .unwrap();
         db
@@ -166,16 +196,11 @@ mod tests {
         };
         check(true, "inherited, redacted and reset anchors");
         let mut encrypted_scope = BranchEgressScope::default();
-        encrypted_scope
-            .notes
-            .insert(notarium_core::ports::NoteEgressWitness {
-                reference: notarium_core::model::NoteRef {
-                    space_id: SpaceId::parse("legacySpace1").unwrap(),
-                    note_id: notarium_core::ids::NoteId::parse("legacyNote01").unwrap(),
-                },
-                class: notarium_core::classes::DocClass::EncryptedNote,
-                project: None,
-            });
+        encrypted_scope.insert_class_scope(ClassEgressScope {
+            space_id: SpaceId::parse("sp_00000000000000000000000000000001").unwrap(),
+            project: None,
+            class: notarium_core::classes::DocClass::EncryptedNote,
+        });
         let encrypted_sql = format!(
             "branch_egress_json='{}' WHERE entry_seq=3",
             serde_json::to_string(&encrypted_scope).unwrap()
@@ -184,7 +209,11 @@ mod tests {
             "branch_egress_json='{}' WHERE entry_seq=4",
             serde_json::to_string(&BranchEgressScope::default())
                 .unwrap()
-                .replacen(r#""space_metadata":[]"#, r#""space_metadata":["bad"]"#, 1)
+                .replacen(
+                    r#""folder_scopes":[]"#,
+                    r#""folder_scopes":[{"space_id":"bad","project":null}]"#,
+                    1
+                )
         );
         for change in [
             "branch_egress_json='{' WHERE entry_seq=3",
@@ -227,13 +256,17 @@ mod tests {
         check(false, "missing required fields in BranchEgressScope");
         let mut scope = BranchEgressScope::default();
         for i in 1..MAX_PROVIDER_SOURCE_SPACES {
-            scope
-                .space_metadata
-                .insert(SpaceId::from_bytes([i as u8; 16]));
+            scope.insert_folder_scope(FolderEgressScope {
+                space_id: SpaceId::from_bytes([i as u8; 16]),
+                project: None,
+            });
         }
         replace(&serde_json::to_string(&scope).unwrap());
         check(true, "historical sources need no live records");
-        scope.space_metadata.insert(SpaceId::from_bytes([0; 16]));
+        scope.insert_folder_scope(FolderEgressScope {
+            space_id: SpaceId::from_bytes([0; 16]),
+            project: None,
+        });
         replace(&serde_json::to_string(&scope).unwrap());
         check(false, "source limit includes the chat Space");
         db.execute(
@@ -267,9 +300,23 @@ mod tests {
                 );
             };
             check(kind == ChatThreadKind::KeeperLog, "direct reset");
+            let mut inherited_meta = BranchEgressScope {
+                system_ability: true,
+                ..Default::default()
+            };
+            inherited_meta.insert_folder_scope(FolderEgressScope {
+                space_id: SpaceId::parse("sp_00000000000000000000000000000001").unwrap(),
+                project: None,
+            });
+            let inherited_meta_json = serde_json::to_string(&inherited_meta).unwrap();
             db.execute(
                 "UPDATE chat_entries SET egress_anchor_seq=1 WHERE entry_seq=2",
                 [],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE chat_entries SET branch_egress_json=?1 WHERE entry_seq=3",
+                [&inherited_meta_json],
             )
             .unwrap();
             check(kind == ChatThreadKind::Personal, "direct inheritance");
@@ -277,8 +324,8 @@ mod tests {
                 "UPDATE change_commands SET command_kind='consume_chat_input' WHERE first_seq=3;
                  UPDATE chat_entries SET kind='human',human_origin=1 WHERE entry_seq=2;
                  INSERT INTO chat_pending_inputs VALUES
-                   ('legacySpace1','legacyThread','legacyInput1',1,'legacyActor1','',NULL,1,
-                    'legacyRun001',0,'consumed',2,2,NULL);",
+                   ('sp_00000000000000000000000000000001','thr_00000000000000000000000000000001','pending_00000000000000000000000000000001',1,'principal_00000000000000000000000000000001','',NULL,1,
+                    'run_00000000000000000000000000000001',0,'consumed',2,2,NULL);",
             )
             .unwrap();
             check(true, "handoff across runs");
@@ -296,5 +343,112 @@ mod tests {
             .unwrap();
             check(false, "handoff cannot introduce a new scope");
         }
+    }
+
+    #[test]
+    fn sqlite_and_spool_reject_human_origin_anchors_and_non_monotonic_scopes() {
+        let db = chat_log(ChatThreadKind::Personal);
+        let cancellation = Cancellation::default();
+        // Make Personal thread valid first: entry 2 inherits entry 1's sys_scope,
+        // entries 3 and 4 carry supersets of sys_scope.
+        let mut superset_meta = BranchEgressScope {
+            system_ability: true,
+            ..Default::default()
+        };
+        superset_meta.insert_folder_scope(FolderEgressScope {
+            space_id: SpaceId::parse("sp_00000000000000000000000000000001").unwrap(),
+            project: None,
+        });
+        let superset_json = serde_json::to_string(&superset_meta).unwrap();
+        let mut dropped_sys = BranchEgressScope::default();
+        dropped_sys.insert_class_scope(ClassEgressScope {
+            space_id: SpaceId::parse("sp_00000000000000000000000000000001").unwrap(),
+            project: None,
+            class: notarium_core::classes::DocClass::UserDoc,
+        });
+        let dropped_json = serde_json::to_string(&dropped_sys).unwrap();
+        db.execute(
+            "UPDATE chat_entries SET egress_anchor_seq=1 WHERE entry_seq=2",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_entries SET branch_egress_json=?1 WHERE entry_seq=3",
+            [&superset_json],
+        )
+        .unwrap();
+
+        let check = |valid, case: &str| {
+            let local = check_sqlite_chat_entries(&db, &cancellation);
+            assert_eq!(local.is_ok(), valid, "SQLite {case}: {local:?}");
+            let spool = check_chat_spool(&db, &cancellation);
+            assert_eq!(spool.is_ok(), valid, "PostgreSQL {case}: {spool:?}");
+        };
+        check(true, "monotonic personal branch with superset own anchor");
+
+        // 1. Tampering `human_origin = 1` on a redacted entry carrying `branch_egress_json`
+        //    must fail closed in both SQLite and PG spool.
+        db.execute_batch("SAVEPOINT sp_human").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET human_origin=1 WHERE entry_seq=3",
+            [],
+        )
+        .unwrap();
+        check(false, "redacted anchor with human_origin=1");
+        db.execute_batch("ROLLBACK TO sp_human; RELEASE sp_human")
+            .unwrap();
+
+        // 2. Child own anchor dropping parent's `system_ability` (indirectly inherited
+        //    through entry 2 -> anchor 1) must fail closed in both SQLite and PG spool.
+        db.execute_batch("SAVEPOINT sp_drop_indirect").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET branch_egress_json=?1 WHERE entry_seq=3",
+            [&dropped_json],
+        )
+        .unwrap();
+        check(
+            false,
+            "child anchor dropping indirectly inherited parent scope",
+        );
+        db.execute_batch("ROLLBACK TO sp_drop_indirect; RELEASE sp_drop_indirect")
+            .unwrap();
+
+        // 3. Child own anchor at entry 5 dropping direct parent anchor 3's `space_metadata`
+        //    must fail closed in both SQLite and PG spool.
+        db.execute_batch("SAVEPOINT sp_drop_direct").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            [&dropped_json],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
+            [],
+        )
+        .unwrap();
+        check(false, "child anchor dropping direct parent scope");
+        db.execute_batch("ROLLBACK TO sp_drop_direct; RELEASE sp_drop_direct")
+            .unwrap();
+
+        // 4. Positive control: child own anchor at entry 5 extending parent anchor 3
+        //    with `class_scopes` succeeds in both SQLite and PG spool.
+        let mut extended = superset_meta.clone();
+        extended.insert_class_scope(ClassEgressScope {
+            space_id: SpaceId::parse("sp_00000000000000000000000000000001").unwrap(),
+            project: None,
+            class: notarium_core::classes::DocClass::UserDoc,
+        });
+        let extended_json = serde_json::to_string(&extended).unwrap();
+        db.execute(
+            "UPDATE chat_entries SET branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            [&extended_json],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
+            [],
+        )
+        .unwrap();
+        check(true, "monotonic extension of direct parent scope");
     }
 }

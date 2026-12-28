@@ -37,6 +37,47 @@ Space-wide reader browse nested projects together while a
 [project grant](core-contracts.md#project-selection-and-authority) restricts
 reads and writes to one project.
 
+## Trust and verification boundaries
+
+Verification belongs at untrusted ingress, write-path constraints, and archive
+or filesystem boundaries — not in redundant cross-table runtime re-audits of
+live ACID databases written by this server.
+
+| Boundary | Trust level | Mandatory runtime verification | Out of scope at runtime |
+| --- | --- | --- | --- |
+| External inputs (HTTP, MCP arguments, WebSocket frames, CLI, OAuth/OIDC tokens, cursors) | Untrusted | Closed DTO parsing (`deny_unknown_fields`), strict native v1 ID parsing at type boundaries, size/depth/rate limits, live authn/authz (`EngineAuthContext`), `HistoryIncarnation`, `CommandIdentity` fingerprints. | Downstream re-checking of type-level ID formats after deserialization. |
+| External provider wire (LLM and embedding HTTP responses, tool calls) | Untrusted | SSRF/IP guards, `rustls`, response bounds and timeouts, `CancellationRegistry` abort, output sanitization, strict `ProviderToolCall` parsing. | — |
+| Archives, ZIP import, restore, `fsck`, external Vault filesystem | Untrusted | Full structural, relational, hash, symlink, portable-namespace, `folder_effects`, and monotonic `branch_egress_json` containment (`child.covers(parent)` and `human_origin = 0`) verification in `notarium-jobs/src/db_integrity` (SQLite and PostgreSQL), `notarium-control/src/store/import.rs`, and `notarium-vault/src/filesystem/**`. | Weakening archive, restore, or filesystem checks. |
+| PostgreSQL `LISTEN/NOTIFY` | Semi-trusted (lossy signal) | Frame validation, deduplication, fallback polling, fail-closed `mark_authority_lost` on malformed frames. | Relying on delivery without durable outbox state. |
+| Live ACID databases (`canonical.sqlite`, `control.sqlite`, PostgreSQL) | Trusted ACID state | Only dynamically changing facts: live authz, membership, roles, provider consent, `AuthorityGuard`, live lifecycle/purge fences/redactions, `BranchTaint`, `command_hash` match (`IdempotencyKeyReused`), `HistoryIncarnation`/`LeaseEpoch`, and legitimate crash-recovery states (`pending_purges`, `control_operations`, undelivered `revocation_events`). | Runtime cross-table SQL re-audits defending against manual out-of-band `SQL UPDATE` on live internal tables (`command_receipts`, `chat_entries`, `control_commands`, `mcp_dedup`). Those invariants belong to write-path constraints, restore, and `fsck`. |
+
+### Provider disclosure scope and lifecycle rules
+
+Chat and Keeper branches accumulate a monotonic 4-field `BranchEgressScope`:
+coarse `(space, project_or_wide, class)` entries (`class_scopes`), coarse
+`(space, project_or_wide)` structural entries (`folder_scopes`), exact
+`disclosed_notes` (`NoteRef`s whose body, diff, snippet, or ability content was
+disclosed), and `system_ability`. Directory and view metadata listings
+(`list_notes`, `query_view`) are tracked coarsely via `class_scopes` and
+`folder_scopes`; exact `disclosed_notes` tracks content-bearing disclosures
+(`get_note`, `search`, `recall`, `preview_proposal`, prompt references, and
+ability reads).
+
+- Moving, renaming, trashing, or purging **unrelated** notes or folders never
+  invalidates a branch.
+- Moving a disclosed note from project `P1` to `P2` blocks dispatch under a
+  `project_only(P1)` provider (enforced via live `ResolvedDisclosedNote` facts
+  on `ProviderEgressLease`) and remains allowed under an authorized Space-wide
+  provider.
+- Trashing or purging a disclosed note or a referenced project blocks provider
+  egress (`Active` lifecycle required); restoring it to `Active` allows dispatch
+  again. Archiving a project changes discovery only and keeps egress allowed.
+- Keepers never record `DocClass::Skill` in `class_scopes`; every disclosed
+  ability is pinned by exact `NoteRef` in `disclosed_notes` (or
+  `system_ability`).
+- Exceeding `BranchEgressScope` bounds fails closed with `BudgetExceeded`
+  instead of silently widening scope to Space-wide.
+
 ## Internal dependency allowlist
 
 Every name except `fitness-gates` has the prefix `notarium-`. Allowed edges are

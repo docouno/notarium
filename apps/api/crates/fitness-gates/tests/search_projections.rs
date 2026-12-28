@@ -610,7 +610,11 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         )
         .await
         .unwrap();
-    let mut after_move_query = query(&space.scope, moved.receipt.seq(), "movedprojectiontoken");
+    let mut after_move_query = query(
+        &space.scope,
+        moved.receipt().expect("folder move must commit").seq(),
+        "movedprojectiontoken",
+    );
     after_move_query.folder = Some(dest_project.clone());
     assert_eq!(
         ids(&search

@@ -361,7 +361,13 @@ async fn chat_projects(
             .unwrap();
         assert_eq!(result.structured_content["path"], path);
         assert_eq!(
-            result.egress.space_metadata.contains(&ctx.scope().space_id),
+            result
+                .egress
+                .folder_scopes
+                .contains(&notarium_core::ports::FolderEgressScope {
+                    space_id: ctx.scope().space_id.clone(),
+                    project: None,
+                }),
             project.is_none()
         );
     }
@@ -672,10 +678,28 @@ impl ProjectChat<'_> {
                 .await
                 .unwrap();
             let egress = saved[0].content.egress_scope().unwrap();
-            assert!(egress.notes.iter().any(|witness| {
-                witness.reference.note_id == *loose && witness.matches_project(to)
-            }));
-            assert!(egress.space_metadata.is_empty());
+            assert!(
+                egress
+                    .disclosed_notes
+                    .contains(&notarium_core::model::NoteRef {
+                        space_id: to.space_id.clone(),
+                        note_id: loose.clone(),
+                    })
+            );
+            assert!(
+                egress
+                    .class_scopes
+                    .iter()
+                    .any(|scope| scope.matches_project(to) && scope.class == DocClass::UserDoc)
+            );
+            assert!(
+                !egress
+                    .folder_scopes
+                    .contains(&notarium_core::ports::FolderEgressScope {
+                        space_id: to.space_id.clone(),
+                        project: None,
+                    })
+            );
         }
     }
 

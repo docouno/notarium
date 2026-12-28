@@ -194,7 +194,10 @@ async fn canonical_folder_case_rename_publishes_notes_individually() {
         )
         .await
         .unwrap();
-    let state = ready(&mut status, |state| state.cursor >= committed.receipt.seq()).await;
+    let state = ready(&mut status, |state| {
+        state.cursor >= committed.receipt().unwrap().seq()
+    })
+    .await;
     assert!(state.conflicts.is_empty(), "{state:?}");
     assert!(!first.exists() && !second.exists());
     assert_observed(&fixture, &one, "Inbox/one.md").await;
@@ -2127,7 +2130,7 @@ async fn convergent_offline_ancestor_rename_without_note_revision_change_converg
     let settled = tokio::time::timeout(
         Duration::from_secs(10),
         ready(&mut status, |state| {
-            state.cursor >= renamed.receipt.seq()
+            state.cursor >= renamed.receipt().unwrap().seq()
                 && disk_id(&fixture.root.join("archive/team/guide.md")) == Some(note.clone())
         }),
     )
@@ -2329,7 +2332,7 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
             Mutation {
                 identity: identity(&fixture.scope, 218),
                 preconditions: Preconditions {
-                    revision: Some(docs_moved.value.revision),
+                    revision: Some(docs_moved.into_value().revision),
                     ..Default::default()
                 },
                 input: notarium_core::ports::RenameFolder {

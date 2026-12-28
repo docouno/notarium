@@ -148,11 +148,12 @@ async fn live_edits_reach_the_warm_epoch_while_a_failed_note_waits() {
 
     let write_edits = async |disk: &mut Disk, publisher: &mut Publisher<'_>, specs| {
         let cut = write(specs).await;
-        assert!(
-            !catch_up(&cx, disk, &lexical, publisher, cut, None, false)
+        assert!(matches!(
+            catch_up(&cx, disk, &lexical, publisher, cut, None, false)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            CatchUpOutcome::CaughtUp
+        ));
         assert_eq!(disk.sweep, FullSweep::Idle);
     };
     write_edits(
@@ -387,6 +388,7 @@ async fn idle_space_releases_embedder_and_reopens_checkpointed_wal_after_evictio
             tantivy_commit: 1,
             active_index_dir: crate::layout::index_name(1),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: Some(ResolvedEmbeddingTarget {
                 model: profile,
@@ -399,6 +401,7 @@ async fn idle_space_releases_embedder_and_reopens_checkpointed_wal_after_evictio
             embeddings_pending: false,
         },
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: PathBuf::new(),
         lexical_idle_retired: true,
         epoch: Some(epoch),
@@ -813,6 +816,7 @@ async fn lexical_checkpoint_is_available_while_the_native_model_is_loading() {
         tantivy_commit: lexical.commit_id().unwrap(),
         active_index_dir: crate::layout::index_name(1),
         tokenizer_version: TOKENIZER_VERSION,
+        folder_dict_len: 0,
         remote_admission: None,
         active_model: Some(target.clone()),
         vector_seq: Some(base),
@@ -1058,8 +1062,8 @@ async fn deferred_edits_replay_after_restart_before_admitting_the_checkpoint() {
         )
         .await
         .unwrap();
-    assert!(
-        !catch_up(
+    assert!(matches!(
+        catch_up(
             &cx,
             &mut disk,
             &lexical,
@@ -1069,8 +1073,9 @@ async fn deferred_edits_replay_after_restart_before_admitting_the_checkpoint() {
             false
         )
         .await
-        .unwrap()
-    );
+        .unwrap(),
+        CatchUpOutcome::CaughtUp
+    ));
     let state = handle.published.load_full().unwrap();
     assert_eq!(state.seq, edited.last_seq);
     assert!(state.vectors.is_none() && state.embedder_unavailable && !state.reopening_vectors);
@@ -1114,8 +1119,8 @@ async fn deferred_edits_replay_after_restart_before_admitting_the_checkpoint() {
         .await
         .unwrap();
     let mut dirty = BgDirty::default();
-    assert!(
-        !catch_up(
+    assert!(matches!(
+        catch_up(
             &cx,
             &mut disk,
             &lexical,
@@ -1125,8 +1130,9 @@ async fn deferred_edits_replay_after_restart_before_admitting_the_checkpoint() {
             true
         )
         .await
-        .unwrap()
-    );
+        .unwrap(),
+        CatchUpOutcome::CaughtUp
+    ));
     assert!(handle.published.load_full().unwrap().vectors.is_none());
     let mut disk = Some(disk);
     handle_bg_done(
@@ -1235,6 +1241,7 @@ fn scheduled_reopen_signals_until_retry_backoff() {
             tantivy_commit: lexical.commit_id().unwrap(),
             active_index_dir: crate::layout::index_name(1),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: Some(ResolvedEmbeddingTarget {
                 model: ModelProfileId::from_bytes([0xa2; 16]),
@@ -1247,6 +1254,7 @@ fn scheduled_reopen_signals_until_retry_backoff() {
             embeddings_pending: true,
         },
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: lexical.path().to_path_buf(),
         lexical_idle_retired: false,
         epoch: None,
@@ -1451,6 +1459,7 @@ async fn full_sweep_completion_preserves_resweep_when_remote_folders_changed() {
             tantivy_commit: lexical.commit_id().unwrap(),
             active_index_dir: crate::layout::index_name(1),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: Some(ResolvedEmbeddingTarget {
                 model: profile,
@@ -1470,6 +1479,7 @@ async fn full_sweep_completion_preserves_resweep_when_remote_folders_changed() {
             embeddings_pending: true,
         },
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: lexical.path().to_path_buf(),
         lexical_idle_retired: false,
         epoch: Some(epoch),
@@ -1536,7 +1546,10 @@ async fn full_sweep_completion_preserves_resweep_when_remote_folders_changed() {
     ] {
         let mut dirty = BgDirty::default();
         if moved {
-            dirty.folders.insert(FolderId::from_bytes([0xb5; 16]));
+            dirty
+                .dirty_ancestor_folders
+                .insert(FolderId::from_bytes([0xb5; 16]));
+            dirty.needs_remote_sweep = true;
         }
         handle_bg_done(
             &cx,
@@ -2322,6 +2335,7 @@ async fn failed_embedder_load_respects_retry_backoff_without_busy_spin() {
         tantivy_commit: lexical.commit_id().unwrap(),
         active_index_dir: crate::layout::index_name(1),
         tokenizer_version: TOKENIZER_VERSION,
+        folder_dict_len: 0,
         remote_admission: None,
         active_model: Some(target.clone()),
         vector_seq: Some(seq),
@@ -2338,6 +2352,7 @@ async fn failed_embedder_load_respects_retry_backoff_without_busy_spin() {
         layout,
         manifest,
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: lexical.path().to_path_buf(),
         lexical_idle_retired: false,
         epoch: Some(epoch),
@@ -2465,7 +2480,10 @@ async fn folder_changes_preserve_the_remote_sweep_cursor_and_only_repeat_on_reas
     use notarium_core::{
         ids::{InstallationId, ProviderResourceId, RevisionId},
         model::Lifecycle,
-        ports::{Change, ChangeKind, CommandSeqRange, EntityId, ProviderRuntimeEpochs},
+        ports::{
+            Change, ChangeKind, CommandSeqRange, EntityId, FolderChangeEffects,
+            ProviderRuntimeEpochs,
+        },
         receipt::MutationEffect,
     };
 
@@ -2501,6 +2519,7 @@ async fn folder_changes_preserve_the_remote_sweep_cursor_and_only_repeat_on_reas
             tantivy_commit: lexical.commit_id().unwrap(),
             active_index_dir: crate::layout::index_name(1),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: Some(ResolvedEmbeddingTarget {
                 model: ModelProfileId::from_bytes([0xf9; 16]),
@@ -2520,6 +2539,7 @@ async fn folder_changes_preserve_the_remote_sweep_cursor_and_only_repeat_on_reas
             embeddings_pending: true,
         },
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: lexical.path().to_path_buf(),
         lexical_idle_retired: false,
         epoch: None,
@@ -2538,12 +2558,58 @@ async fn folder_changes_preserve_the_remote_sweep_cursor_and_only_repeat_on_reas
     };
     let mut publisher = Publisher { handle: &handle };
 
-    for (id, kind, project_boundary_changed, repeat) in [
-        (2, ChangeKind::Edit, false, false),
-        (3, ChangeKind::Rename, false, false),
-        (4, ChangeKind::Edit, true, true),
-        (5, ChangeKind::Move, false, true),
-        (6, ChangeKind::Restore, false, true),
+    for (id, kind, folder_effects, repeat) in [
+        (2, ChangeKind::Edit, FolderChangeEffects::none(), false),
+        (
+            3,
+            ChangeKind::Rename,
+            FolderChangeEffects {
+                physical_path_changed: true,
+                project_boundary_changed: false,
+                project_metadata_changed: false,
+            },
+            false,
+        ),
+        (
+            4,
+            ChangeKind::Edit,
+            FolderChangeEffects {
+                physical_path_changed: false,
+                project_boundary_changed: true,
+                project_metadata_changed: false,
+            },
+            true,
+        ),
+        (
+            5,
+            ChangeKind::Move,
+            FolderChangeEffects {
+                physical_path_changed: true,
+                project_boundary_changed: false,
+                project_metadata_changed: false,
+            },
+            false,
+        ),
+        (
+            6,
+            ChangeKind::Move,
+            FolderChangeEffects {
+                physical_path_changed: true,
+                project_boundary_changed: true,
+                project_metadata_changed: false,
+            },
+            true,
+        ),
+        (
+            7,
+            ChangeKind::Restore,
+            FolderChangeEffects {
+                physical_path_changed: true,
+                project_boundary_changed: false,
+                project_metadata_changed: false,
+            },
+            true,
+        ),
     ] {
         let after = NoteId::from_bytes([id; 16]);
         disk.sweep.finish_page(Some(after.clone()));
@@ -2568,7 +2634,7 @@ async fn folder_changes_preserve_the_remote_sweep_cursor_and_only_repeat_on_reas
                 lifecycle: Lifecycle::Active,
                 class: None,
                 effect: MutationEffect::NoRelevantEffect,
-                project_boundary_changed,
+                folder_effects,
             }],
             false,
         )
@@ -3052,6 +3118,7 @@ async fn reconcile_reopening_clears_stale_flag_when_non_reopening_bg_task_spawns
             tantivy_commit: lexical.commit_id().unwrap(),
             active_index_dir: crate::layout::index_name(1),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: Some(ResolvedEmbeddingTarget {
                 model: profile,
@@ -3064,6 +3131,7 @@ async fn reconcile_reopening_clears_stale_flag_when_non_reopening_bg_task_spawns
             embeddings_pending: false,
         },
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: lexical.path().to_path_buf(),
         lexical_idle_retired: false,
         epoch: Some(epoch),
@@ -3149,6 +3217,7 @@ fn disabled_vector_mode_never_schedules_maintenance_wake_on_pending_manifest() {
             tantivy_commit: lexical.commit_id().unwrap(),
             active_index_dir: crate::layout::index_name(1),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: Some(ResolvedEmbeddingTarget {
                 model: ModelProfileId::from_bytes([0xf3; 16]),
@@ -3161,6 +3230,7 @@ fn disabled_vector_mode_never_schedules_maintenance_wake_on_pending_manifest() {
             embeddings_pending: true,
         },
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: lexical.path().to_path_buf(),
         lexical_idle_retired: false,
         epoch: None,
@@ -3350,6 +3420,7 @@ async fn space_handle_idle_eviction_respects_pins_extra_refs_and_replace_if_live
             tantivy_commit: lexical.commit_id().unwrap(),
             active_index_dir: crate::layout::index_name(1),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: None,
             vector_seq: None,
@@ -3357,6 +3428,7 @@ async fn space_handle_idle_eviction_respects_pins_extra_refs_and_replace_if_live
             embeddings_pending: false,
         },
         folders: Arc::new(FolderDictionary::default()),
+        persisted_folder_count: 0,
         lexical_path: lexical.path().to_path_buf(),
         lexical_idle_retired: false,
         epoch: None,
@@ -3422,5 +3494,541 @@ async fn space_handle_idle_eviction_respects_pins_extra_refs_and_replace_if_live
     handle.drain_published().await;
 
     drop(disk);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn open_disk_accepts_longer_append_only_folder_dictionary_and_rejects_truncated() {
+    use crate::{SearchDependencies, SearchEngine, config::SearchConfig};
+    use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::SpaceKind,
+        ids::{InstallationId, LeaseEpoch, PrincipalId},
+    };
+
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).unwrap();
+    let path =
+        std::env::temp_dir().join(format!("search-folder-dict-len-{}", hex::encode(entropy)));
+    std::fs::create_dir(&path).unwrap();
+    let root = DataRoot::new(&path);
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes([0xd1; 16]),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes([0xd2; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xd3; 16]),
+            root_folder_id: FolderId::from_bytes([0xd4; 16]),
+            slug: "folder-dict-len".into(),
+            kind: SpaceKind::Personal,
+            owner: PrincipalId::from_bytes([0xd5; 16]),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space.scope.clone();
+    let layout = Arc::new(SearchLayout::open(&root, scope.clone()).unwrap());
+    let lexical =
+        Arc::new(LexicalIndex::create(&layout.create_index_generation(1).unwrap()).unwrap());
+    let commit_id = lexical.commit_id().unwrap();
+    drop(lexical);
+
+    // 1. Dictionary with 2 persisted folders and manifest expecting 1 (crash
+    //    between `save_new_folders` and `publish_manifest`) MUST open cleanly.
+    let mut dict = FolderDictionary::default();
+    dict.insert(space.root_folder_id.clone()).unwrap();
+    dict.insert(FolderId::from_bytes([0xd6; 16])).unwrap();
+    layout.persist_folder_dictionary(&dict).unwrap();
+    let manifest_shorter = SearchManifest {
+        scope: scope.clone(),
+        tantivy_seq: SpaceSeq::ZERO,
+        tantivy_commit: commit_id,
+        active_index_dir: crate::layout::index_name(1),
+        tokenizer_version: TOKENIZER_VERSION,
+        folder_dict_len: 1,
+        remote_admission: None,
+        active_model: None,
+        vector_seq: None,
+        vector_replay_after: None,
+        embeddings_pending: false,
+    };
+    layout.publish_search(&manifest_shorter).unwrap();
+
+    let engine = SearchEngine::start(
+        SearchConfig::new(root.clone(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), Arc::new(UnusedStructural)),
+    );
+    let handle = Arc::new(SpaceHandle::new());
+    let cx = Context {
+        services: &engine.services,
+        handle: &handle,
+    };
+    let mut publisher = Publisher { handle: &handle };
+    let (opened_disk, opened_lexical) =
+        open_disk(&cx, &mut publisher, layout.clone(), SpaceSeq::ZERO)
+            .await
+            .unwrap()
+            .expect("append-only longer folder dictionary must open cleanly");
+    assert_eq!(opened_disk.folders.len(), 2);
+    assert_eq!(opened_disk.persisted_folder_count, 2);
+    assert_eq!(opened_disk.manifest.folder_dict_len, 2);
+    drop(opened_lexical);
+    drop(opened_disk);
+
+    // 2. Manifest expecting 5 folders when dictionary only has 2 MUST fail
+    //    checkpoint validation and trigger rebuild (Ok(None)).
+    let manifest_longer = SearchManifest {
+        folder_dict_len: 5,
+        ..manifest_shorter
+    };
+    layout.publish_search(&manifest_longer).unwrap();
+    let rejected = open_disk(&cx, &mut publisher, layout.clone(), SpaceSeq::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        rejected.is_none(),
+        "truncated folder dictionary shorter than manifest.folder_dict_len must not open"
+    );
+
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn seed_notes_preserves_page_limit_on_empty_page_and_recovers_after_budget_truncation() {
+    use crate::{
+        SearchDependencies, SearchEngine,
+        config::SearchConfig,
+        ports::{
+            SearchCarrierReadPort, SearchDocumentTarget, SearchIndexedNote, SearchNotesSeedPage,
+            SearchOverlayNote,
+        },
+    };
+    use notarium_canonical::{CanonicalConfig, CanonicalRuntime};
+    use notarium_core::{
+        classes::ClassifiedDocument,
+        ids::{ChatThreadId, InstallationId, RevisionId, ThreadEntrySeq},
+        ports::{CallBudget, PageLimit, ServiceAuthority},
+    };
+    use std::sync::Mutex as StdMutex;
+
+    struct ScriptedSeedCarriers {
+        recorded_limits: StdMutex<Vec<u16>>,
+        step: StdMutex<usize>,
+        scope: HistoryScope,
+        cutoff: SpaceSeq,
+    }
+
+    impl SearchCarrierReadPort for ScriptedSeedCarriers {
+        fn read_searchable_notes_seed_page(
+            &self,
+            _authority: ServiceAuthority,
+            _budget: CallBudget,
+            _scope: HistoryScope,
+            _cutoff: Option<SpaceSeq>,
+            _after_note: Option<NoteId>,
+            limit: PageLimit,
+        ) -> PortFuture<'_, SearchNotesSeedPage> {
+            self.recorded_limits.lock().unwrap().push(limit.get());
+            let mut step = self.step.lock().unwrap();
+            let idx = *step;
+            *step += 1;
+            let page = match idx {
+                // Page 0: empty filtered notes (e.g. all trashed/encrypted), not budget-truncated.
+                0 => SearchNotesSeedPage {
+                    cutoff: ChangeCursor {
+                        scope: self.scope.clone(),
+                        after: self.cutoff,
+                    },
+                    notes: Vec::new(),
+                    next_after: Some(NoteId::from_bytes([1; 16])),
+                    examined_keys: 100,
+                    truncated_by_budget: false,
+                },
+                // Page 1: byte-budget truncated after 3 keys -> must shrink page_limit to 3.
+                1 => SearchNotesSeedPage {
+                    cutoff: ChangeCursor {
+                        scope: self.scope.clone(),
+                        after: self.cutoff,
+                    },
+                    notes: Vec::new(),
+                    next_after: Some(NoteId::from_bytes([2; 16])),
+                    examined_keys: 3,
+                    truncated_by_budget: true,
+                },
+                // Page 2: normal non-truncated page -> must double page_limit to 6.
+                2 => SearchNotesSeedPage {
+                    cutoff: ChangeCursor {
+                        scope: self.scope.clone(),
+                        after: self.cutoff,
+                    },
+                    notes: Vec::new(),
+                    next_after: Some(NoteId::from_bytes([3; 16])),
+                    examined_keys: 3,
+                    truncated_by_budget: false,
+                },
+                // Page 3: final page.
+                _ => SearchNotesSeedPage {
+                    cutoff: ChangeCursor {
+                        scope: self.scope.clone(),
+                        after: self.cutoff,
+                    },
+                    notes: Vec::new(),
+                    next_after: None,
+                    examined_keys: 2,
+                    truncated_by_budget: false,
+                },
+            };
+            Box::pin(async move { Ok(page) })
+        }
+
+        fn read_note_documents_at_cutoff(
+            &self,
+            _: ServiceAuthority,
+            _: CallBudget,
+            _: HistoryScope,
+            _: SpaceSeq,
+            _: Vec<NoteId>,
+        ) -> PortFuture<'_, Vec<(NoteId, Option<SearchIndexedNote>)>> {
+            unimplemented!()
+        }
+        fn read_note_revisions_for_overlay(
+            &self,
+            _: ServiceAuthority,
+            _: SpaceContext,
+            _: SpaceSeq,
+            _: Vec<(NoteId, RevisionId)>,
+            _: u64,
+        ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>> {
+            unimplemented!()
+        }
+        fn read_authorized_documents_for_search_bounded(
+            &self,
+            _: SpaceContext,
+            _: Vec<SearchDocumentTarget>,
+            _: u64,
+        ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
+            unimplemented!()
+        }
+        fn visible_chat_hit_keys<'a>(
+            &'a self,
+            _: &'a SpaceContext,
+            _: &'a [(ChatThreadId, ThreadEntrySeq)],
+            _: Option<&'a FolderId>,
+        ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>> {
+            unimplemented!()
+        }
+        fn prepare_search_chat_hits<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a SpaceContext,
+            _: &'a [(ChatThreadId, ThreadEntrySeq)],
+            _: PageLimit,
+        ) -> PortFuture<'a, notarium_canonical::chats::search::PreparedSearchChatHits> {
+            unimplemented!()
+        }
+    }
+
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).unwrap();
+    let path = std::env::temp_dir().join(format!("search-seed-limit-{}", hex::encode(entropy)));
+    std::fs::create_dir(&path).unwrap();
+    let root = DataRoot::new(&path);
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes([0xd7; 16]),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes([0xd8; 16]),
+        incarnation: HistoryIncarnation::from_bytes([0xd9; 16]),
+    };
+    let cutoff = ChangeCursor {
+        scope: scope.clone(),
+        after: SpaceSeq::new(5).unwrap(),
+    };
+    let carriers = Arc::new(ScriptedSeedCarriers {
+        recorded_limits: StdMutex::new(Vec::new()),
+        step: StdMutex::new(0),
+        scope: scope.clone(),
+        cutoff: cutoff.after,
+    });
+    let mut deps = SearchDependencies::new(Arc::new(store), Arc::new(UnusedStructural));
+    deps.carriers = carriers.clone();
+    let engine = SearchEngine::start(SearchConfig::new(root.clone(), VectorMode::Disabled), deps);
+    let layout = Arc::new(SearchLayout::open(&root, scope).unwrap());
+    let lexical =
+        Arc::new(LexicalIndex::create(&layout.create_index_generation(1).unwrap()).unwrap());
+    let handle = Arc::new(SpaceHandle::new());
+    let cx = Context {
+        services: &engine.services,
+        handle: &handle,
+    };
+    let mut folders = FolderDictionary::default();
+    let mut seed_lease = None;
+    build::seed_notes(
+        &cx,
+        &layout,
+        &lexical,
+        &mut folders,
+        &cutoff,
+        &mut seed_lease,
+    )
+    .await
+    .unwrap();
+    drop(seed_lease);
+    assert_eq!(
+        *carriers.recorded_limits.lock().unwrap(),
+        vec![100, 100, 3, 6],
+        "empty non-truncated page must keep limit=100; budget truncation must shrink to examined_keys and double back"
+    );
+
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_indivisible_deadline_exceeded_returns_retry_later_without_dropping_publisher() {
+    use crate::{
+        SearchDependencies, SearchEngine,
+        config::SearchConfig,
+        ports::{
+            SearchCarrierReadPort, SearchDocumentTarget, SearchIndexedNote, SearchNotesSeedPage,
+            SearchOverlayNote,
+        },
+    };
+    use notarium_canonical::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, changes::SyntheticNoteSpec,
+    };
+    use notarium_core::{
+        auth::SpaceKind,
+        classes::ClassifiedDocument,
+        ids::{ChatThreadId, InstallationId, LeaseEpoch, PrincipalId, RevisionId, ThreadEntrySeq},
+        model::Lifecycle,
+        ports::{CallBudget, PageLimit, ServiceAuthority},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    struct FailOnceNoteCarriers {
+        inner: Arc<notarium_canonical::CanonicalStore>,
+        fail_first: AtomicBool,
+    }
+
+    impl SearchCarrierReadPort for FailOnceNoteCarriers {
+        fn read_searchable_notes_seed_page(
+            &self,
+            authority: ServiceAuthority,
+            budget: CallBudget,
+            scope: HistoryScope,
+            cutoff: Option<SpaceSeq>,
+            after_note: Option<NoteId>,
+            limit: PageLimit,
+        ) -> PortFuture<'_, SearchNotesSeedPage> {
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                inner
+                    .read_searchable_notes_seed_page(
+                        &authority, budget, scope, cutoff, after_note, limit,
+                    )
+                    .await
+            })
+        }
+        fn read_note_documents_at_cutoff(
+            &self,
+            authority: ServiceAuthority,
+            budget: CallBudget,
+            scope: HistoryScope,
+            cutoff: SpaceSeq,
+            notes: Vec<NoteId>,
+        ) -> PortFuture<'_, Vec<(NoteId, Option<SearchIndexedNote>)>> {
+            if self.fail_first.swap(false, AtomicOrdering::SeqCst) {
+                return Box::pin(async {
+                    Err(notarium_canonical::codec::deadline_not_committed(
+                        "injected_indivisible_catch_up_deadline",
+                        "transient note read deadline",
+                    ))
+                });
+            }
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                inner
+                    .read_note_documents_at_cutoff(&authority, budget, scope, cutoff, notes)
+                    .await
+            })
+        }
+        fn read_note_revisions_for_overlay(
+            &self,
+            _: ServiceAuthority,
+            _: SpaceContext,
+            _: SpaceSeq,
+            _: Vec<(NoteId, RevisionId)>,
+            _: u64,
+        ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>> {
+            unimplemented!()
+        }
+        fn read_authorized_documents_for_search_bounded(
+            &self,
+            _: SpaceContext,
+            _: Vec<SearchDocumentTarget>,
+            _: u64,
+        ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
+            unimplemented!()
+        }
+        fn visible_chat_hit_keys<'a>(
+            &'a self,
+            _: &'a SpaceContext,
+            _: &'a [(ChatThreadId, ThreadEntrySeq)],
+            _: Option<&'a FolderId>,
+        ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>> {
+            unimplemented!()
+        }
+        fn prepare_search_chat_hits<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a SpaceContext,
+            _: &'a [(ChatThreadId, ThreadEntrySeq)],
+            _: PageLimit,
+        ) -> PortFuture<'a, notarium_canonical::chats::search::PreparedSearchChatHits> {
+            unimplemented!()
+        }
+    }
+
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).unwrap();
+    let path = std::env::temp_dir().join(format!("search-retry-later-{}", hex::encode(entropy)));
+    std::fs::create_dir(&path).unwrap();
+    let root = DataRoot::new(&path);
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes([0xda; 16]),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = PrincipalId::from_bytes([0xdb; 16]);
+    let lease = LeaseEpoch::new(1).unwrap();
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes([0xdc; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xdd; 16]),
+            root_folder_id: FolderId::from_bytes([0xde; 16]),
+            slug: "retry-later".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: lease,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space.scope.clone();
+    let carriers = Arc::new(FailOnceNoteCarriers {
+        inner: store.clone(),
+        fail_first: AtomicBool::new(true),
+    });
+    let mut deps = SearchDependencies::new(store.clone(), Arc::new(UnusedStructural));
+    deps.carriers = carriers;
+    let engine = SearchEngine::start(SearchConfig::new(root.clone(), VectorMode::Disabled), deps);
+    let layout = Arc::new(SearchLayout::open(&root, scope.clone()).unwrap());
+    let handle = Arc::new(SpaceHandle::new());
+    let cx = Context {
+        services: &engine.services,
+        handle: &handle,
+    };
+    let mut publisher = Publisher { handle: &handle };
+    let initial_cut = ChangeCursor {
+        scope: scope.clone(),
+        after: SpaceSeq::ZERO,
+    };
+    let (mut disk, lexical) = build::seed_lexical(&cx, layout.clone(), &initial_cut)
+        .await
+        .unwrap();
+    disk.publish_manifest().await.unwrap();
+    publisher.publish_with(&disk, &lexical, false);
+
+    // Commit one indivisible single-note batch at seq 1.
+    let (committed, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            lease,
+            &owner,
+            vec![SyntheticNoteSpec {
+                note_id: NoteId::from_bytes([0xdf; 16]),
+                parent_folder: None,
+                slug: "indivisible".into(),
+                title: "Indivisible".into(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: "# Indivisible\n\nBody.\n".into(),
+                fields: Default::default(),
+            }],
+        )
+        .await
+        .unwrap();
+    let target = ChangeCursor {
+        scope: scope.clone(),
+        after: committed.last_seq,
+    };
+
+    // First catch_up_to hits DeadlineExceeded on the indivisible batch: MUST return
+    // RetryLater (never NeedsScrub) and keep the previously published index online.
+    let first = catch_up_to(
+        &cx,
+        &mut disk,
+        &lexical,
+        &mut publisher,
+        target.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(first, CatchUpOutcome::RetryLater),
+        "indivisible DeadlineExceeded must return RetryLater, not NeedsScrub"
+    );
+    assert_eq!(disk.manifest.tantivy_seq, SpaceSeq::ZERO);
+    let live = handle
+        .published
+        .load_full()
+        .expect("publisher must remain online during RetryLater");
+    assert_eq!(live.seq, SpaceSeq::ZERO);
+    drop(live);
+
+    // Next retry succeeds cleanly without scrub.
+    let second = catch_up_to(
+        &cx,
+        &mut disk,
+        &lexical,
+        &mut publisher,
+        target,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(second, CatchUpOutcome::CaughtUp));
+    assert_eq!(disk.manifest.tantivy_seq, committed.last_seq);
+    assert_eq!(
+        handle.published.load_full().unwrap().seq,
+        committed.last_seq
+    );
+
+    publisher.replace(None);
+    handle.drain_published().await;
+    drop(lexical);
+    drop(disk);
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
     std::fs::remove_dir_all(path).unwrap();
 }

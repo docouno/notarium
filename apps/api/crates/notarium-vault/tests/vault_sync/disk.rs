@@ -933,28 +933,57 @@ async fn independent_disk_edit_does_not_rehash_blocked_purges_on_the_next_tick()
 async fn move_into_an_occupied_folder_name_is_a_local_recoverable_conflict() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 23).await;
-    let sibling = fixture.create("taken", 24).await;
+    let coexist = fixture.create("coexist", 25).await;
+    // Canonical AgentMemory note `taken` occupies the portable `taken.md` physical slot
+    // without materializing a file on disk, so a local `taken.md/` directory collides on
+    // all filesystems (while `coexist/` alongside `coexist.md` coexists cleanly).
+    let sibling = NoteId::from_bytes([24; 16]);
+    fixture
+        .store
+        .create_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 24),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: sibling.clone(),
+                    parent: None,
+                    slug: "taken".into(),
+                    class: DocClass::AgentMemory,
+                    carrier: "---\nclass: agent-memory\ntitle: Taken\n---\nbody\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
     let original = fixture.root.join("source.md");
-    let occupied = fixture.root.join("taken.md");
+    let coexist_file = fixture.root.join("coexist.md");
     let worker = fixture.start().await;
     ready(&mut worker.status(), |_| {
-        original.exists() && occupied.exists()
+        original.exists() && coexist_file.exists()
     })
     .await;
     worker.shutdown().await.unwrap();
 
-    let blocked = fixture.root.join("taken/source.md");
-    fs::create_dir(fixture.root.join("taken")).unwrap();
+    // Folder `coexist/` alongside note `coexist.md` is valid in the portable namespace;
+    // folder `taken.md/` alongside canonical note `taken` collides.
+    fs::create_dir(fixture.root.join("coexist")).unwrap();
+    let companion = fixture.root.join("coexist/inside.md");
+    fs::write(&companion, "# Companion\n").unwrap();
+    let blocked = fixture.root.join("taken.md/source.md");
+    fs::create_dir(fixture.root.join("taken.md")).unwrap();
     fs::rename(original, &blocked).unwrap();
     let worker = fixture.start().await;
     let mut status = worker.status();
     let collision = ready(&mut status, |state| {
-        conflict_at(state, "taken/source.md", ConflictReason::NameCollision)
+        conflict_at(state, "taken.md/source.md", ConflictReason::NameCollision)
+            && disk_id(&companion).is_some()
     })
     .await;
     assert_binding(&fixture, &note, "source.md").await;
     assert_eq!(disk_id(&blocked), Some(note.clone()));
-    assert_eq!(disk_id(&occupied), Some(sibling));
+    assert_eq!(disk_id(&coexist_file), Some(coexist));
     worker.shutdown().await.unwrap();
 
     fs::rename(blocked, fixture.root.join("free.md")).unwrap();
@@ -1117,14 +1146,34 @@ async fn check_headerless_move_after_invalid_save(invalid: &[u8]) {
     fixture.runtime.shutdown().await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headerless_move_keeps_its_identity_through_a_folder_name_collision() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 37).await;
-    let sibling = fixture.create("taken", 38).await;
-    fs::create_dir(fixture.root.join("taken")).unwrap();
-    let blocked = fixture.root.join("taken/source.md");
+    // Canonical AgentMemory note `taken` occupies the portable `taken.md` physical slot
+    // without creating a disk file, avoiding a local case-fold UnsafePath conflict.
+    let sibling = NoteId::from_bytes([38; 16]);
+    fixture
+        .store
+        .create_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 38),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: sibling.clone(),
+                    parent: None,
+                    slug: "taken".into(),
+                    class: DocClass::AgentMemory,
+                    carrier: "---\nclass: agent-memory\ntitle: Taken\n---\nbody\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fs::create_dir(fixture.root.join("taken.md")).unwrap();
+    let blocked = fixture.root.join("taken.md/source.md");
     let free = fixture.root.join("free.md");
     let worker = fixture.start().await;
     let mut status = worker.status();
@@ -1133,7 +1182,7 @@ async fn headerless_move_keeps_its_identity_through_a_folder_name_collision() {
     fs::rename(fixture.root.join("source.md"), &blocked).unwrap();
     fs::write(&blocked, "# Start\n\nInitial words.\n").unwrap();
     let collision = ready(&mut status, |state| {
-        conflict_at(state, "taken/source.md", ConflictReason::NameCollision)
+        conflict_at(state, "taken.md/source.md", ConflictReason::NameCollision)
     })
     .await;
     assert_eq!(disk_id(&blocked), None);
@@ -1147,7 +1196,6 @@ async fn headerless_move_keeps_its_identity_through_a_folder_name_collision() {
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert_eq!(disk_id(&free), Some(note.clone()));
     assert_binding(&fixture, &note, "free.md").await;
-    assert_binding(&fixture, &sibling, "taken.md").await;
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
@@ -2413,12 +2461,16 @@ async fn repair_invalid_note(move_offline: bool) {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
     let fixture = Fixture::open().await;
-    let sibling = fixture.create("taken", 46).await;
+    // Different case spelling (`Taken.md` removed offline, `taken.md/` created) lets
+    // Vault verify exact-path absence and Trash `Taken` instead of treating an exact-spelling
+    // directory replacement as `directory_in_place_of_note` UnsafePath.
+    let sibling = fixture.create("Taken", 46).await;
     let source = fixture.create("source", 47).await;
-    let occupied = fixture.root.join("taken.md");
+    let occupied = fixture.root.join("Taken.md");
     let original = fixture.root.join("source.md");
     let worker = fixture.start().await;
     let before = ready(&mut worker.status(), |_| {
@@ -2428,11 +2480,12 @@ async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
     .await;
     worker.shutdown().await.unwrap();
 
-    // Both destinations need the name released by Trash in this same inventory.
+    // Both destinations need the portable `taken.md` name released by Trash in this same inventory.
     fs::remove_file(&occupied).unwrap();
-    fs::create_dir(fixture.root.join("taken")).unwrap();
-    let moved = fixture.root.join("taken/source.md");
-    let added = fixture.root.join("taken/new.md");
+    let folder = fixture.root.join("taken.md");
+    fs::create_dir(&folder).unwrap();
+    let moved = folder.join("source.md");
+    let added = folder.join("new.md");
     fs::rename(&original, &moved).unwrap();
     fs::write(&added, "# New\n").unwrap();
 
@@ -2446,7 +2499,7 @@ async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
     )
     .await
     .expect("the released name must be retried without another disk event");
-    assert!(!occupied.exists() && !original.exists());
+    assert!(folder.is_dir() && !occupied.exists() && !original.exists());
     assert!(
         fixture
             .store
@@ -2456,11 +2509,11 @@ async fn offline_deletion_releases_a_folder_name_for_a_move_and_an_import() {
             .is_none()
     );
     assert_eq!(disk_id(&moved).as_ref(), Some(&source));
-    assert_binding(&fixture, &source, "taken/source.md").await;
+    assert_binding(&fixture, &source, "taken.md/source.md").await;
     let imported = disk_id(&added).unwrap();
     assert_ne!(imported, sibling);
     assert_ne!(imported, source);
-    assert_binding(&fixture, &imported, "taken/new.md").await;
+    assert_binding(&fixture, &imported, "taken.md/new.md").await;
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

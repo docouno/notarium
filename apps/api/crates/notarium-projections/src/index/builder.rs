@@ -485,7 +485,7 @@ fn clusters(
     let mut ids = BTreeSet::new();
     for (index, id) in assignments.iter().enumerate() {
         if let Some(id) = id {
-            if ClusterId::parse_v1(id.as_str()).is_err() || !graph_nodes.contains(index as u32) {
+            if ClusterId::parse(id.as_str()).is_err() || !graph_nodes.contains(index as u32) {
                 return Err(IndexError::InvalidInput("invalid cluster assignment"));
             }
             ids.insert(id);

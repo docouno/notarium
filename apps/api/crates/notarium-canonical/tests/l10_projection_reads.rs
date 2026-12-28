@@ -807,7 +807,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
         )
         .await
         .unwrap();
-    let after_move_seq = moved_folder.receipt.seq();
+    let after_move_seq = moved_folder.receipt().unwrap().seq();
     assert!(
         !store
             .can_index_remote_search_note(

@@ -2775,7 +2775,13 @@ yPC8DpksHoMx+2Y=\n\
     )
     .await;
     let over_cap_delta = BranchEgressScope {
-        space_metadata: foreign_64.clone(),
+        folder_scopes: foreign_64
+            .iter()
+            .map(|space_id| notarium_core::ports::FolderEgressScope {
+                space_id: space_id.clone(),
+                project: None,
+            })
+            .collect(),
         ..BranchEgressScope::default()
     };
     let over_cap_err = store
@@ -2810,7 +2816,13 @@ yPC8DpksHoMx+2Y=\n\
         .expect("64th distinct foreign Space")
         .clone();
     let exact_cap_delta = BranchEgressScope {
-        space_metadata: foreign_63,
+        folder_scopes: foreign_63
+            .into_iter()
+            .map(|space_id| notarium_core::ports::FolderEgressScope {
+                space_id,
+                project: None,
+            })
+            .collect(),
         ..BranchEgressScope::default()
     };
     let exact_cap_committed = store
@@ -2842,7 +2854,10 @@ yPC8DpksHoMx+2Y=\n\
     // entry with a single 64th distinct foreign Space passes single-delta validation
     // (2 <= 64) and must fail merged validation (65 > 64) with `InvalidLimit`.
     let child_64th_delta = BranchEgressScope {
-        space_metadata: BTreeSet::from([foreign_64th]),
+        folder_scopes: BTreeSet::from([notarium_core::ports::FolderEgressScope {
+            space_id: foreign_64th,
+            project: None,
+        }]),
         ..BranchEgressScope::default()
     };
     let merged_over_cap_err = store

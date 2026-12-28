@@ -2985,7 +2985,7 @@ impl Worker<'_> {
                     // A sibling note can be awaiting Trash later in this
                     // same batch. Retry only arrivals below the blocked name.
                     let prefix: PathBuf = folders.components().take(index + 1).collect();
-                    let key = format!("{}.md", vault_path(&prefix)?.key);
+                    let key = vault_path(&prefix)?.key;
                     self.wait_for_name(key, relative)?;
                     return Ok(None);
                 }

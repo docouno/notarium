@@ -28,8 +28,9 @@ use crate::{
     },
     domain::{
         common::{
-            CommandDeadline, CurrentSpaceSchema, StoredCommittedNoteRevV1,
-            active_note_sibling_exists_tx, build_resource_facts_tx, load_current_space_schema_tx,
+            CommandDeadline, CurrentSpaceSchema, StoredCommittedNoteRevV1, build_resource_facts_tx,
+            check_folder_portable_note_collision_tx, check_note_portable_folder_collision_tx,
+            load_current_space_schema_tx,
         },
         notes::{
             analyze_and_prepare_carrier_async, build_create_note_intent, preflight_import_note,
@@ -350,9 +351,10 @@ impl ImportFolderCommit {
         )
         .await?;
         self.auth.authorize_direct_write(&facts, &facts)?;
-        check_portable_sibling_tx(
+        check_folder_portable_note_collision_tx(
             tx,
-            &self.fence.scope,
+            &self.fence.scope.space_id,
+            &space.root_folder_id,
             self.parent.folder(),
             &self.slug,
             &import_folder_key(&self.slug, self.parent.ancestors.is_empty())?,
@@ -1004,13 +1006,15 @@ impl CanonicalStore {
                     authority.check()?;
                     validate_import_parent_tx(tx, &fence.scope, &item.root_folder_id, &parent)
                         .await?;
-                    check_portable_sibling_tx(
+                    check_note_portable_folder_collision_tx(
                         tx,
-                        &fence.scope,
+                        &item.space,
+                        &item.root_folder_id,
+                        None,
                         parent.folder(),
                         &slug,
                         &slug_fold,
-                        true,
+                        false,
                     )
                     .await?;
                     let expires = fence.check_and_apply(tx, ordinal).await?;
@@ -1262,29 +1266,6 @@ fn path_conflict(scope: &HistoryScope, parent: &FolderId, slug: &str) -> PortErr
         },
     }
     .into()
-}
-
-async fn check_portable_sibling_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    parent: &FolderId,
-    slug: &str,
-    fold: &str,
-    note: bool,
-) -> Result<(), PortError> {
-    let conflict = if note {
-        folder_at_tx(tx, scope, parent, &format!("{fold}.md"))
-            .await?
-            .is_some()
-    } else if let Some(note_fold) = fold.strip_suffix(".md") {
-        active_note_sibling_exists_tx(tx, &scope.space_id, parent, note_fold, None).await?
-    } else {
-        false
-    };
-    if conflict {
-        return Err(path_conflict(scope, parent, slug));
-    }
-    Ok(())
 }
 
 fn invalid(reason: ValidationReason) -> PortError {

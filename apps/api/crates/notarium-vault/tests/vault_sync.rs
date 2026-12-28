@@ -3719,7 +3719,7 @@ const OPAQUE: &str = "---\nstatus: draft\nstatus: sent\n---\nOpaque body\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_an_unpublishable_name_unblocks_the_waiting_folder_import() {
-    retry_blocked_arrival("opaque/new.md", false).await;
+    retry_blocked_arrival("opaque.md/new.md", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

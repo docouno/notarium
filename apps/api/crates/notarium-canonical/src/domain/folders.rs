@@ -8,8 +8,9 @@ use notarium_core::{
     ids::{FolderId, NoteId, RevisionId, SpaceId, SpaceSeq},
     model::{FolderRef, Lifecycle, PathTarget},
     ports::{
-        Committed, FolderRevision, MarkProject, MoveFolder, Mutation, PortFuture, RenameFolder,
-        RenameProject, SetProjectArchived, SpaceContext,
+        Committed, FolderChangeEffects, FolderRevision, FolderWriteOutcome, MarkProject,
+        MoveFolder, Mutation, PortFuture, RenameFolder, RenameProject, SetProjectArchived,
+        SpaceContext,
     },
     receipt::MutationReceiptToken,
     value::Timestamp,
@@ -38,9 +39,10 @@ use crate::{
     },
     domain::common::{
         FolderAncestryCache, FolderAncestryFacts, MAX_FOLDER_DEPTH, StoredCommittedFolderRevV1,
-        build_resource_facts_tx, count_active_skill_notes_capped_tx, derive_command_identity_spec,
-        extract_agent_run_from_auth, insert_folder_alias_tx, is_abilities_container_tx,
-        load_note_head_row_opt_tx, upsert_agent_run_head_tx, validate_mutation_identity,
+        StoredFolderWriteOutcomeV1, build_resource_facts_tx, count_active_skill_notes_capped_tx,
+        derive_command_identity_spec, extract_agent_run_from_auth, insert_folder_alias_tx,
+        is_abilities_container_tx, load_note_head_row_opt_tx, upsert_agent_run_head_tx,
+        validate_mutation_identity,
     },
     runtime::{
         FolderHeadRow, active_folder_sibling_info, active_project_slug_exists, insert_revision_row,
@@ -70,13 +72,13 @@ pub(crate) struct VaultFolderRenameGuard {
     pub(crate) watch_fence: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-pub(super) fn write<T>(
+pub(super) fn write_outcome<T>(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<T>,
     change: fn(T) -> FolderChange,
-) -> PortFuture<'_, Committed<FolderRevision>> {
-    Box::pin(submit(
+) -> PortFuture<'_, FolderWriteOutcome> {
+    Box::pin(submit_outcome(
         store,
         ctx,
         Mutation {
@@ -88,18 +90,35 @@ pub(super) fn write<T>(
     ))
 }
 
+pub(super) fn write_committed<T>(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    request: Mutation<T>,
+    change: fn(T) -> FolderChange,
+) -> PortFuture<'_, Committed<FolderRevision>> {
+    Box::pin(submit_committed(
+        store,
+        ctx,
+        Mutation {
+            identity: request.identity,
+            preconditions: request.preconditions,
+            input: change(request.input),
+        },
+    ))
+}
+
 pub(crate) async fn rename_for_vault_note(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<RenameFolder>,
     mut guard: VaultFolderRenameGuard,
-) -> Result<Committed<FolderRevision>, PortError> {
+) -> Result<FolderWriteOutcome, PortError> {
     ctx.scope().check(&guard.binding.scope)?;
     if guard.expected_ancestors.last() != Some(&request.input.folder) || !(guard.watch_fence)() {
         return Err(crate::vault::observation_changed());
     }
     guard.expected_folder_path = notarium_syntax::unicode::lookup_key(&guard.expected_folder_path);
-    submit(
+    submit_outcome(
         store,
         ctx,
         Mutation {
@@ -112,13 +131,64 @@ pub(crate) async fn rename_for_vault_note(
     .await
 }
 
-async fn submit(
+async fn submit_outcome(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<FolderChange>,
     vault_guard: Option<VaultFolderRenameGuard>,
+) -> Result<FolderWriteOutcome, PortError> {
+    let replay_contains_project = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (deadline, intent) = prepare_folder_intent(
+        store,
+        &ctx,
+        request,
+        vault_guard,
+        std::sync::Arc::clone(&replay_contains_project),
+        true,
+    )
+    .await?;
+    let (mut stored, replayed) = deadline
+        .submit_with_replay::<StoredFolderWriteOutcomeV1>(store, &ctx.budget, intent)
+        .await?;
+    if replayed && replay_contains_project.load(std::sync::atomic::Ordering::Acquire) {
+        stored.value_mut().contains_project = true;
+    }
+    Ok(stored.into_outcome(replayed))
+}
+
+async fn submit_committed(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    request: Mutation<FolderChange>,
 ) -> Result<Committed<FolderRevision>, PortError> {
-    validate_mutation_identity(&ctx, &request.identity)?;
+    let replay_contains_project = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (deadline, intent) = prepare_folder_intent(
+        store,
+        &ctx,
+        request,
+        None,
+        std::sync::Arc::clone(&replay_contains_project),
+        false,
+    )
+    .await?;
+    let (mut stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedFolderRevV1>(store, &ctx.budget, intent)
+        .await?;
+    if replayed && replay_contains_project.load(std::sync::atomic::Ordering::Acquire) {
+        stored.value.contains_project = true;
+    }
+    Ok(stored.into_committed(replayed))
+}
+
+async fn prepare_folder_intent(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    request: Mutation<FolderChange>,
+    vault_guard: Option<VaultFolderRenameGuard>,
+    replay_contains_project: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    encode_outcome: bool,
+) -> Result<(crate::domain::common::CommandDeadline, PreparedWriteIntent), PortError> {
+    validate_mutation_identity(ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
     let expected = request.preconditions.revision.clone();
     if expected.is_none()
@@ -129,7 +199,6 @@ async fn submit(
     {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
-    let replay_contains_project = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kind, op, folder, fingerprint, policy) = match &request.input {
         FolderChange::Move(m) => (
             "move_folder",
@@ -190,7 +259,7 @@ async fn submit(
         })
         .await?;
     space.scope.check(ctx.scope())?;
-    let mut identity = derive_command_identity_spec(&ctx, &request.identity, kind, &fingerprint)
+    let mut identity = derive_command_identity_spec(ctx, &request.identity, kind, &fingerprint)
         .with_preconditions(&request.preconditions)
         .with_policy(&auth, policy);
     if let Some(guard) = &vault_guard {
@@ -245,7 +314,7 @@ async fn submit(
                     )
                     .await?;
                 }
-                let (before, after, _, contains_project) =
+                let applied =
                     apply_change(tx, &live, &auth, &folder, expected, request.input).await?;
                 if let Some(guard) = &vault_guard {
                     if !(guard.watch_fence)() {
@@ -258,29 +327,40 @@ async fn submit(
                             .ok_or_else(crate::vault::observation_changed)
                     });
                 }
+                if encode_outcome && applied.unchanged {
+                    let stored = StoredFolderWriteOutcomeV1::Unchanged(FolderRevision {
+                        folder: FolderRef {
+                            space_id: live.scope.space_id.clone(),
+                            folder_id: applied.after.folder_id.clone(),
+                        },
+                        revision: applied.after.head_rev_id.clone(),
+                        contains_project: applied.contains_project,
+                    });
+                    let response_bytes = CanonicalStore::encode_command_outcome(&stored)?;
+                    return Ok(ItemCommitArtifacts::no_op_receipt(
+                        response_bytes.clone(),
+                        response_bytes,
+                    ));
+                }
                 let seq = item.alloc_next_seq()?;
                 commit_change(
                     tx,
                     &live,
                     &auth,
-                    before,
-                    after,
-                    contains_project,
+                    applied.before,
+                    applied.after,
+                    applied.contains_project,
+                    applied.effects,
                     seq,
                     kind,
                     op,
+                    encode_outcome,
                 )
                 .await
             })
         }),
     };
-    let (mut stored, replayed) = deadline
-        .submit_with_replay::<StoredCommittedFolderRevV1>(store, &ctx.budget, intent)
-        .await?;
-    if replayed && replay_contains_project.load(std::sync::atomic::Ordering::Acquire) {
-        stored.value.contains_project = true;
-    }
-    Ok(stored.into_committed(replayed))
+    Ok((deadline, intent))
 }
 
 pub(crate) fn authorize_project_space_write(
@@ -315,6 +395,23 @@ struct PreviousAddress {
     project_slug_fold: Option<String>,
 }
 
+struct AppliedFolderChange {
+    before: PreviousAddress,
+    after: FolderHeadRow,
+    unchanged: bool,
+    contains_project: bool,
+    effects: FolderChangeEffects,
+}
+
+#[derive(Clone, Copy)]
+enum ChangeTag {
+    Move,
+    Rename,
+    RenameProject,
+    Mark,
+    Archive,
+}
+
 /// Authorize both sides, deterministic single-level invariants, and then the
 /// subtree under writer serialization.
 async fn apply_change(
@@ -324,7 +421,7 @@ async fn apply_change(
     folder: &FolderId,
     expected: Option<RevisionId>,
     change: FolderChange,
-) -> Result<(PreviousAddress, FolderHeadRow, bool, bool), PortError> {
+) -> Result<AppliedFolderChange, PortError> {
     let space = &live.space;
     // P1: Static caller authority before loading target rows.
     let class = match change {
@@ -396,8 +493,15 @@ async fn apply_change(
     }
     // P3 (post-revision): Subtree-independent structural & argument validation.
     let was_project = before.is_project;
-    let is_mark = matches!(&change, FolderChange::Mark(_));
-    let is_rename = matches!(&change, FolderChange::Rename(_));
+    let change_tag = match &change {
+        FolderChange::Move(_) => ChangeTag::Move,
+        FolderChange::Rename(_) => ChangeTag::Rename,
+        FolderChange::RenameProject(_) => ChangeTag::RenameProject,
+        FolderChange::Mark(_) => ChangeTag::Mark,
+        FolderChange::Archive(_) => ChangeTag::Archive,
+    };
+    let is_mark = matches!(change_tag, ChangeTag::Mark);
+    let is_rename = matches!(change_tag, ChangeTag::Rename);
     let mut after = before;
     let prev = PreviousAddress {
         parent_folder_id: after.parent_folder_id.clone(),
@@ -497,16 +601,26 @@ async fn apply_change(
     let parent_or_slug_changed =
         after.slug_fold != prev.slug_fold || after.parent_folder_id != prev.parent_folder_id;
     let mut hidden_sibling_collision = false;
-    if parent_or_slug_changed
-        && let Some(parent) = &after.parent_folder_id
-        && let Some((sibling, is_project)) =
+    if parent_or_slug_changed && let Some(parent) = &after.parent_folder_id {
+        if let Some((sibling, is_project)) =
             active_folder_sibling_info(tx, &space.id, parent, &after.slug_fold).await?
-    {
-        if !is_project || auth.can_view_folder(space, Some(&sibling)).is_ok() {
-            return Err(conflict(Some(parent.clone()), after.slug.clone()).into());
+        {
+            if !is_project || auth.can_view_folder(space, Some(&sibling)).is_ok() {
+                return Err(conflict(Some(parent.clone()), after.slug.clone()).into());
+            }
+            // A hidden project must not change the error for an inadmissible source.
+            hidden_sibling_collision = true;
         }
-        // A hidden project must not change the error for an inadmissible source.
-        hidden_sibling_collision = true;
+        crate::domain::common::check_folder_portable_note_collision_tx(
+            tx,
+            &space.id,
+            &live.root_folder_id,
+            parent,
+            &after.slug,
+            &after.slug_fold,
+            true,
+        )
+        .await?;
     }
 
     // P4: Subtree authority (nested projects, locks, classes, ability cap).
@@ -543,51 +657,57 @@ async fn apply_change(
         .root_project_display_name
         .as_deref()
         .unwrap_or(&live.slug);
-    let unchanged = after.parent_folder_id == prev.parent_folder_id
+    let unchanged = matches!(
+        change_tag,
+        ChangeTag::Move | ChangeTag::Rename | ChangeTag::RenameProject
+    ) && after.parent_folder_id == prev.parent_folder_id
         && after.slug == prev.slug
         && after.display_name == prev_display_name
         && after.project_slug == prev_project_slug
         && (!after.is_root || after_root_name == prev_root_name);
-    let contains_project = after.is_project || subtree.contains_project;
-    Ok((prev, after, unchanged, contains_project))
-}
-
-pub(crate) async fn preflight_folder_change_tx(
-    tx: &mut BackendConn<'_>,
-    live: &SpaceRecord,
-    auth: &EngineAuthContext,
-    folder: &FolderId,
-    expected: RevisionId,
-    preflight: notarium_core::ports::FolderChangePreflight,
-) -> Result<notarium_core::ports::FolderPreflightOutcome, PortError> {
-    let change = match preflight {
-        notarium_core::ports::FolderChangePreflight::Move { new_parent } => {
-            FolderChange::Move(MoveFolder {
-                folder: folder.clone(),
-                new_parent,
-            })
-        }
-        notarium_core::ports::FolderChangePreflight::Rename { name } => {
-            FolderChange::Rename(RenameFolder {
-                folder: folder.clone(),
-                name,
-            })
-        }
-        notarium_core::ports::FolderChangePreflight::RenameProject {
-            project_slug,
-            display_name,
-        } => FolderChange::RenameProject(RenameProject {
-            folder: folder.clone(),
-            project_slug,
-            display_name,
-        }),
-    };
-    let (_, _, unchanged, contains_project) =
-        apply_change(tx, live, auth, folder, Some(expected), change).await?;
-    Ok(if unchanged {
-        notarium_core::ports::FolderPreflightOutcome::Unchanged { contains_project }
+    let effects = if unchanged {
+        FolderChangeEffects::none()
     } else {
-        notarium_core::ports::FolderPreflightOutcome::WouldApply { contains_project }
+        match change_tag {
+            ChangeTag::Move => {
+                let dest = destination.as_ref().expect("authorized destination");
+                FolderChangeEffects {
+                    physical_path_changed: true,
+                    project_boundary_changed: !was_project && source.project != dest.project,
+                    project_metadata_changed: false,
+                }
+            }
+            ChangeTag::Rename => FolderChangeEffects {
+                physical_path_changed: after.slug != prev.slug,
+                project_boundary_changed: false,
+                project_metadata_changed: after.is_project
+                    && (after.display_name != prev_display_name
+                        || after.project_slug != prev_project_slug),
+            },
+            ChangeTag::RenameProject => FolderChangeEffects {
+                physical_path_changed: !after.is_root && after.slug != prev.slug,
+                project_boundary_changed: false,
+                project_metadata_changed: true,
+            },
+            ChangeTag::Mark => FolderChangeEffects {
+                physical_path_changed: false,
+                project_boundary_changed: true,
+                project_metadata_changed: false,
+            },
+            ChangeTag::Archive => FolderChangeEffects {
+                physical_path_changed: false,
+                project_boundary_changed: false,
+                project_metadata_changed: true,
+            },
+        }
+    };
+    let contains_project = after.is_project || subtree.contains_project;
+    Ok(AppliedFolderChange {
+        before: prev,
+        after,
+        unchanged,
+        contains_project,
+        effects,
     })
 }
 
@@ -968,9 +1088,11 @@ async fn commit_change(
     before: PreviousAddress,
     after: FolderHeadRow,
     contains_project: bool,
+    folder_effects: FolderChangeEffects,
     seq: SpaceSeq,
     kind: &'static str,
     op: &'static str,
+    encode_outcome: bool,
 ) -> Result<ItemCommitArtifacts, PortError> {
     let scope = &live.scope;
     let revision = new_revision_id()?;
@@ -1045,7 +1167,11 @@ async fn commit_change(
         },
         receipt: MutationReceiptToken::new(scope.clone(), seq)?,
     };
-    let response_bytes = CanonicalStore::encode_command_outcome(&stored)?;
+    let response_bytes = if encode_outcome {
+        CanonicalStore::encode_command_outcome(&StoredFolderWriteOutcomeV1::Applied(stored))?
+    } else {
+        CanonicalStore::encode_command_outcome(&stored)?
+    };
     Ok(ItemCommitArtifacts {
         command_id,
         command_kind: kind.into(),
@@ -1057,12 +1183,14 @@ async fn commit_change(
             rev_id: revision,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects,
         }],
         change_payload: Some(payload),
         receipt_detail_blob: None,
         receipt_sanitized_blob: response_bytes.clone(),
         receipt_owner_note_ids: Vec::new(),
         response_bytes,
+        receipt_only: false,
     })
 }
 
@@ -1761,12 +1889,14 @@ pub(crate) async fn set_folder_write_lock_impl(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: FolderChangeEffects::none(),
                     }],
                     change_payload: None,
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),

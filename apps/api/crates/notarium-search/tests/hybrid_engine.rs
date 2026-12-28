@@ -631,8 +631,8 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .snapshot
         .write()
         .unwrap()
-        .advance(moved.receipt.seq());
-    let after_move = acknowledged(&store, &root, scope, moved.receipt.seq()).await;
+        .advance(moved.receipt().unwrap().seq());
+    let after_move = acknowledged(&store, &root, scope, moved.receipt().unwrap().seq()).await;
     assert_eq!(before_move.tantivy_commit, after_move.tantivy_commit);
     assert_eq!(before_move.vector_seq, after_move.vector_seq);
     assert!(!after_move.embeddings_pending);
@@ -2001,9 +2001,9 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     {
         let mut view = projection.snapshot.write().unwrap();
         view.folder(destination.clone(), project.clone());
-        view.advance(moved.receipt.seq());
+        view.advance(moved.receipt().unwrap().seq());
     }
-    let after = acknowledged(&store, &root, &space.scope, moved.receipt.seq()).await;
+    let after = acknowledged(&store, &root, &space.scope, moved.receipt().unwrap().seq()).await;
     assert_eq!(before.tantivy_commit, after.tantivy_commit);
     assert_files_unchanged(&old_files, &index);
     let moved = engine
@@ -2065,7 +2065,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         {
             let mut view = projection.snapshot.write().unwrap();
             view.folder(destination.clone(), folder.clone());
-            view.advance(change.receipt.seq());
+            view.advance(change.receipt().unwrap().seq());
         }
         carriers.release_chat.notify_one();
     });
@@ -2097,7 +2097,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         {
             let mut view = projection.snapshot.write().unwrap();
             view.project(other_project.clone(), folder.clone());
-            view.advance(change.receipt.seq());
+            view.advance(change.receipt().unwrap().seq());
         }
         carriers.release_chat.notify_one();
     });
@@ -3487,10 +3487,12 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     {
         let mut view = projection.snapshot.write().unwrap();
         view.folder(moving_folder.clone(), project);
-        view.advance(moved.receipt.seq());
+        let moved_seq = moved.receipt().unwrap().seq();
+        view.advance(moved_seq);
     }
-    acknowledged(&store, &root, &scope, moved.receipt.seq()).await;
-    pages.hold(moved.receipt.seq());
+    let moved_seq = moved.receipt().unwrap().seq();
+    acknowledged(&store, &root, &scope, moved_seq).await;
+    pages.hold(moved_seq);
     let request = query("afterfoldermovetoken");
     let before = engine
         .search(project_viewer.clone(), request.clone())
@@ -3501,7 +3503,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
         .read_note_revisions_for_overlay(
             &ServiceAuthority::admit(ServicePurpose::Search),
             project_viewer.clone(),
-            moved.receipt.seq(),
+            moved_seq,
             vec![(note_a.clone(), after_move_revs[0].1.clone())],
             CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )

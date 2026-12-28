@@ -65,15 +65,7 @@ impl Worker<'_> {
                             notes.insert(note);
                         }
                     }
-                    EntityId::Folder(folder)
-                        if matches!(
-                            change.kind,
-                            ChangeKind::Move
-                                | ChangeKind::Rename
-                                | ChangeKind::Restore
-                                | ChangeKind::Trash
-                        ) =>
-                    {
+                    EntityId::Folder(folder) if change.folder_effects.physical_path_changed => {
                         folders.insert(folder);
                     }
                     _ => {}

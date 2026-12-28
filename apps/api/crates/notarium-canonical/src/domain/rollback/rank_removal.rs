@@ -213,6 +213,7 @@ impl RankRemoval {
             rev_id: revision,
             lifecycle: self.lifecycle,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         }
     }
 

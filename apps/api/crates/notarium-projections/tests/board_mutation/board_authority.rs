@@ -3037,7 +3037,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
             .move_folder(author.clone(), change)
             .await
             .unwrap()
-            .value
+            .into_value()
             .revision;
         let meta = store.get_note_metadata(keeper.clone(), request(None)).await;
         let body = store

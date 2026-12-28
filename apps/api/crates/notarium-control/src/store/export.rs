@@ -107,7 +107,7 @@ impl ControlStore {
             .await?;
         match epoch {
             Some((1, installation_id, state)) if state == "ready" => {
-                notarium_core::ids::InstallationId::parse_v1(&installation_id)?;
+                notarium_core::ids::InstallationId::parse(&installation_id)?;
             }
             _ => return Err(invalid(ValidationReason::InvalidState)),
         }

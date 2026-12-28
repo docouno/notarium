@@ -1056,24 +1056,29 @@ async fn stale_assignments(
     let live = metadata(loose).await.unwrap().metadata;
     assert_eq!(live.revision(), before.revision());
     assert_eq!(live.current_project().as_ref(), Some(&tree.loose));
-    assert!(
-        fixture
-            .registry
-            .preview_proposed_diff(owner.clone(), link_batch)
-            .await
-            .is_err(),
-        "a changed ready batch item must stop preview"
+    let batch_preview_err = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), link_batch)
+        .await
+        .expect_err("a changed ready batch item must stop preview");
+    assert_eq!(
+        batch_preview_err.code(),
+        "validation_failed",
+        "stale ready link_batch preview must fail with validation_failed (ScopeMismatch)"
     );
     for (confirm, expected, name) in pending {
         if matches!(name, "link" | "create_note") {
-            assert!(
-                fixture
-                    .registry
-                    .preview_proposed_diff(owner.clone(), confirm.clone())
-                    .await
-                    .is_err(),
-                "a changed ready {name} must stop preview"
-            );
+            let preview_err = fixture
+                .registry
+                .preview_proposed_diff(owner.clone(), confirm.clone())
+                .await
+                .expect_err("a changed ready item must stop preview");
+            let expected_preview = if name == "link" {
+                "validation_failed"
+            } else {
+                expected
+            };
+            assert_eq!(preview_err.code(), expected_preview, "stale preview {name}");
         }
         let error = fixture
             .registry
