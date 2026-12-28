@@ -251,11 +251,13 @@ lookups stay local to the primary Space, `Instance`, and `System`, and explicit
 foreign `space`, `project`, or `note:<space>:<id>` targets (and episodes
 carrying a foreign `project_hint`, inspected via Control-only
 `episode_project_hint` before any foreign catalog lookup) require Space-wide
-`Skill` consent and stage branch taint plus `skill_spaces` witness before
-probing the foreign catalog (settling them on `Ok` or `commits_on_error` /
-foreign cursor incarnation drift and rolling back cleanly on transient and
-authentication failures; bare `NoteId` misses record `skill_spaces` for the
-Instance Space whenever it was scanned). Directory browsing uses canonical folder paths and cover notes, and `ViewResult` carries `source_folder` and `source_project` (rejected fail-closed on lagging cuts when a `project_root`-pinned caller's recorded folder does not match the pin) so project drift emits `space_metadata` plus `space_projects`.
+`Skill` consent and record branch taint plus coarse `class_scopes(Skill)` /
+`folder_scopes` post-admission (keeping them on `Ok` or `commits_on_error` and
+discarding them on uncommitted transient or authentication failures). Directory
+browsing uses canonical folder paths and cover notes, and `ViewResult` carries
+`source_folder` and `source_project` (rejected fail-closed on lagging cuts when
+a `project_root`-pinned caller's recorded folder does not match the pin) so
+project drift records coarse `folder_scopes`.
 Unscoped `search` and `recall` (without `project` or an episode `project_hint`)
 stay scoped to the caller's single default Space (pinned Space for runs/Keepers,
 Personal Space or sole project-pinned Space for external callers), matching

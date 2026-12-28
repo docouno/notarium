@@ -594,13 +594,47 @@ impl ProjectChat<'_> {
             .unwrap();
         assert_eq!(selection.project_only.as_ref(), Some(&tree.team));
         wait_projected(self.fixture, &ctx).await;
-        let (listing, mut thread, mut head) = self
+        let (listing, list_thread, list_head) = self
             .turn(&ctx, 211, Some(&tree.team), "list_notes", json!({}))
             .await;
         assert!(listing.contains(team.as_str()), "{listing}");
         assert!(listing.contains(loose.as_str()), "{listing}");
         assert!(!listing.contains(docs.as_str()), "{listing}");
         assert!(!listing.contains(tree.docs.folder_id.as_str()), "{listing}");
+        let list_saved = store
+            .read_chat_contents(
+                ctx.clone(),
+                ChatContentRead {
+                    thread: list_thread,
+                    leaf: list_head,
+                    entries: vec![list_head],
+                },
+            )
+            .await
+            .unwrap();
+        let list_egress = list_saved[0].content.egress_scope().unwrap();
+        assert!(
+            list_egress.disclosed_notes.is_empty()
+                && list_egress.class_scopes.iter().any(|scope| {
+                    scope.matches_project(&tree.team) && scope.class == DocClass::UserDoc
+                }),
+            "list_notes must record coarse class_scopes without inserting unread cards into disclosed_notes: {list_egress:?}"
+        );
+
+        let (initial, mut thread, mut head) = self
+            .turn(
+                &ctx,
+                212,
+                Some(&tree.team),
+                "get_note",
+                json!({"ref": loose, "responseFormat": "concise"}),
+            )
+            .await;
+        assert!(
+            initial.contains("Unicornword loose field notes."),
+            "{initial}"
+        );
+        assert!(initial.contains(revision.as_str()), "{initial}");
 
         for (tag, from, to) in [
             (215, &tree.team, &tree.other),

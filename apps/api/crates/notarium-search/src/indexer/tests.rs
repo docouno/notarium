@@ -4032,3 +4032,182 @@ async fn catch_up_indivisible_deadline_exceeded_returns_retry_later_without_drop
     runtime.shutdown().await.unwrap();
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn catch_up_log_deadline_exceeded_returns_retry_later_and_keeps_index_online() {
+    use crate::{SearchDependencies, SearchEngine, config::SearchConfig};
+    use notarium_canonical::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, changes::SyntheticNoteSpec,
+    };
+    use notarium_core::{
+        auth::SpaceKind,
+        ids::{InstallationId, LeaseEpoch, PrincipalId},
+        model::Lifecycle,
+        ports::{
+            ChangeBroadcast, ChangeRead, ChangeReadResult, ChangeSubscription, MaintenanceContext,
+        },
+    };
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    struct LogDeadlineChanges {
+        inner: Arc<notarium_canonical::CanonicalStore>,
+        fail_first_log: AtomicBool,
+    }
+
+    impl ChangeBroadcast for LogDeadlineChanges {
+        fn subscribe(
+            &self,
+            ctx: MaintenanceContext,
+            after: ChangeCursor,
+        ) -> PortFuture<'_, Box<dyn ChangeSubscription>> {
+            let inner = self.inner.clone();
+            Box::pin(async move { inner.subscribe(ctx, after).await })
+        }
+
+        fn catch_up(
+            &self,
+            ctx: MaintenanceContext,
+            request: ChangeRead,
+        ) -> PortFuture<'_, ChangeReadResult> {
+            if matches!(request, ChangeRead::Log { .. })
+                && self.fail_first_log.swap(false, AtomicOrdering::SeqCst)
+            {
+                return Box::pin(async {
+                    Err(notarium_canonical::codec::deadline_not_committed(
+                        "injected_change_log_deadline",
+                        "transient change_log read deadline",
+                    ))
+                });
+            }
+            let inner = self.inner.clone();
+            Box::pin(async move { inner.catch_up(ctx, request).await })
+        }
+    }
+
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).unwrap();
+    let path = std::env::temp_dir().join(format!("search-log-retry-{}", hex::encode(entropy)));
+    std::fs::create_dir(&path).unwrap();
+    let root = DataRoot::new(&path);
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes([0xe1; 16]),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = PrincipalId::from_bytes([0xe2; 16]);
+    let lease = LeaseEpoch::new(1).unwrap();
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes([0xe3; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xe4; 16]),
+            root_folder_id: FolderId::from_bytes([0xe5; 16]),
+            slug: "log-retry-later".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: lease,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space.scope.clone();
+    let mut deps = SearchDependencies::new(store.clone(), Arc::new(UnusedStructural));
+    deps.changes = Arc::new(LogDeadlineChanges {
+        inner: store.clone(),
+        fail_first_log: AtomicBool::new(true),
+    });
+    let engine = SearchEngine::start(SearchConfig::new(root.clone(), VectorMode::Disabled), deps);
+    let layout = Arc::new(SearchLayout::open(&root, scope.clone()).unwrap());
+    let handle = Arc::new(SpaceHandle::new());
+    let cx = Context {
+        services: &engine.services,
+        handle: &handle,
+    };
+    let mut publisher = Publisher { handle: &handle };
+    let initial_cut = ChangeCursor {
+        scope: scope.clone(),
+        after: SpaceSeq::ZERO,
+    };
+    let (mut disk, lexical) = build::seed_lexical(&cx, layout.clone(), &initial_cut)
+        .await
+        .unwrap();
+    disk.publish_manifest().await.unwrap();
+    publisher.publish_with(&disk, &lexical, false);
+    assert!(handle.published.load_full().is_some());
+
+    let (committed, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            lease,
+            &owner,
+            vec![SyntheticNoteSpec {
+                note_id: NoteId::from_bytes([0xe6; 16]),
+                parent_folder: None,
+                slug: "log-timeout-note".into(),
+                title: "Log Timeout Note".into(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: "# Log Timeout Note\n\nBody.\n".into(),
+                fields: Default::default(),
+            }],
+        )
+        .await
+        .unwrap();
+    let target = ChangeCursor {
+        scope: scope.clone(),
+        after: committed.last_seq,
+    };
+
+    // First catch_up_to hits DeadlineExceeded directly in `changes.catch_up(Log)`:
+    // MUST return RetryLater and leave the published index online (never offline).
+    let first = catch_up_to(
+        &cx,
+        &mut disk,
+        &lexical,
+        &mut publisher,
+        target.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(first, CatchUpOutcome::RetryLater),
+        "ChangeRead::Log DeadlineExceeded must return RetryLater"
+    );
+    assert_eq!(disk.manifest.tantivy_seq, SpaceSeq::ZERO);
+    let live = handle
+        .published
+        .load_full()
+        .expect("publisher must remain online when ChangeRead::Log times out");
+    assert_eq!(live.seq, SpaceSeq::ZERO);
+    drop(live);
+
+    let second = catch_up_to(
+        &cx,
+        &mut disk,
+        &lexical,
+        &mut publisher,
+        target,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(second, CatchUpOutcome::CaughtUp));
+    assert_eq!(disk.manifest.tantivy_seq, committed.last_seq);
+    assert_eq!(
+        handle.published.load_full().unwrap().seq,
+        committed.last_seq
+    );
+
+    publisher.replace(None);
+    handle.drain_published().await;
+    drop(lexical);
+    drop(disk);
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}

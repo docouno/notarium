@@ -304,8 +304,10 @@ Bulk rollback, project marks, structural folder moves and unrepresentable effect
 use wait-only catch-up for the entire causal read. One receipt changing 100 notes
 cannot use a `LIMIT + 8` candidate window. The result is a caught-up snapshot or
 an explicit deadline/stale error, never a partial result labelled causal success.
-Consumers of folder events check both moves and `Change.project_boundary_changed`.
-The flag signals a project mark, including events without a payload. A
+Consumers of folder events check `Change.folder_effects` (`physical_path_changed`,
+`project_boundary_changed`, and `project_metadata_changed`).
+`project_boundary_changed` signals project marks, cross-project moves, and
+project folder lifecycle transitions, including events without a payload. A
 rollback that updates a cover leaves the assignment unchanged. Neither
 operation revises the project's descendant notes to record their assignment.
 

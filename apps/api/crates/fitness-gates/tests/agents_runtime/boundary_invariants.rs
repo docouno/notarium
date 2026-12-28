@@ -5294,26 +5294,22 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             mixed_create.structured_content["results"][1]["ok"],
             json!(false)
         );
-        let created_good_id = mixed_create.structured_content["results"][0]["noteId"]
+        let _created_good_id = mixed_create.structured_content["results"][0]["noteId"]
             .as_str()
             .map(NoteId::parse)
             .unwrap()
             .unwrap();
         assert!(
-            mixed_create.egress.disclosed_notes.contains(&NoteRef {
-                space_id: personal.scope().space_id.clone(),
-                note_id: created_good_id,
-            }) && !mixed_create.egress.disclosed_notes.contains(&NoteRef {
-                space_id: personal.scope().space_id.clone(),
-                note_id: src_id.clone(),
-            }) && mixed_create.egress.folder_scopes.iter().any(|f| {
-                f.space_id == personal.scope().space_id && f.project.as_ref() == Some(proj_id)
-            }) && mixed_create.egress.class_scopes.iter().any(|c| {
-                c.space_id == personal.scope().space_id
-                    && c.project.as_ref() == Some(proj_id)
-                    && c.class == DocClass::UserDoc
-            }),
-            "pg={pg}: mixed create_notes must record project folder/class scopes and only the committed note, got {:?}",
+            mixed_create.egress.disclosed_notes.is_empty()
+                && mixed_create.egress.folder_scopes.iter().any(|f| {
+                    f.space_id == personal.scope().space_id && f.project.as_ref() == Some(proj_id)
+                })
+                && mixed_create.egress.class_scopes.iter().any(|c| {
+                    c.space_id == personal.scope().space_id
+                        && c.project.as_ref() == Some(proj_id)
+                        && c.class == DocClass::UserDoc
+                }),
+            "pg={pg}: mixed create_notes must record project folder/class scopes with empty disclosed_notes, got {:?}",
             mixed_create.egress
         );
         // Create a target note titled `"emphasis*"`: in `mixed_links`, item 1
@@ -5363,11 +5359,8 @@ async fn exercise_authored_link_sec7_f1_to_f3(
         assert!(
             mixed_links.egress.class_scopes.iter().any(|c| {
                 c.space_id == personal.scope().space_id && c.class == DocClass::UserDoc
-            }) && mixed_links.egress.disclosed_notes.contains(&NoteRef {
-                space_id: personal.scope().space_id.clone(),
-                note_id: src_id.clone(),
-            }),
-            "pg={pg}: mixed link_many must record UserDoc class scope and committed note in disclosed_notes, got {:?}",
+            }) && mixed_links.egress.disclosed_notes.is_empty(),
+            "pg={pg}: mixed link_many must record UserDoc class scope with empty disclosed_notes, got {:?}",
             mixed_links.egress
         );
 
@@ -5408,11 +5401,8 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 c.space_id == personal.scope().space_id
                     && c.project.as_ref() == Some(&proj_b_id)
                     && c.class == DocClass::UserDoc
-            }) && move_res.egress.disclosed_notes.contains(&NoteRef {
-                space_id: personal.scope().space_id.clone(),
-                note_id: emphasis_target.clone(),
-            }),
-            "pg={pg}: cross-project move_note must record destination project class scope and moved note, got {:?}",
+            }) && move_res.egress.disclosed_notes.is_empty(),
+            "pg={pg}: cross-project move_note must record destination project class scope with empty disclosed_notes, got {:?}",
             move_res.egress
         );
         let move_thread =
@@ -5654,11 +5644,8 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 .class_scopes
                 .iter()
                 .any(|c| c.space_id == personal.scope().space_id && c.class == DocClass::UserDoc)
-                && lm_exec_mixed.egress.disclosed_notes.contains(&NoteRef {
-                    space_id: personal.scope().space_id.clone(),
-                    note_id: src_id.clone(),
-                }),
-            "pg={pg}: link_many item failing inside engine.link_many must retain admitted class scope and source note, got {:?}",
+                && lm_exec_mixed.egress.disclosed_notes.is_empty(),
+            "pg={pg}: link_many item failing inside engine.link_many must retain admitted class scope with empty disclosed_notes, got {:?}",
             lm_exec_mixed.egress
         );
 
@@ -8298,11 +8285,8 @@ async fn exercise_ability_egress_step_1_to_3(
             .class_scopes
             .iter()
             .any(|c| c.space_id == personal.scope().space_id && c.class == DocClass::UserDoc)
-            && lm_stable.egress.disclosed_notes.contains(&NoteRef {
-                space_id: personal.scope().space_id.clone(),
-                note_id: src_id.clone(),
-            }),
-        "pg={pg}: direct link_many Target::Stable must record admitted UserDoc class scope and source note, got {:?}",
+            && lm_stable.egress.disclosed_notes.is_empty(),
+        "pg={pg}: direct link_many Target::Stable must record admitted UserDoc class scope with empty disclosed_notes, got {:?}",
         lm_stable.egress
     );
 
@@ -9828,17 +9812,42 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         .await
         .unwrap();
     let proj_handle = format!("{}/overflow-proj", personal_rec.slug);
+    let proj_b_id = FolderId::from_bytes([0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: proj_b_id.clone(),
+            parent: None,
+            slug: "overflow-proj-b".into(),
+            display_name: "Overflow Proj B".into(),
+            is_project: true,
+            project_slug: Some("overflow-proj-b".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
 
-    // Seed 270 distinct target notes (> BranchEgressScope::MAX_TOOL_WITNESSES = 256).
-    let mut target_ids = Vec::with_capacity(270);
-    for idx in 0u16..270 {
-        let mut bytes = [0xE8u8; 16];
-        bytes[14] = (idx >> 8) as u8;
-        bytes[15] = (idx & 0xFF) as u8;
-        let note_id = NoteId::from_bytes(bytes);
-        let mut key_bytes = [0xE9u8; 16];
-        key_bytes[14] = (idx >> 8) as u8;
-        key_bytes[15] = (idx & 0xFF) as u8;
+    // Seed target notes in `proj_id` (within inherited scope) and `proj_b_id` (513th class scope),
+    // plus an editable note #1025 for the 1024-disclosed-notes pre-commit check.
+    let target_a = NoteId::from_bytes([0xE8, 0xA0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let target_b = NoteId::from_bytes([0xE8, 0xB0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let edit_target = NoteId::from_bytes([0xE8, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    for (idx, (nid, parent, slug, title)) in [
+        (target_a.clone(), proj_id.clone(), "target-a", "Target A"),
+        (target_b.clone(), proj_b_id.clone(), "target-b", "Target B"),
+        (
+            edit_target.clone(),
+            proj_id.clone(),
+            "edit-1025",
+            "Edit 1025",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         fixture
             .canonical
             .create_note(
@@ -9847,45 +9856,123 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                     identity: CommandIdentity {
                         scope: personal.scope().clone(),
                         actor: actor.clone(),
-                        key: CommandKey::from_bytes(key_bytes),
+                        key: CommandKey::from_bytes([
+                            0xE9, idx as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
                         hash: ContentDigest::from_bytes([0xE8; 32]),
                     },
                     preconditions: Preconditions::default(),
                     input: CreateNote {
-                        note: note_id.clone(),
-                        parent: Some(proj_id.clone()),
-                        slug: format!("target-{idx:03}"),
+                        note: nid,
+                        parent: Some(parent),
+                        slug: slug.into(),
                         class: DocClass::UserDoc,
-                        carrier: format!("# Target {idx}\n"),
+                        carrier: format!("# {title}\n\nOriginal body.\n"),
                         folder_page: false,
                     },
                 },
             )
             .await
             .unwrap();
-        target_ids.push(note_id);
     }
 
-    let make_overflow_payload = |prefix: &str| {
-        let mut notes = Vec::with_capacity(3);
-        for chunk in 0..3 {
-            let links: Vec<Value> = target_ids[chunk * 90..(chunk + 1) * 90]
-                .iter()
-                .map(|id| json!({ "relation": "references", "to": id }))
-                .collect();
-            notes.push(json!({
-                "title": format!("{prefix}-{chunk}"),
-                "body": "Links triggering MAX_TOOL_WITNESSES overflow.",
-                "links": links,
-            }));
+    // Build an inherited branch scope already at MAX_CLASS_SCOPES (512) containing `proj_id`
+    // (NOT `proj_b_id`), so items 0 & 1 fit while item 2 linking to `target_b` hits 513.
+    let mut full_classes_scope = BranchEgressScope::default();
+    full_classes_scope.insert_class_scope(notarium_core::ports::ClassEgressScope {
+        space_id: personal.scope().space_id.clone(),
+        project: Some(proj_id.clone()),
+        class: DocClass::UserDoc,
+    });
+    for idx in 1u16..BranchEgressScope::MAX_CLASS_SCOPES as u16 {
+        let mut fb = [0xE7u8; 16];
+        fb[14] = (idx >> 8) as u8;
+        fb[15] = (idx & 0xFF) as u8;
+        full_classes_scope.insert_class_scope(notarium_core::ports::ClassEgressScope {
+            space_id: personal.scope().space_id.clone(),
+            project: Some(FolderId::from_bytes(fb)),
+            class: DocClass::UserDoc,
+        });
+    }
+    assert_eq!(
+        full_classes_scope.class_scopes.len(),
+        BranchEgressScope::MAX_CLASS_SCOPES
+    );
+
+    // Seed 1,024 real active notes in `proj_id` (4 batches of 256) so an inherited
+    // branch scope at `MAX_DISCLOSED_NOTES` passes live `acquire_egress` cleanly.
+    let mut full_disclosed_scope = BranchEgressScope::default();
+    for chunk in 0u16..4 {
+        let mut batch = Vec::with_capacity(256);
+        for offset in 0u16..256 {
+            let idx = chunk * 256 + offset;
+            let mut nb = [0xE6u8; 16];
+            nb[14] = (idx >> 8) as u8;
+            nb[15] = (idx & 0xFF) as u8;
+            let nid = NoteId::from_bytes(nb);
+            full_disclosed_scope.insert_disclosed_note(NoteRef {
+                space_id: personal.scope().space_id.clone(),
+                note_id: nid.clone(),
+            });
+            batch.push(notarium_canonical::changes::SyntheticNoteSpec {
+                note_id: nid,
+                parent_folder: Some(proj_id.clone()),
+                slug: format!("disclosed-{idx:04}"),
+                title: format!("Disclosed {idx}"),
+                doc_class: DocClass::UserDoc,
+                lifecycle: notarium_core::model::Lifecycle::Active,
+                carrier: format!("# Disclosed {idx}\n"),
+                fields: Default::default(),
+            });
         }
+        fixture
+            .canonical
+            .commit_synthetic_note_batch_for_test(
+                personal.scope(),
+                personal_rec.active_epoch,
+                &actor,
+                batch,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        full_disclosed_scope.disclosed_notes.len(),
+        BranchEgressScope::MAX_DISCLOSED_NOTES
+    );
+
+    let make_overflow_payload = |prefix: &str| {
         json!({
             "project": proj_handle,
-            "notes": notes,
+            "notes": [
+                {
+                    "title": format!("{prefix}-0"),
+                    "body": "Links within already-admitted project.",
+                    "links": [{ "relation": "references", "to": target_a }],
+                },
+                {
+                    "title": format!("{prefix}-1"),
+                    "body": "Second item within already-admitted project.",
+                    "links": [{ "relation": "references", "to": target_a }],
+                },
+                {
+                    "title": format!("{prefix}-2"),
+                    "body": "Third item adds 513th class scope and must abort before item 0 commits.",
+                    "links": [{ "relation": "references", "to": target_b }],
+                }
+            ],
         })
     };
 
-    // 1. Direct `create_notes` must NOT swallow `egress_overflowed` into `Ok(results)`.
+    // 1. Direct `create_notes` must detect cumulative egress overflow BEFORE item 0 commits:
+    //    MUST fail closed with exact `BudgetExceeded` (never `Unknown` or `Ok`) and leave
+    //    `SpaceSeq` unchanged with zero created notes.
+    let seq_before_direct = fixture
+        .canonical
+        .read_space(&personal.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
     let direct_run_auth = human
         .auth()
         .for_agent_run(
@@ -9897,9 +9984,9 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         .unwrap();
     let direct_err = local
         .registry
-        .call_tool_with_egress_for_test(
+        .call_tool_with_inherited_egress_for_test(
             McpInvocationContext {
-                account: AccountContext::new(direct_run_auth, budget()),
+                account: AccountContext::new(direct_run_auth.clone(), budget()),
                 target: EgressTarget::InAppProvider {
                     provider: local.resource.id.clone(),
                     model: local.model.clone(),
@@ -9907,24 +9994,78 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                 },
                 request_key: CommandKey::from_bytes([0xEA; 16]),
             },
+            Some(full_classes_scope.clone()),
             "create_notes",
             make_overflow_payload("DirectOverflow"),
         )
         .await
         .err()
-        .expect("direct create_notes overflowing MAX_TOOL_WITNESSES must fail closed (never Ok)");
+        .expect("direct create_notes overflowing MAX_CLASS_SCOPES must fail closed (never Ok)");
     assert!(
         matches!(
-            direct_err.0,
-            PortError::Unavailable(ref op)
-                if op.effect() == notarium_core::error::CommitEffect::Unknown
-        ) || matches!(
             direct_err.0,
             PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
                 if diagnostic.reason == ValidationReason::BudgetExceeded
         ),
-        "pg={pg}: direct create_notes overflow must fail closed with Unknown/BudgetExceeded, got {:?}",
+        "pg={pg}: direct create_notes overflow must fail cleanly with BudgetExceeded before committing, got {:?}",
         direct_err.0
+    );
+    assert_eq!(
+        fixture
+            .canonical
+            .read_space(&personal.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_before_direct,
+        "pg={pg}: direct create_notes overflow must commit zero notes (SpaceSeq unchanged)"
+    );
+
+    // 1b. Direct `edit_note` on a branch already holding 1024 disclosed notes MUST fail
+    //     with `BudgetExceeded` before committing the edit (SpaceSeq unchanged).
+    let edit_err = local
+        .registry
+        .call_tool_with_inherited_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(direct_run_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xEA, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            Some(full_disclosed_scope.clone()),
+            "edit_note",
+            json!({
+                "ref": edit_target,
+                "operation": "append",
+                "content": "\nMust never commit.\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("direct edit_note overflowing 1024 disclosed_notes must fail BudgetExceeded");
+    assert!(
+        matches!(
+            edit_err.0,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: direct edit_note at 1024 disclosed_notes must fail BudgetExceeded, got {:?}",
+        edit_err.0
+    );
+    assert_eq!(
+        fixture
+            .canonical
+            .read_space(&personal.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_before_direct,
+        "pg={pg}: direct edit_note overflow must leave SpaceSeq unchanged"
     );
 
     // 2. Proposal `create_notes` must NOT swallow `egress_overflowed` into `Ok(ProposedCreates)`.
@@ -9986,7 +10127,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
     };
     let (prop_err, _) = *local
         .registry
-        .call_personal_tool_with_egress_for_test(
+        .call_personal_tool_with_inherited_egress_for_test(
             McpInvocationContext {
                 account: AccountContext::new(prop_run_auth, budget()),
                 target: EgressTarget::InAppProvider {
@@ -9997,12 +10138,13 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                 request_key: CommandKey::from_bytes([0xEC; 16]),
             },
             prop_binding,
+            Some(full_classes_scope),
             "create_notes",
             make_overflow_payload("ProposalOverflow"),
         )
         .await
         .err()
-        .expect("proposal create_notes overflowing MAX_TOOL_WITNESSES must fail closed (never Ok)");
+        .expect("proposal create_notes overflowing MAX_CLASS_SCOPES must fail closed (never Ok)");
     assert!(
         matches!(
             prop_err,
@@ -10012,12 +10154,11 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         "pg={pg}: proposal create_notes overflow must fail BudgetExceeded, got {prop_err:?}"
     );
 
-    // 3. Live `AgentRunSupervisor` chat turn on a TAINTED Personal branch so
-    //    `create_notes` routes through `proposals::prepare` (zero commits -> clean
-    //    non-`Unknown` `DomainError::ValidationFailed(BudgetExceeded)` with
-    //    `egress_overflowed == true`): proves `chats/run.rs` aborts specifically via
-    //    `failure.egress_overflowed` (not `queue::unknown_commit`) with
-    //    `RunFailure::BudgetExceeded` and EXACTLY 1 provider completion request.
+    // 3. Live `AgentRunSupervisor` chat turn on a branch that ALREADY holds 1024
+    //    disclosed notes: invoking `edit_note` on note #1025 must abort BEFORE
+    //    committing any edit via `failure.egress_overflowed` with
+    //    `RunFailure::BudgetExceeded`, unchanged note body, and EXACTLY 1 provider
+    //    completion request.
     let live_thread = ChatThreadId::from_bytes([0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     fixture
         .canonical
@@ -10042,6 +10183,76 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         )
         .await
         .unwrap();
+    let seed_run_id = AgentRunId::from_bytes([0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let seed_run_auth = human
+        .auth()
+        .for_agent_run(
+            seed_run_id.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let seed_run_ctx =
+        SpaceContext::new(seed_run_auth, personal.scope().clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            seed_run_ctx.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: live_thread.clone(),
+                run: seed_run_id.clone(),
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let seed_anchor = fixture
+        .canonical
+        .append_chat(
+            seed_run_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEE, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEE; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: live_thread.clone(),
+                    parent: notarium_core::ids::ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Seeded branch".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(full_disclosed_scope),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let seed_cleared = fixture
+        .canonical
+        .finish_run_if_queue_empty(
+            seed_run_ctx,
+            ChatRunRequest {
+                thread: live_thread.clone(),
+                expected_run: seed_run_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_cleared.outcome, FinishChatRunOutcome::Cleared);
     let human_entry = fixture
         .canonical
         .append_chat(
@@ -10056,9 +10267,9 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                 preconditions: Preconditions::default(),
                 input: AppendChat {
                     thread: live_thread.clone(),
-                    parent: notarium_core::ids::ThreadEntrySeq::ZERO,
+                    parent: seed_anchor.seq,
                     kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text("Create overflowing batch".into()),
+                    body: ChatInputBody::Text("Edit note 1025".into()),
                     tool_calls: Vec::new(),
                     compacts_through: None,
                     egress_delta: None,
@@ -10066,7 +10277,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                     proposed_diff: None,
                     proposed_effect: None,
                     referenced_notes: Vec::new(),
-                    tainted: true,
+                    tainted: false,
                 },
             },
         )
@@ -10080,7 +10291,11 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
     );
     let model_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let model_calls_srv = Arc::clone(&model_calls);
-    let tool_payload = make_overflow_payload("LiveTurnOverflow");
+    let tool_payload = json!({
+        "ref": edit_target,
+        "operation": "append",
+        "content": "\nLive turn must never commit.\n",
+    });
     let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel::<()>();
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -10097,7 +10312,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                 "tool_calls": [{
                     "function": {
                         "index": 0,
-                        "name": "create_notes",
+                        "name": "edit_note",
                         "arguments": tool_payload,
                     }
                 }]
@@ -10182,7 +10397,24 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
     assert_eq!(
         failure_code,
         Some(RunFailure::BudgetExceeded),
-        "pg={pg}: uncommitted overflowing proposal tool call must abort specifically with RunFailure::BudgetExceeded (via failure.egress_overflowed, not CommitEffect::Unknown)"
+        "pg={pg}: overflowing edit_note at 1024 disclosed_notes must abort specifically with RunFailure::BudgetExceeded"
+    );
+    let edit_after = fixture
+        .canonical
+        .get_note(
+            personal.clone(),
+            GetNote {
+                note: edit_target,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        edit_after.document.explicit_read(personal.auth()).unwrap(),
+        "# Edit 1025\n\nOriginal body.\n",
+        "pg={pg}: live turn overflowing 1024 disclosed_notes must leave target note completely unchanged"
     );
 
     supervisor.shutdown();

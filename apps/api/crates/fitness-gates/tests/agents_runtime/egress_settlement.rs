@@ -574,6 +574,203 @@ async fn exercise(pg: bool) {
     );
     wide_lease.close().await.unwrap();
 
+    // Unread `list_notes` cards must record coarse `class_scopes` only (never `disclosed_notes`):
+    // trashing an unread listed note must NOT invalidate the branch's next egress check.
+    let listed_only_note = NoteId::from_bytes([0xE5, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let listed_only_rev = fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(1, 20),
+                    hash: digest(1, 20),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: listed_only_note.clone(),
+                    parent: Some(p1.clone()),
+                    slug: "listed-only-trashable".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Listed Only\n\nUnread body.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .revision;
+    let title_only_note = NoteId::from_bytes([0xE5, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(1, 24),
+                    hash: digest(1, 24),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: title_only_note.clone(),
+                    parent: Some(p1.clone()),
+                    slug: "titleonlybeacon".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# TitleOnlyBeaconUnique\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .projections
+        .install(super::engine::ProjectionFixture {
+            view_owner: NoteRef {
+                space_id: personal.scope().space_id.clone(),
+                note_id: listed_only_note.clone(),
+            },
+            notes: vec![listed_only_note.clone(), title_only_note.clone()],
+        });
+    fixture
+        .projections
+        .omit_search_chunks_for
+        .lock()
+        .unwrap()
+        .insert(title_only_note.clone());
+    let p1_work_handle = format!("{}/work", personal_rec.slug);
+    let listed_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            in_app_ctx(&local, make_run(1, 21), 1, 21, Some(p1_ref.clone())),
+            "list_notes",
+            json!({ "project": p1_work_handle, "limit": 50 }),
+        )
+        .await
+        .expect("list_notes in p1");
+    assert!(
+        listed_res.egress.disclosed_notes.is_empty(),
+        "pg={pg}: list_notes must never insert unread cards into disclosed_notes, got {:?}",
+        listed_res.egress
+    );
+    let listed_thread =
+        ChatThreadId::from_bytes([0xE5, 1, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(1, 29),
+                    hash: digest(1, 29),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: listed_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: Some(p1.clone()),
+                    title: "Listed Unread Thread".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (_, listed_origin) = append_egress_entry(
+        &fixture,
+        &personal,
+        &listed_thread,
+        ThreadEntrySeq::ZERO,
+        &run_id(1, 22),
+        (1, 22),
+        listed_res.egress,
+    )
+    .await;
+    let mut trash_listed = Mutation {
+        identity: CommandIdentity {
+            scope: personal.scope().clone(),
+            actor: actor.clone(),
+            key: key(1, 23),
+            hash: digest(1, 23),
+        },
+        preconditions: Preconditions::default(),
+        input: DeleteNote {
+            note: listed_only_note.clone(),
+            disposition: DeleteDisposition::Trash,
+        },
+    };
+    trash_listed.preconditions.revision = Some(listed_only_rev);
+    fixture
+        .canonical
+        .delete_note(personal.clone(), trash_listed)
+        .await
+        .unwrap();
+    let mut after_trash_listed = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(p1_run_auth.clone(), budget()),
+            ProviderEgressRequest {
+                origins: vec![listed_origin],
+                primary: personal.scope().clone(),
+                project: Some(p1_ref.clone()),
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("pg: trashing an unread listed note must NOT invalidate the branch");
+    after_trash_listed.close().await.unwrap();
+
+    // Title-only / chunkless note returned by `search` and `recall` MUST record
+    // `disclosed_notes` so moving it P1 -> P2 blocks `project_only(P1)`.
+    let search_title_only = local
+        .registry
+        .call_tool_with_egress_for_test(
+            in_app_ctx(&local, make_run(1, 25), 1, 25, Some(p1_ref.clone())),
+            "search",
+            json!({ "query": "TitleOnlyBeaconUnique", "project": p1_work_handle }),
+        )
+        .await
+        .expect("search title-only note");
+    let title_only_ref = NoteRef {
+        space_id: personal.scope().space_id.clone(),
+        note_id: title_only_note.clone(),
+    };
+    assert!(
+        search_title_only
+            .egress
+            .disclosed_notes
+            .contains(&title_only_ref),
+        "pg={pg}: title-only search hit must record disclosed_notes, got {:?}",
+        search_title_only.egress
+    );
+    let recall_title_only = local
+        .registry
+        .call_tool_with_egress_for_test(
+            in_app_ctx(&local, make_run(1, 26), 1, 26, Some(p1_ref.clone())),
+            "recall",
+            json!({ "query": "TitleOnlyBeaconUnique", "project": p1_work_handle }),
+        )
+        .await
+        .expect("recall title-only note");
+    assert!(
+        recall_title_only
+            .egress
+            .disclosed_notes
+            .contains(&title_only_ref),
+        "pg={pg}: title-only recall hit must record disclosed_notes, got {:?}",
+        recall_title_only.egress
+    );
+
     // =========================================================================
     // Scenario 2: Lifecycle Matrix (project archived/trashed/restored +
     //             disclosed note trashed/restored/purged).
@@ -926,25 +1123,40 @@ async fn exercise(pg: bool) {
         )
         .await
         .unwrap();
-    let keeper_auth = fixture
-        .human
-        .auth()
-        .for_keeper(
-            run_id(3, 2),
-            personal.scope().space_id.clone(),
-            None,
-            BTreeSet::from([NoteRef {
-                space_id: personal.scope().space_id.clone(),
-                note_id: k_skill.clone(),
-            }]),
-        )
-        .unwrap();
+    let keeper_run = run_id(3, 2);
     let keeper_thread =
         ChatThreadId::from_bytes([0xE5, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let keeper_auth = EngineAuthContext::for_human(
+        notarium_core::auth::VerifiedHuman::attest(
+            actor.clone(),
+            fixture.human.auth().grant().clone(),
+            fixture.human.auth().spaces().clone(),
+            false,
+        )
+        .with_credential(notarium_core::auth::AuthenticatedCredential::ScheduledRun {
+            schedule: ScheduleId::from_bytes([0xE5, 4, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            run: keeper_run.clone(),
+            lease: LeaseEpoch::new(1).unwrap(),
+        }),
+    )
+    .for_keeper(
+        keeper_run.clone(),
+        personal.scope().space_id.clone(),
+        None,
+        BTreeSet::from([NoteRef {
+            space_id: personal.scope().space_id.clone(),
+            note_id: k_skill.clone(),
+        }]),
+    )
+    .unwrap()
+    .with_verified_keeper_log(keeper_thread.clone())
+    .unwrap();
+    let keeper_log_ctx =
+        SpaceContext::new(keeper_auth.clone(), personal.scope().clone(), budget()).unwrap();
     fixture
         .canonical
         .create_chat(
-            personal.clone(),
+            keeper_log_ctx.clone(),
             Mutation {
                 identity: CommandIdentity {
                     scope: personal.scope().clone(),
@@ -955,7 +1167,7 @@ async fn exercise(pg: bool) {
                 preconditions: Preconditions::default(),
                 input: CreateChat {
                     thread: keeper_thread.clone(),
-                    kind: ChatThreadKind::Personal,
+                    kind: ChatThreadKind::KeeperLog,
                     owner: actor.clone(),
                     project_folder: None,
                     title: "Keeper Skill Ban".into(),
@@ -964,61 +1176,184 @@ async fn exercise(pg: bool) {
         )
         .await
         .unwrap();
-    let mut keeper_bad_scope = BranchEgressScope::default();
-    keeper_bad_scope.insert_class_scope(ClassEgressScope {
+    let keeper_pin = ApprovedAbilitiesPin {
+        abilities: vec![notarium_core::ports::AbilityRef {
+            identity: notarium_core::ports::AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: personal.scope().space_id.clone(),
+                    note_id: k_skill.clone(),
+                },
+            },
+            scope: notarium_core::ports::AbilityScope::Space(personal.scope().space_id.clone()),
+            revision: k_skill_commit.value.revision.clone(),
+        }],
+        auth: None,
+        shadow_check_mutes: None,
+    };
+    // Positive control: a KeeperLog entry disclosing only the pinned Skill note
+    // via `disclosed_notes` succeeds with `ScheduledRun` + `approved_abilities`.
+    let mut keeper_ok_scope = BranchEgressScope::default();
+    keeper_ok_scope.insert_disclosed_note(NoteRef {
         space_id: personal.scope().space_id.clone(),
-        project: None,
-        class: DocClass::Skill,
+        note_id: k_skill.clone(),
     });
-    let (_, keeper_bad_origin) = append_egress_entry(
-        &fixture,
-        &personal,
-        &keeper_thread,
-        ThreadEntrySeq::ZERO,
-        &run_id(3, 3),
-        (3, 3),
-        keeper_bad_scope,
-    )
-    .await;
-    let keeper_skill_class_err = fixture
+    let keeper_ok_entry = fixture
+        .canonical
+        .append_chat(
+            keeper_log_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(3, 3),
+                    hash: digest(3, 3),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: keeper_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("keeper-ok".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(keeper_ok_scope),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let keeper_ok_origin = fixture
+        .canonical
+        .read_chat_contents(
+            keeper_log_ctx.clone(),
+            ChatContentRead {
+                thread: keeper_thread.clone(),
+                leaf: keeper_ok_entry.seq,
+                entries: vec![keeper_ok_entry.seq],
+            },
+        )
+        .await
+        .unwrap()[0]
+        .content
+        .origin();
+    let mut keeper_ok_lease = fixture
         .canonical
         .acquire_egress(
             AccountContext::new(keeper_auth.clone(), budget()),
             ProviderEgressRequest {
-                origins: vec![keeper_bad_origin],
+                origins: vec![keeper_ok_origin],
                 primary: personal.scope().clone(),
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Some(ApprovedAbilitiesPin {
-                    abilities: vec![notarium_core::ports::AbilityRef {
-                        identity: notarium_core::ports::AbilityIdentity::Note {
-                            note: NoteRef {
-                                space_id: personal.scope().space_id.clone(),
-                                note_id: k_skill.clone(),
-                            },
-                        },
-                        scope: notarium_core::ports::AbilityScope::Space(
-                            personal.scope().space_id.clone(),
-                        ),
-                        revision: k_skill_commit.value.revision.clone(),
-                    }],
-                    auth: None,
-                    shadow_check_mutes: None,
-                }),
+                approved_abilities: Some(keeper_pin.clone()),
             },
             Cancellation::default(),
         )
+        .await
+        .expect("pg: valid ScheduledRun Keeper with pinned disclosed_notes must succeed");
+    keeper_ok_lease.close().await.unwrap();
+
+    // Negative control (2 layers):
+    // (a) `append_chat` itself rejects a Keeper recording `class_scopes(Skill)`
+    //     on its `KeeperLog` with `ValidationReason::InvalidQuery`.
+    let keeper_skill_scope = ClassEgressScope {
+        space_id: personal.scope().space_id.clone(),
+        project: None,
+        class: DocClass::Skill,
+    };
+    let mut keeper_bad_scope = BranchEgressScope::default();
+    keeper_bad_scope.insert_class_scope(keeper_skill_scope.clone());
+    let keeper_append_err = fixture
+        .canonical
+        .append_chat(
+            keeper_log_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(3, 4),
+                    hash: digest(3, 4),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: keeper_thread.clone(),
+                    parent: keeper_ok_entry.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("keeper-bad".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(keeper_bad_scope),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
         .await;
     assert!(
-        keeper_skill_class_err.is_err(),
-        "pg={pg}: Keeper must NEVER admit class_scopes(Skill) in acquire_egress"
+        matches!(
+            keeper_append_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: canonical append_chat must reject Keeper class_scopes(Skill) with InvalidQuery, got {keeper_append_err:?}"
+    );
+    // (b) `ClassEgressFence::validate_class_scope` independently rejects
+    //     Keeper + `class_scopes(Skill)` with `ResourceNotFound`.
+    let keeper_fence_err = notarium_core::classes::ClassEgressFence::validate_class_scope(
+        &keeper_auth,
+        &personal_rec.space,
+        &keeper_skill_scope,
+        &notarium_core::classes::ProviderPolicy {
+            provider: local.resource.id.clone(),
+            audience: notarium_core::classes::ProviderAudience::Personal { consented: true },
+            allowed_classes: all_classes.clone(),
+        },
+    );
+    assert_eq!(
+        keeper_fence_err,
+        Err(DomainError::ResourceNotFound),
+        "pg={pg}: ClassEgressFence must NEVER admit Keeper class_scopes(Skill)"
+    );
+
+    // Non-Keeper project-confined chat running a 0-hit `list_abilities` MUST still
+    // record coarse `class_scopes(space, Some(p1), Skill)`.
+    let confined_ab_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            in_app_ctx(&local, p1_run_auth.clone(), 3, 20, Some(p1_ref.clone())),
+            "list_abilities",
+            json!({ "q": "no-matching-skill-name-xyz" }),
+        )
+        .await
+        .expect("project-confined 0-hit list_abilities");
+    assert!(
+        confined_ab_res
+            .egress
+            .class_scopes
+            .contains(&ClassEgressScope {
+                space_id: personal.scope().space_id.clone(),
+                project: Some(p1.clone()),
+                class: DocClass::Skill,
+            })
+            && confined_ab_res.egress.disclosed_notes.is_empty(),
+        "pg={pg}: project-confined 0-hit list_abilities must record project class_scopes(Skill) with empty disclosed_notes, got {:?}",
+        confined_ab_res.egress
     );
 
     // =========================================================================
-    // Scenario 4 + Gap (a): Foreign ProposedDiff taint, secret-only taint, and
-    //                       unconditional Stage-2 `cursor_b_proj` rejection
-    //                       with >= 2 Space B project abilities.
+    // Scenario 4: Foreign ProposedDiff taint, secret-only taint, and
+    //             unconditional `cursor_b_proj` rejection with >= 2 Space B
+    //             project abilities.
     // =========================================================================
     for (idx, slug) in [(1u8, "a-skill-one"), (2u8, "a-skill-two")] {
         fixture
@@ -2066,6 +2401,35 @@ async fn exercise(pg: bool) {
     );
     assert!(unknown_space_egress.is_empty());
     assert!(!unknown_space_auth.taint().has_external_read());
+
+    // Explicit consented foreign Active Space miss MUST commit TAINT_EXTERNAL_SPACE
+    // and foreign `folder_scopes` (Two-Phase Space Boundary Gate parity).
+    let foreign_miss_auth = make_run(12, 7);
+    let missing_note_id = NoteId::from_bytes([0xE5, 12, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+    let (foreign_miss_err, foreign_miss_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            in_app_ctx(&local, foreign_miss_auth.clone(), 12, 7, None),
+            "get_note",
+            json!({ "ref": missing_note_id, "space": shared_rec.slug }),
+        )
+        .await
+        .err()
+        .expect("get_note miss in consented foreign space must return ResourceNotFound");
+    assert_eq!(
+        foreign_miss_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert!(
+        foreign_miss_auth.taint().has_external_read(),
+        "pg={pg}: get_note miss in consented foreign Space must commit TAINT_EXTERNAL_SPACE"
+    );
+    assert!(
+        foreign_miss_egress
+            .spaces()
+            .contains(&shared.scope().space_id),
+        "pg={pg}: get_note miss in consented foreign Space must record foreign folder_scopes, got {foreign_miss_egress:?}"
+    );
 
     // Strict v1-only ID rejection across MCP (`get_note` with legacy non-v1 ID).
     let legacy_id_err = local

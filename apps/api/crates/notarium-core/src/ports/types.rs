@@ -814,6 +814,8 @@ pub struct ChatBranch {
     pub thread: ChatThread,
     pub entries: Vec<ChatEntry>,
     pub next_ancestor: Option<ThreadEntrySeq>,
+    /// Effective egress scope anchored at the requested `leaf` entry, if any.
+    pub leaf_egress: Option<BranchEgressScope>,
 }
 /// Oldest retained prefix of the selected prompt, hydrated from its actual branch.
 #[derive(Clone, Debug)]

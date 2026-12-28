@@ -54,13 +54,14 @@ use schema::ToolName;
 const MAX_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 const JOURNAL_TTL_MS: u64 = 7 * 86_400_000;
 
+// Fixed-size atomic metadata tokens only: variable-length strings such as
+// `title`, `path`, `nextAction`, and `degraded` are rendered in `meta_body`
+// after this header block so display truncation never severs atomic tokens.
 const HEADER_KEYS: &[&str] = &[
     "noteId",
     "spaceId",
     "folderId",
     "projectId",
-    "path",
-    "title",
     "class",
     "versionToken",
     "revision",
@@ -70,18 +71,17 @@ const HEADER_KEYS: &[&str] = &[
     "replayed",
     "proposalId",
     "nextCursor",
+    "abilitiesNextCursor",
     "truncated",
     "hasMore",
     "displayTruncated",
     "omittedItems",
-    "nextAction",
     "skillsUnavailable",
     "usedTokens",
     "outlineTruncated",
     "viewRowsTruncated",
     "unifiedPreviewTruncated",
     "previewTruncated",
-    "degraded",
 ];
 
 const TAIL_BODY_KEYS: &[&str] = &[
@@ -89,6 +89,7 @@ const TAIL_BODY_KEYS: &[&str] = &[
     "unifiedPreview",
     "context",
     "items",
+    "folders",
     "notes",
     "abilities",
     "results",
@@ -380,18 +381,18 @@ impl McpToolResult {
             return self.content[0].text.clone();
         }
         if let Some(fields) = self.display_value.as_object() {
-            let has_cursor = fields
-                .get("nextCursor")
-                .is_some_and(|value| !value.is_null());
+            let cursor_key = ["nextCursor", "abilitiesNextCursor"]
+                .into_iter()
+                .find(|key| fields.get(*key).is_some_and(|value| !value.is_null()));
             let list_key = PAGINATED_LIST_KEYS
                 .iter()
                 .copied()
                 .find(|key| fields.get(*key).and_then(Value::as_array).is_some());
-            if has_cursor && let Some(list_key) = list_key {
+            if let (Some(cursor_key), Some(list_key)) = (cursor_key, list_key) {
                 let items = fields[list_key].as_array().expect("checked array above");
                 let build = |keep: usize| -> Option<String> {
                     let mut candidate = fields.clone();
-                    candidate.remove("nextCursor");
+                    candidate.remove(cursor_key);
                     candidate.insert("displayTruncated".into(), Value::Bool(true));
                     candidate.insert(
                         "omittedItems".into(),
@@ -588,7 +589,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, PortError> {
-        box_future(|| self.call(ctx, name, args, None))
+        box_future(|| self.call(ctx, name, args, None, None))
             .await
             .map_err(|failure| failure.error)
     }
@@ -600,7 +601,20 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
-        box_future(|| self.call(ctx, name, args, None))
+        box_future(|| self.call(ctx, name, args, None, None))
+            .await
+            .map_err(|failure| Box::new((failure.error, failure.egress)))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn call_tool_with_inherited_egress_for_test(
+        &self,
+        ctx: McpInvocationContext,
+        inherited_egress: Option<BranchEgressScope>,
+        name: &str,
+        args: Value,
+    ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
+        box_future(|| self.call(ctx, name, args, None, inherited_egress))
             .await
             .map_err(|failure| Box::new((failure.error, failure.egress)))
     }
@@ -608,10 +622,11 @@ impl ToolRegistry {
     pub(crate) async fn call_tool_for_runtime(
         &self,
         ctx: McpInvocationContext,
+        inherited_egress: Option<BranchEgressScope>,
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<ToolCallFailure>> {
-        box_future(|| self.call(ctx, name, args, None)).await
+        box_future(|| self.call(ctx, name, args, None, inherited_egress)).await
     }
 
     /// A trusted Personal chat supervisor supplies the current branch and owner.
@@ -623,7 +638,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, PortError> {
-        box_future(|| self.call(ctx, name, args, Some(binding)))
+        box_future(|| self.call(ctx, name, args, Some(binding), None))
             .await
             .map_err(|failure| failure.error)
     }
@@ -636,7 +651,21 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
-        box_future(|| self.call(ctx, name, args, Some(binding)))
+        box_future(|| self.call(ctx, name, args, Some(binding), None))
+            .await
+            .map_err(|failure| Box::new((failure.error, failure.egress)))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn call_personal_tool_with_inherited_egress_for_test(
+        &self,
+        ctx: McpInvocationContext,
+        binding: PersonalToolInvocation,
+        inherited_egress: Option<BranchEgressScope>,
+        name: &str,
+        args: Value,
+    ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
+        box_future(|| self.call(ctx, name, args, Some(binding), inherited_egress))
             .await
             .map_err(|failure| Box::new((failure.error, failure.egress)))
     }
@@ -645,10 +674,11 @@ impl ToolRegistry {
         &self,
         ctx: McpInvocationContext,
         binding: PersonalToolInvocation,
+        inherited_egress: Option<BranchEgressScope>,
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<ToolCallFailure>> {
-        box_future(|| self.call(ctx, name, args, Some(binding))).await
+        box_future(|| self.call(ctx, name, args, Some(binding), inherited_egress)).await
     }
 
     /// Apply an exact canonical proposal after an explicit interactive action.
@@ -675,6 +705,7 @@ impl ToolRegistry {
         name: &str,
         mut args: Value,
         personal: Option<PersonalToolInvocation>,
+        inherited_egress: Option<BranchEgressScope>,
     ) -> Result<McpToolResult, Box<ToolCallFailure>> {
         let pre = |error: PortError| {
             Box::new(ToolCallFailure {
@@ -818,7 +849,7 @@ impl ToolRegistry {
             call_id,
             deadline,
             cancellation,
-            egress: Mutex::new(EgressAccumulator::default()),
+            egress: Mutex::new(EgressAccumulator::with_inherited(inherited_egress)),
             egress_overflowed: AtomicBool::new(false),
             selection_cache: Mutex::new(std::collections::HashMap::new()),
             tentative_plans: Mutex::new(Vec::new()),
@@ -1329,6 +1360,23 @@ pub(super) struct NarrowedSpace {
 struct EgressAccumulator {
     scope: BranchEgressScope,
     spaces: BTreeSet<SpaceId>,
+    inherited: Option<BranchEgressScope>,
+    inherited_spaces: BTreeSet<SpaceId>,
+}
+
+impl EgressAccumulator {
+    fn with_inherited(inherited: Option<BranchEgressScope>) -> Self {
+        let inherited_spaces = inherited
+            .as_ref()
+            .map(BranchEgressScope::spaces)
+            .unwrap_or_default();
+        Self {
+            scope: BranchEgressScope::default(),
+            spaces: BTreeSet::new(),
+            inherited,
+            inherited_spaces,
+        }
+    }
 }
 
 struct ToolCallContext<'a> {
@@ -2426,6 +2474,23 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, PortError> {
     serde_json::from_value(value).map_err(|_| invalid(ValidationReason::InvalidQuery))
 }
 
+fn serialized_json_len(scope: &BranchEgressScope) -> Result<usize, PortError> {
+    struct CountingWriter(usize);
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, scope)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    Ok(counter.0)
+}
+
 fn merge_delta_in_scope(
     auth: &EngineAuthContext,
     egress: &Mutex<EgressAccumulator>,
@@ -2461,12 +2526,72 @@ fn merge_delta_in_scope(
         .filter(|item| !guard.scope.disclosed_notes.contains(item))
         .count();
 
-    if base_space_count + added_spaces > MAX_PROVIDER_SOURCE_SPACES
+    let mut overflowed = base_space_count + added_spaces > MAX_PROVIDER_SOURCE_SPACES
         || guard.scope.class_scopes.len() + added_classes > BranchEgressScope::MAX_CLASS_SCOPES
         || guard.scope.folder_scopes.len() + added_folders > BranchEgressScope::MAX_FOLDER_SCOPES
         || guard.scope.disclosed_notes.len() + added_disclosed
-            > BranchEgressScope::MAX_TOOL_DISCLOSED_NOTES
-    {
+            > BranchEgressScope::MAX_TOOL_DISCLOSED_NOTES;
+
+    if !overflowed && let Some(inherited) = guard.inherited.as_ref() {
+        let mut combined_spaces = guard.inherited_spaces.clone();
+        combined_spaces.extend(guard.spaces.iter().cloned());
+        combined_spaces.extend(delta_spaces.iter().cloned());
+        if let Some(pinned) = pin {
+            combined_spaces.insert(pinned.clone());
+        }
+        let added_branch_classes = guard
+            .scope
+            .class_scopes
+            .iter()
+            .chain(delta.class_scopes.iter())
+            .filter(|item| !inherited.class_scopes.contains(*item))
+            .collect::<BTreeSet<_>>()
+            .len();
+        let added_branch_folders = guard
+            .scope
+            .folder_scopes
+            .iter()
+            .chain(delta.folder_scopes.iter())
+            .filter(|item| !inherited.folder_scopes.contains(*item))
+            .collect::<BTreeSet<_>>()
+            .len();
+        let added_branch_disclosed = guard
+            .scope
+            .disclosed_notes
+            .iter()
+            .chain(delta.disclosed_notes.iter())
+            .filter(|item| !inherited.disclosed_notes.contains(*item))
+            .collect::<BTreeSet<_>>()
+            .len();
+
+        overflowed = combined_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
+            || inherited.class_scopes.len() + added_branch_classes
+                > BranchEgressScope::MAX_CLASS_SCOPES
+            || inherited.folder_scopes.len() + added_branch_folders
+                > BranchEgressScope::MAX_FOLDER_SCOPES
+            || inherited.disclosed_notes.len() + added_branch_disclosed
+                > BranchEgressScope::MAX_DISCLOSED_NOTES;
+
+        if !overflowed
+            && (added_classes > 0 || added_folders > 0 || added_disclosed > 0)
+            && (inherited.class_scopes.len()
+                + added_branch_classes
+                + inherited.folder_scopes.len()
+                + added_branch_folders
+                + inherited.disclosed_notes.len()
+                + added_branch_disclosed
+                >= 256)
+        {
+            let mut merged = inherited.clone();
+            merged.merge_from(&guard.scope);
+            merged.merge_from(&delta);
+            if serialized_json_len(&merged)? > BranchEgressScope::MAX_BYTES {
+                overflowed = true;
+            }
+        }
+    }
+
+    if overflowed {
         let has_foreign = auth.taint().has_external_read()
             || guard.spaces.iter().any(is_foreign)
             || delta_spaces.iter().any(is_foreign);
@@ -2623,6 +2748,59 @@ mod tests {
         );
         assert!(bounded_list.contains("\"displayTruncated\": true"));
         assert!(bounded_list.contains("\"omittedItems\""));
+
+        // A legal 40 KiB note title + long path must never push `versionToken`
+        // or atomic IDs past the 32 KiB display cap.
+        let long_title_payload = json!({
+            "noteId": "nt_0123456789abcdef0123456789abcdef",
+            "spaceId": "sp_0123456789abcdef0123456789abcdef",
+            "path": format!("{}/guide.md", "nested-folder/".repeat(40)),
+            "title": "T".repeat(40 * 1024),
+            "versionToken": "rev_fedcba9876543210fedcba9876543210",
+            "content": "Body.",
+        });
+        let long_title_result = McpToolResult::new(
+            ToolName::GetNote,
+            long_title_payload,
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_long_title = long_title_result.bounded_display(32 * 1024, 8_192);
+        assert!(
+            bounded_long_title.contains("rev_fedcba9876543210fedcba9876543210"),
+            "40 KiB title must not sever versionToken: {}",
+            &bounded_long_title[..bounded_long_title.len().min(600)]
+        );
+        assert!(bounded_long_title.contains("nt_0123456789abcdef0123456789abcdef"));
+        assert!(bounded_long_title.contains("sp_0123456789abcdef0123456789abcdef"));
+
+        // `start_session` uses `abilitiesNextCursor`, which must also be stripped
+        // when the `abilities` array is truncated to fit budget.
+        let abilities: Vec<Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "ref": format!("note:sp_0123456789abcdef0123456789abcdef:nt_{i:032x}"),
+                    "name": format!("skill-{i:02}-{}", "s".repeat(60)),
+                })
+            })
+            .collect();
+        let session_result = McpToolResult::new(
+            ToolName::StartSession,
+            json!({
+                "abilities": abilities,
+                "abilitiesNextCursor": "cur_abilities_next",
+            }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_session = session_result.bounded_display(700, 400);
+        assert!(
+            !bounded_session.contains("cur_abilities_next"),
+            "truncated start_session must strip abilitiesNextCursor: {bounded_session}"
+        );
+        assert!(bounded_session.contains("\"displayTruncated\": true"));
     }
 
     #[test]

@@ -466,6 +466,7 @@ pub(super) async fn retrieve(
                         Err(error) if corpus::hidden(&error) => continue,
                         Err(error) => return Err(error),
                     }
+                    call.record_disclosed_note(reference.clone())?;
                     remaining -= title_charge;
                     best.get_or_insert(hit.score);
                     seen.insert(key);
@@ -637,6 +638,7 @@ pub(super) async fn retrieve(
                     Err(error) if corpus::hidden(&error) => continue,
                     Err(error) => return Err(error),
                 }
+                call.record_disclosed_note(reference.clone())?;
                 let mut parts = Vec::new();
                 for chunk in &hit.chunks {
                     if chunk.provenance().reference() != reference

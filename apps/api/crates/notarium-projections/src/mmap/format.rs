@@ -130,8 +130,13 @@ impl Directory {
                     }
                     continue;
                 }
+                let expected_len = match identity {
+                    NoteIdentities => 35,
+                    FolderIdentities => 36,
+                    _ => unreachable!(),
+                };
                 if offset != end
-                    || !matches!(len, 12 | 16 | 35 | 36)
+                    || len != expected_len
                     || slot[7] != 0
                     || (matches!(identity, NoteIdentities) && slot[6] != 0)
                     || (matches!(identity, FolderIdentities) && !matches!(slot[6], 1 | 2 | 4))

@@ -777,10 +777,10 @@ Explicit `space`/`project` selectors inspect that target plus
 bare `NoteId` references remain addressable across all authorized Spaces; owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
 bare-name or bare-ID lookups stay within the primary Space (and primary project
 when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
-`note:<space>:<id>` targets require Space-wide `Skill` consent and stage branch
-taint plus `skill_spaces` witness before probing the foreign catalog, settling
-on `Ok` or `commits_on_error` / foreign cursor incarnation drift and rolling
-back cleanly on transient and authentication failures. Within a pinned Space, `list_ability_mutes`
+`note:<space>:<id>` targets require Space-wide `Skill` consent and record
+branch taint plus coarse `class_scopes(Skill)` / `folder_scopes` post-admission,
+retaining them on `Ok` or `commits_on_error` and discarding them on uncommitted
+transient and authentication failures. Within a pinned Space, `list_ability_mutes`
 returns only visible notes in the exact project.
 MCP supplies the live ability version when muting a note. With an expected
 version, Control verifies the ability scope under the canonical lease that

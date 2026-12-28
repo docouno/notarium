@@ -1166,6 +1166,7 @@ async fn oldest_prefix(
                                 thread,
                                 entries,
                                 next_ancestor: None,
+                                leaf_egress: None,
                             },
                             payloads,
                             egress_scopes,

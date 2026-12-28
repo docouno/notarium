@@ -53,20 +53,68 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     )?;
     let detailed = args["responseFormat"].as_str() != Some("concise");
     let (ctx, _located) = if let Some(raw_space) = args["space"].as_str() {
-        let history = if let Ok(id) = SpaceId::parse(raw_space)
+        let live_space = if let Ok(id) = SpaceId::parse(raw_space)
             && call.auth.spaces().contains_key(&id)
         {
             session::readable_space(call, &id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?
-                .history
         } else {
-            session::space_history_by_slug(call, raw_space)
+            let history = session::space_history_by_slug(call, raw_space)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            session::readable_space(call, &history.space_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?
         };
-        let compact = call.confined_compact_space(history).await?;
-        let found = corpus::note_in_space_preflight(call, &compact, &note).await?;
+        let compact = call.confined_compact_space(live_space.history).await?;
+        let space_id = compact.scope().space_id.clone();
+        let is_foreign = call
+            .auth
+            .pinned_write_space()
+            .is_some_and(|pin| pin != &space_id && !call.auth.is_instance_space(&space_id));
+        // Two-Phase Space Boundary Gate: once an explicit foreign Active Space
+        // is admitted, entering it commits foreign scope/taint even on a
+        // post-boundary miss (`ResourceNotFound`), matching `list_notes` and
+        // `search`/`recall`.
+        let staged_boundary = if is_foreign {
+            if call.is_in_app() {
+                if compact.auth().can_access_space_wide(&space_id) {
+                    call.record_space_metadata(&space_id)?;
+                } else if let Some(project) = compact
+                    .auth()
+                    .spaces()
+                    .get(&space_id)
+                    .and_then(|grant| grant.project_root.clone())
+                {
+                    call.record_folder_scope(notarium_core::ports::FolderEgressScope {
+                        space_id: space_id.clone(),
+                        project: Some(project),
+                    })?;
+                }
+                None
+            } else {
+                Some(compact.auth().check_space_boundary(&live_space.space)?)
+            }
+        } else {
+            None
+        };
+        let found = match corpus::note_in_space_preflight(call, &compact, &note).await {
+            Ok(found) => {
+                if let Some(staged) = staged_boundary {
+                    staged.commit(compact.auth());
+                }
+                found
+            }
+            Err(err) => {
+                if let Some(staged) = staged_boundary
+                    && notarium_core::auth::PendingTaint::commits_on_error(&err)
+                {
+                    staged.commit(compact.auth());
+                }
+                return Err(err);
+            }
+        };
         (compact, found)
     } else {
         corpus::locate_note_preflight(call, &note).await?

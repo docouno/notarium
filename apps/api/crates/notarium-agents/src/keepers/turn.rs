@@ -211,8 +211,23 @@ pub(super) async fn run_keeper_turn(
             if current.head != head || current.revision != expected_revision || head_redacted {
                 return Err(conflict(&current));
             }
+            // Keeper logs reset egress on run boundaries, so inherit the leaf's
+            // egress scope only when the leaf belongs to this Keeper run.
+            let inherited_egress = branch_now
+                .entries
+                .last()
+                .is_some_and(|entry| entry.run.as_ref() == Some(turn.run))
+                .then_some(branch_now.leaf_egress)
+                .flatten();
             let (display, egress) = turn
-                .invoke(&budget, &selection, call, key.clone(), tool_display_budget)
+                .invoke(
+                    &budget,
+                    &selection,
+                    inherited_egress,
+                    call,
+                    key.clone(),
+                    tool_display_budget,
+                )
                 .await?;
             let appended_tool = turn
                 .append(
@@ -502,6 +517,7 @@ impl KeeperTurn<'_> {
         &self,
         budget: &CompletionRunBudget,
         selection: &ProviderSelection,
+        inherited_egress: Option<BranchEgressScope>,
         call: ProviderToolCall,
         key: CommandKey,
         display_budget: (usize, u64),
@@ -519,6 +535,7 @@ impl KeeperTurn<'_> {
                     },
                     request_key: key,
                 },
+                inherited_egress,
                 &call.name,
                 Value::Object(call.arguments.into_iter().collect()),
             )

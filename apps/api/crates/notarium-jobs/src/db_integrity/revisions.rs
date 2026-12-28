@@ -3035,7 +3035,12 @@ mod tests {
                 row[const { col("change_log", "rev_id") }] = Text(rev.as_str().into());
                 row[const { col("change_log", "lifecycle_state") }] = Text("active".into());
                 row[const { col("change_log", "committed_at_ms") }] = Int(1);
-                row[const { col("change_log", "folder_effects") }] = Int(0);
+                let effects = if cmd_id == "c2" && etype == "folder" && op == "edit" {
+                    2
+                } else {
+                    0
+                };
+                row[const { col("change_log", "folder_effects") }] = Int(effects);
                 if etype == "note" {
                     row[const { col("change_log", "doc_class") }] = Text("user-doc".into());
                 }
@@ -3480,9 +3485,9 @@ mod tests {
                 "INSERT INTO change_log
                     (space_id, space_seq, history_incarnation, command_id, command_first_seq,
                      command_last_seq, entity_type, entity_id, op_kind, rev_id, lifecycle_state,
-                     committed_at_ms)
-                 VALUES (?1, 1, ?2, 'c1', 1, 1, 'folder', ?3, 'create', ?4, 'active', 1),
-                        (?1, 2, ?2, 'c2', 2, 2, 'folder', ?3, 'edit', ?5, 'active', 1)",
+                     folder_effects, committed_at_ms)
+                 VALUES (?1, 1, ?2, 'c1', 1, 1, 'folder', ?3, 'create', ?4, 'active', 0, 1),
+                        (?1, 2, ?2, 'c2', 2, 2, 'folder', ?3, 'edit', ?5, 'active', 2, 1)",
                 params![
                     space.as_str(),
                     &inc,

@@ -134,7 +134,11 @@ revision. It checks this access before counting, paging or graph traversal.
 A page of links checks the requested note and the endpoints on that page. A rank change alone keeps the same note revision. An
 exact receipt for that rank still needs access to the selected text if a
 later edit supersedes it. The same rule applies to link sources and the
-view definition on each page. A gap in the journal requires a fresh cut.
+view definition on each page. When the bounded live revision journal has a gap
+(e.g., after a restart or more than 4,096 edits to existing notes), the reader
+falls back to bounded Canonical queries (`read_projection_superseded_notes_page`
+and `read_projection_revision_origins`) instead of failing with `CursorStale`,
+while pure brand-new note creates never evict prior edits from the journal.
 A retained project snapshot hides newly superseded entries until it is
 reopened. The journal indexes the last edit per note so each edge lookup
 can check for changes without scanning the journal.

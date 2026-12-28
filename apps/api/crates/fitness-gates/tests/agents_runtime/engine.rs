@@ -86,6 +86,7 @@ pub struct ProjectionFixtures {
     pub(super) fail_next_query_graph: Mutex<Option<DomainError>>,
     pub(super) fail_next_query_view: Mutex<Option<DomainError>>,
     pub(super) fail_next_search: Mutex<Option<DomainError>>,
+    pub(super) omit_search_chunks_for: Mutex<std::collections::BTreeSet<NoteId>>,
     pub(super) note_delete_calls: AtomicUsize,
     pub(super) project_bootstraps: AtomicUsize,
     after_project_bootstrap: Mutex<Option<MutationPause>>,
@@ -1648,7 +1649,7 @@ impl TestEngine {
         let query_lower = request.text.to_lowercase();
         let match_all = request.text == "runtime fixture";
         for note in fixture.notes {
-            let (card, snapshot) = match self.card(ctx, note).await {
+            let (card, snapshot) = match self.card(ctx, note.clone()).await {
                 Ok(pair) => pair,
                 Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
                 Err(error) => return Err(error),
@@ -1690,10 +1691,21 @@ impl TestEngine {
                     tokens: 16,
                 },
             )?;
+            let chunks = if self
+                .1
+                .omit_search_chunks_for
+                .lock()
+                .unwrap()
+                .contains(&note)
+            {
+                Vec::new()
+            } else {
+                vec![ClassEgressFence::search_part(part, ctx.auth())?]
+            };
             hits.push(SearchHit {
                 card,
                 score: 1.0,
-                chunks: vec![ClassEgressFence::search_part(part, ctx.auth())?],
+                chunks,
             });
             if hits.len() == usize::from(request.top_k.get()) {
                 break;

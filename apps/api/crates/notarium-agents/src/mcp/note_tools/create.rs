@@ -1114,20 +1114,43 @@ struct CreatedDraft {
     post_scope: SpaceContext,
 }
 
-async fn create_draft(
+struct StagedDraft {
+    prepared: PreparedDraft,
+    links: Vec<PreparedLink>,
+}
+
+async fn prepare_batch_draft(
     call: &ToolCallContext<'_>,
-    placement: &mut CreatePlacement,
+    placement: &CreatePlacement,
     index: u16,
     raw: Value,
-    writer_error: &mut Option<DomainError>,
-    needs_reconfine: &mut bool,
-) -> Result<CreatedDraft, PortError> {
+) -> Result<StagedDraft, PortError> {
     let bytes = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
     let draft = decode(raw)?;
     let prepared = PreparedDraft::new(call, placement, draft, false, index, Some(hash))?;
+    let links = prepare_links_journaled(call, placement, &prepared).await?;
+    Ok(StagedDraft { prepared, links })
+}
+
+async fn commit_batch_draft(
+    call: &ToolCallContext<'_>,
+    placement: &mut CreatePlacement,
+    staged: StagedDraft,
+    writer_error: &mut Option<DomainError>,
+    needs_reconfine: &mut bool,
+) -> Result<CreatedDraft, PortError> {
+    let StagedDraft { prepared, links } = staged;
+    let link_targets_key =
+        ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
+    let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
     if let Some(err) = writer_error.as_ref() {
-        return Err(PortError::Domain(err.clone()));
+        let port_err = PortError::Domain(err.clone());
+        if crate::mcp::should_abort_tentative_plans(&port_err) {
+            call.abort_tentative_key(link_targets_key).await;
+            call.abort_tentative_key(path_suffix_key).await;
+        }
+        return Err(port_err);
     }
     if *needs_reconfine && call.is_in_app() {
         // Re-confine only after a prior draft actually acquired a writer lease.
@@ -1146,13 +1169,13 @@ async fn create_draft(
             {
                 *writer_error = Some(domain.clone());
             }
+            if crate::mcp::should_abort_tentative_plans(&err) {
+                call.abort_tentative_key(link_targets_key).await;
+                call.abort_tentative_key(path_suffix_key).await;
+            }
             return Err(err);
         }
     }
-    let links = prepare_links_journaled(call, placement, &prepared).await?;
-    let link_targets_key =
-        ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
-    let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
     let result = execute(
         call,
         placement,
@@ -1527,16 +1550,42 @@ pub(super) async fn create_many(
             call.collapse_hidden(error)
         }
     };
-    let mut created = Vec::with_capacity(input.notes.len());
+    // Pass 1: validate drafts and resolve all pre-existing link targets across
+    // the full batch before any irreversible canonical write, so an egress
+    // budget overflow aborts cleanly with `BudgetExceeded` and zero creates.
+    let mut staged = Vec::with_capacity(input.notes.len());
+    for (index, raw) in input.notes.into_iter().enumerate() {
+        match Box::pin(prepare_batch_draft(call, &placement, index as u16, raw)).await {
+            Ok(item) => staged.push(Ok(item)),
+            Err(error) => {
+                if !call.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && let PortError::Domain(domain) = error
+                {
+                    staged.push(Err(domain));
+                } else {
+                    return Err(abort_item(call, error));
+                }
+            }
+        }
+    }
+    let mut created = Vec::with_capacity(staged.len());
     let mut writer_error: Option<DomainError> = None;
     let mut needs_reconfine = false;
-    // Commit independently before treating any generated ID as a valid target.
-    for (index, raw) in input.notes.into_iter().enumerate() {
-        match Box::pin(create_draft(
+    // Pass 2: commit each prepared item independently before treating any
+    // generated ID as a valid intra-batch target.
+    for row in staged {
+        let item = match row {
+            Ok(item) => item,
+            Err(domain) => {
+                created.push(Err(domain));
+                continue;
+            }
+        };
+        match Box::pin(commit_batch_draft(
             call,
             &mut placement,
-            index as u16,
-            raw,
+            item,
             &mut writer_error,
             &mut needs_reconfine,
         ))

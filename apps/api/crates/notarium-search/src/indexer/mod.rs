@@ -2435,14 +2435,17 @@ async fn catch_up_to(
             through: target.after,
             limit: PageLimit::new(page_limit)?,
         };
-        let ChangeReadResult::Log(page) = cx
+        let page = match cx
             .services
             .deps
             .changes
             .catch_up(cx.maintenance(), request)
-            .await?
-        else {
-            return Err(IndexError::Inconsistent);
+            .await
+        {
+            Ok(ChangeReadResult::Log(page)) => page,
+            Ok(_) => return Err(IndexError::Inconsistent),
+            Err(PortError::DeadlineExceeded(_)) => return Ok(CatchUpOutcome::RetryLater),
+            Err(error) => return Err(error.into()),
         };
         if page.cutoff != target.after
             || page.next.scope != target.scope

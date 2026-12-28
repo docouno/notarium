@@ -59,39 +59,38 @@ it('requests the native greeting from the renderer with no exposed bearer', asyn
   );
 });
 
-it.each([
-  scope,
-  { spaceId: 'Az09_-bcDE12', noteId: '0123456789abCDef' },
-  { spaceId: '0123456789abCDef', noteId: 'Az09_-bcDE12' },
-])('uses the core IDs in the ticket request and WebSocket protocols (%o)', async (scope) => {
-  const ticket = 'A'.repeat(22);
-  const fetcher = vi.fn<typeof fetch>(() =>
-    Promise.resolve(new Response(JSON.stringify({ ticket, expires_in: collabTicketTtlSeconds }))),
-  );
-  const socket = new EventTarget() as WebSocket;
-  const connect = vi.fn(() => socket);
-  await expect(openSidecarCollab(scope, nativeBridge(), fetcher, connect)).resolves.toBe(socket);
-  const signal = fetcher.mock.calls[0]?.[1]?.signal;
-  expect(signal).toBeInstanceOf(AbortSignal);
-  expect(fetcher).toHaveBeenCalledExactlyOnceWith(
-    new URL(`${sidecarEndpoint}/api/v1/auth/ws-ticket`),
-    {
-      body: JSON.stringify({ space_id: scope.spaceId, note_id: scope.noteId }),
-      cache: 'no-store',
-      credentials: 'omit',
-      headers: { 'content-type': 'application/json' },
-      method: 'POST',
-      redirect: 'error',
-      signal,
-    },
-  );
-  const path = `/api/v1/spaces/${scope.spaceId}/notes/${scope.noteId}/collab`;
-  expect(isCollabPath(path)).toBe(true);
-  expect(connect).toHaveBeenCalledExactlyOnceWith(`ws://127.0.0.1:43981${path}`, [
-    'notarium.collab.v1',
-    `${collabTicketPrefix}${ticket}`,
-  ]);
-});
+it.each([scope])(
+  'uses the core IDs in the ticket request and WebSocket protocols (%o)',
+  async (scope) => {
+    const ticket = 'A'.repeat(22);
+    const fetcher = vi.fn<typeof fetch>(() =>
+      Promise.resolve(new Response(JSON.stringify({ ticket, expires_in: collabTicketTtlSeconds }))),
+    );
+    const socket = new EventTarget() as WebSocket;
+    const connect = vi.fn(() => socket);
+    await expect(openSidecarCollab(scope, nativeBridge(), fetcher, connect)).resolves.toBe(socket);
+    const signal = fetcher.mock.calls[0]?.[1]?.signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+      new URL(`${sidecarEndpoint}/api/v1/auth/ws-ticket`),
+      {
+        body: JSON.stringify({ space_id: scope.spaceId, note_id: scope.noteId }),
+        cache: 'no-store',
+        credentials: 'omit',
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+        redirect: 'error',
+        signal,
+      },
+    );
+    const path = `/api/v1/spaces/${scope.spaceId}/notes/${scope.noteId}/collab`;
+    expect(isCollabPath(path)).toBe(true);
+    expect(connect).toHaveBeenCalledExactlyOnceWith(`ws://127.0.0.1:43981${path}`, [
+      'notarium.collab.v1',
+      `${collabTicketPrefix}${ticket}`,
+    ]);
+  },
+);
 
 it.each([
   { ticket: 'x'.repeat(22), expires_in: collabTicketTtlSeconds },
@@ -108,8 +107,12 @@ it.each([
 it('rejects invalid document IDs before requesting a ticket', async () => {
   const fetcher = vi.fn<typeof fetch>();
   for (const invalid of [
+    { spaceId: 'Az09_-bcDE12' },
+    { spaceId: '0123456789abCDef' },
     { spaceId: 'A'.repeat(13) },
     { spaceId: `nt_${'a'.repeat(32)}` },
+    { noteId: 'Az09_-bcDE12' },
+    { noteId: '0123456789abCDef' },
     { noteId: 'z'.repeat(16) },
     { noteId: `nt_${'A'.repeat(32)}` },
   ]) {

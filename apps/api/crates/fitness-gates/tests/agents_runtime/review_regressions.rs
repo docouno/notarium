@@ -7979,6 +7979,7 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
     } else {
         &sec_user_id
     };
+    let _ = (returned_ln_id, expected_peeked_id);
     assert!(
         list_ovf
             .egress
@@ -7988,15 +7989,8 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
                 project: Some(sec_p1.folder_id.clone()),
                 class: DocClass::UserDoc,
             })
-            && list_ovf.egress.disclosed_notes.contains(&NoteRef {
-                space_id: sec_s.history.space_id.clone(),
-                note_id: returned_ln_id.clone(),
-            })
-            && !list_ovf.egress.disclosed_notes.contains(&NoteRef {
-                space_id: sec_s.history.space_id.clone(),
-                note_id: expected_peeked_id.clone(),
-            }),
-        "pg={pg}: list_notes emitting nextCursor under InAppProvider must record project class scope and only the returned note (not the peeked overflow item), got {:?}",
+            && list_ovf.egress.disclosed_notes.is_empty(),
+        "pg={pg}: list_notes emitting nextCursor under InAppProvider must record coarse project class scope without inserting listed cards into disclosed_notes, got {:?}",
         list_ovf.egress
     );
 

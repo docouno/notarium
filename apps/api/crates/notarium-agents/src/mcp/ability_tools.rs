@@ -1090,24 +1090,35 @@ async fn collect_candidates_in_scope(
         if !can_read_skills {
             continue;
         }
-        let wide_selection = if call.is_in_app() && ctx.auth().can_access_space_wide(&space_id) {
+        let selection = if call.is_in_app() {
             match call.provider_selection(&ctx).await {
-                Ok(selection) => selection.filter(|sel| sel.project_only.is_none()),
+                Ok(selection) => selection,
                 Err(err) if corpus::hidden(&err) => continue,
                 Err(err) => return Err(err),
             }
         } else {
             None
         };
-        let is_wide = wide_selection.is_some();
+        let is_wide = ctx.auth().can_access_space_wide(&space_id)
+            && selection
+                .as_ref()
+                .is_some_and(|sel| sel.project_only.is_none());
         let skills_allowed = !matches!(ctx.auth().kind(), PrincipalKind::Keeper(_))
-            && wide_selection
+            && selection
                 .as_ref()
                 .is_some_and(|sel| sel.policy.allowed_classes.contains(&DocClass::Skill));
         if call.is_in_app() && skills_allowed {
+            let project = if is_wide {
+                None
+            } else {
+                selection
+                    .as_ref()
+                    .and_then(|sel| sel.project_only.as_ref().map(|p| p.folder_id.clone()))
+                    .or_else(|| proj_folder.clone())
+            };
             call.record_class_scope(ClassEgressScope {
                 space_id: space_id.clone(),
-                project: (!is_wide).then(|| proj_folder.clone()).flatten(),
+                project,
                 class: DocClass::Skill,
             })?;
         }

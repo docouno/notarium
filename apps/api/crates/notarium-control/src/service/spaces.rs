@@ -426,8 +426,7 @@ impl ControlService {
             if let Some((revision,saved))=command.replay::<CreatedSpace>(tx.inner_mut()).await? {return Ok((revision,saved,true));}
             expect_revision(&actor,command.identity.expected)?;
             let now=self.clock.now_ms()?;
-            // Legacy IDs retain their spelling on replay. A new Space uses
-            // its ID as a case-folded catalog slug, so require a minted v1 ID.
+            // A new Space uses its native v1 ID as a case-folded catalog slug.
             let space=SpaceId::parse(request.input.id.as_str())?;
             let operation=stage_space(tx.inner_mut(),command.identity.clone(),request.input,now).await?;
             let revision=next(actor.revision)?;

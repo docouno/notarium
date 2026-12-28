@@ -15,8 +15,8 @@ before shutting down canonical storage.
   English and Russian prose use case folding and stemming. Exact fields retain
   code identifiers and path terms. Quoted clauses match phrase positions.
   Queries run score-thresholded top-K collection across segments, building a
-  per-segment ordinal bitmap upfront when a structural filter narrows the
-  candidate set to at most 4,096 notes (`SELECTIVE_NOTE_MASK_LIMIT`). Clause
+  per-segment ordinal bitmap eagerly for up to 32 notes and lazily (on
+  rejection threshold) for up to 4,096 notes (`SELECTIVE_NOTE_MASK_LIMIT`). Clause
   queries require a quorum (`1` clause for 1–2 clauses, `2` for 3–4 clauses, and
   `ceil(3 * count / 5)` for 5 or more); queries with more than two clauses fall
   back to single-clause matching only when fewer than `min(top_k, 10)` hits

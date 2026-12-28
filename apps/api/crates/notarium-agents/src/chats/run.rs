@@ -505,6 +505,7 @@ impl AgentRunSupervisor {
                         &budget,
                         &selection,
                         leaf,
+                        current.leaf_egress,
                         call,
                         call_id.clone(),
                         tool_display_budget,
@@ -669,6 +670,7 @@ impl AgentRunSupervisor {
         budget: &CompletionRunBudget,
         selection: &ProviderSelection,
         leaf: ThreadEntrySeq,
+        inherited_egress: Option<BranchEgressScope>,
         call: ProviderToolCall,
         key: CommandKey,
         display_budget: (usize, u64),
@@ -702,13 +704,14 @@ impl AgentRunSupervisor {
                         leaf,
                         owner: AccountContext::new(run.owner_auth.clone(), ctx.budget),
                     },
+                    inherited_egress,
                     &call.name,
                     args,
                 )
                 .await
         } else {
             registry
-                .call_tool_for_runtime(invocation, &call.name, args)
+                .call_tool_for_runtime(invocation, inherited_egress, &call.name, args)
                 .await
         };
         if let Err(failure) = &result
