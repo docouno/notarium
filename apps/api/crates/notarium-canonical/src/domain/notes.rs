@@ -12,7 +12,7 @@ use notarium_core::{
         BodyIdentity, ContentDigest, HeaderIdentity, LeaseEpoch, LineageEpoch, NoteId, RevisionId,
         SpaceId, SpaceSeq,
     },
-    model::{FolderRef, Lifecycle, NoteRef, PathTarget, SnapshotCut},
+    model::{FolderRef, Lifecycle, NoteRef, SnapshotCut},
     patch::{CarrierEditOrigin, CarrierPatchPlan, HeaderMutation},
     ports::{
         AbilityScope, AcceptBatch, BatchItem, BatchResult, Committed, ConfirmedChatStep,
@@ -52,8 +52,8 @@ use crate::{
     domain::common::{
         CommandDeadline, FolderAncestryCache, NoteHeadRow, SpaceSchemaRevision,
         StoredCommittedNotePlacementV1, StoredCommittedNoteRevV1, StoredCommittedSchemaRevV1,
-        StoredExternalObsReceiptV1, UpdateSpaceSchema, active_note_sibling_exists_tx,
-        build_resource_facts_tx, check_collab_preconditions_tx, derive_command_identity_spec,
+        StoredExternalObsReceiptV1, UpdateSpaceSchema, build_resource_facts_tx,
+        check_collab_preconditions_tx, derive_command_identity_spec,
         enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, insert_note_alias_tx,
         is_note_room_active_tx, load_current_space_schema_tx, load_folder_ancestry_tx,
         load_note_head_row_opt_tx, load_note_head_row_tx, note_rank_version_digest,
@@ -920,7 +920,7 @@ async fn prepare_create_note_tx(
             resolved,
             super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. }
         );
-    let prechecked_note_id = if unconfirmed_ensure {
+    let mut prechecked_note_id = if unconfirmed_ensure {
         if folder_page {
             auth.folder_mutation_class(&space.scope.space_id)?;
         }
@@ -986,28 +986,36 @@ async fn prepare_create_note_tx(
                 .for_folder(&space.space, folder_class);
         auth.authorize_direct_write(&folder_facts, &folder_facts)?;
     }
+    // Unify visible NoteId collision precedence across `Existing` and
+    // `EnsureSuffix`: once the destination is authorized, reject visible live
+    // NoteId collisions BEFORE sibling probes while deferring hidden/purged IDs.
+    if prechecked_note_id.is_none() {
+        prechecked_note_id = Some(
+            super::common::check_visible_note_id_collision_tx(tx, &space.space, auth, note).await?,
+        );
+    }
+    let mut hidden_sibling_collision = false;
     if planned.missing.is_empty() {
-        if active_note_sibling_exists_tx(
+        match super::common::check_note_sibling_collision_tx(
             tx,
-            &space.scope.space_id,
+            &space.space,
+            &space.root_folder_id,
+            Some(auth),
             &planned.nearest_folder,
+            slug,
             slug_fold,
             None,
+            true,
         )
-        .await?
+        .await
         {
-            let conflict_parent = (planned.nearest_folder != space.root_folder_id)
-                .then(|| planned.nearest_folder.clone());
-            return Err(DomainError::PathConflict {
-                target: PathTarget {
-                    space_id: space.scope.space_id.clone(),
-                    parent: conflict_parent,
-                    component: slug.to_owned(),
-                },
+            Ok(()) => {}
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                hidden_sibling_collision = true;
             }
-            .into());
+            Err(err) => return Err(err),
         }
-        super::common::check_note_portable_folder_collision_tx(
+        match super::common::check_note_portable_folder_collision_tx(
             tx,
             &space.space,
             &space.root_folder_id,
@@ -1017,19 +1025,25 @@ async fn prepare_create_note_tx(
             slug_fold,
             true,
         )
-        .await?;
+        .await
+        {
+            Ok(()) => {}
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                hidden_sibling_collision = true;
+            }
+            Err(err) => return Err(err),
+        }
     }
     if planned.missing.is_empty() {
         enforce_abilities_folder_note_cap_tx(tx, space, &anc, class, None).await?;
     }
-    match prechecked_note_id {
-        Some(super::common::NoteIdPrecheck::Available) => {}
-        Some(super::common::NoteIdPrecheck::DeferredUnavailable) => {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        None => {
-            super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
-        }
+    if hidden_sibling_collision
+        || matches!(
+            prechecked_note_id,
+            Some(super::common::NoteIdPrecheck::DeferredUnavailable)
+        )
+    {
+        return Err(DomainError::ResourceNotFound.into());
     }
     Ok(PreparedCreateNote {
         planned,
@@ -2475,25 +2489,18 @@ pub(crate) fn build_carrier_replacement_intent(
                     _ => (head.slug.clone(), head.slug_fold.clone()),
                 };
                 if restarting || final_slug_fold != head.slug_fold {
-                    if active_note_sibling_exists_tx(
+                    super::common::check_note_sibling_collision_tx(
                         tx,
-                        &scope_cl.space_id,
+                        &item_ctx.space,
+                        &item_ctx.root_folder_id,
+                        Some(&auth),
                         &head.parent_folder_id,
+                        &final_slug,
                         &final_slug_fold,
                         Some(&note_id),
+                        true,
                     )
-                    .await?
-                    {
-                        return Err(DomainError::PathConflict {
-                            target: PathTarget {
-                                space_id: scope_cl.space_id.clone(),
-                                parent: (head.parent_folder_id != item_ctx.root_folder_id)
-                                    .then_some(head.parent_folder_id.clone()),
-                                component: final_slug,
-                            },
-                        }
-                        .into());
-                    }
+                    .await?;
                     super::common::check_note_portable_folder_collision_tx(
                         tx,
                         &item_ctx.space,
@@ -2940,27 +2947,27 @@ fn build_trash_or_restore_intent(
                                 DomainError::validation(ValidationReason::InvalidState).into()
                             );
                         }
-                        if active_note_sibling_exists_tx(
+                        let mut hidden_collision = false;
+                        match super::common::check_note_sibling_collision_tx(
                             tx,
-                            &scope_cl.space_id,
+                            &item_ctx.space,
+                            &item_ctx.root_folder_id,
+                            Some(&auth),
                             &head.parent_folder_id,
+                            &head.slug,
                             &head.slug_fold,
                             Some(&note_id),
+                            true,
                         )
-                        .await?
+                        .await
                         {
-                            let report_parent = (head.parent_folder_id != item_ctx.root_folder_id)
-                                .then_some(head.parent_folder_id.clone());
-                            return Err(DomainError::PathConflict {
-                                target: PathTarget {
-                                    space_id: scope_cl.space_id.clone(),
-                                    parent: report_parent,
-                                    component: head.slug.clone(),
-                                },
+                            Ok(()) => {}
+                            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                hidden_collision = true;
                             }
-                            .into());
+                            Err(err) => return Err(err),
                         }
-                        super::common::check_note_portable_folder_collision_tx(
+                        match super::common::check_note_portable_folder_collision_tx(
                             tx,
                             &item_ctx.space,
                             &item_ctx.root_folder_id,
@@ -2970,7 +2977,14 @@ fn build_trash_or_restore_intent(
                             &head.slug_fold,
                             true,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                hidden_collision = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
                         enforce_abilities_folder_note_cap_tx(
                             tx,
                             &live_space,
@@ -2979,6 +2993,9 @@ fn build_trash_or_restore_intent(
                             Some(&note_id),
                         )
                         .await?;
+                        if hidden_collision {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                         (Lifecycle::Active, "restore", "restore_note")
                     }
                     DeleteDisposition::Purge => unreachable!(),
@@ -3995,31 +4012,31 @@ fn build_move_note_intent(
                     }
                 }
 
+                let mut hidden_collision = false;
                 if !creating_folders
                     && (planned.nearest_folder != head.parent_folder_id
                         || new_slug_fold != head.slug_fold)
                 {
-                    if active_note_sibling_exists_tx(
+                    match super::common::check_note_sibling_collision_tx(
                         tx,
-                        &scope_cl.space_id,
+                        &live_space.space,
+                        &item_ctx.root_folder_id,
+                        Some(&auth),
                         &planned.nearest_folder,
+                        &slug,
                         &new_slug_fold,
                         Some(&note_id),
+                        true,
                     )
-                    .await?
+                    .await
                     {
-                        let conflict_parent = (planned.nearest_folder != item_ctx.root_folder_id)
-                            .then(|| planned.nearest_folder.clone());
-                        return Err(DomainError::PathConflict {
-                            target: PathTarget {
-                                space_id: scope_cl.space_id.clone(),
-                                parent: conflict_parent,
-                                component: slug.clone(),
-                            },
+                        Ok(()) => {}
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                            hidden_collision = true;
                         }
-                        .into());
+                        Err(err) => return Err(err),
                     }
-                    super::common::check_note_portable_folder_collision_tx(
+                    match super::common::check_note_portable_folder_collision_tx(
                         tx,
                         &live_space.space,
                         &item_ctx.root_folder_id,
@@ -4029,7 +4046,14 @@ fn build_move_note_intent(
                         &new_slug_fold,
                         true,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                            hidden_collision = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 if planned.missing.is_empty() && planned.nearest_folder != head.parent_folder_id {
                     enforce_abilities_folder_note_cap_tx(
@@ -4040,6 +4064,9 @@ fn build_move_note_intent(
                         Some(&note_id),
                     )
                     .await?;
+                }
+                if hidden_collision {
+                    return Err(DomainError::ResourceNotFound.into());
                 }
 
                 let digest = head.content_digest.ok_or_else(|| {
@@ -7928,24 +7955,18 @@ pub(crate) async fn update_space_schema_impl(
                     .as_ref()
                     .is_none_or(|ex| ex.parent_folder_id != parent_id || ex.slug_fold != slug_fold);
                 if placement_changed {
-                    if active_note_sibling_exists_tx(
+                    super::common::check_note_sibling_collision_tx(
                         tx,
-                        &scope_cl.space_id,
+                        &item_ctx.space,
+                        &item_ctx.root_folder_id,
+                        Some(&auth),
                         &parent_id,
+                        &input.slug,
                         &slug_fold,
                         existing_note.as_ref().map(|ex| &ex.note_id),
+                        true,
                     )
-                    .await?
-                    {
-                        return Err(DomainError::PathConflict {
-                            target: PathTarget {
-                                space_id: scope_cl.space_id.clone(),
-                                parent: input.parent.clone(),
-                                component: input.slug.clone(),
-                            },
-                        }
-                        .into());
-                    }
+                    .await?;
                     super::common::check_note_portable_folder_collision_tx(
                         tx,
                         &item_ctx.space,

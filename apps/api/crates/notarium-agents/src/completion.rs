@@ -420,7 +420,8 @@ pub(crate) fn bounded_tool_text_within(text: &str, max_bytes: usize, max_tokens:
 
 /// Returns a valid JSON error payload `{"error":"<code>"}` if it fits inside
 /// both `max_bytes` and `max_tokens`; otherwise falls back to `{}` when 2 bytes
-/// and 1 token fit, or an empty string. Never slices JSON mid-object.
+/// and `completion_text_estimate("{}")` tokens (2 tokens under the default
+/// estimator) fit, or an empty string. Never slices JSON mid-object.
 pub(crate) fn bounded_tool_error_within(code: &str, max_bytes: usize, max_tokens: u64) -> String {
     let byte_cap = max_bytes.min(TOOL_DISPLAY_BYTES);
     if max_tokens == 0 || byte_cap == 0 {

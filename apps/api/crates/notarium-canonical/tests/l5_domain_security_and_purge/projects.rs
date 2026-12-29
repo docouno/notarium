@@ -949,6 +949,302 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
         }
     }
 
+    // Hidden Space-only note exact-slug sibling collision & Existing vs
+    // EnsureSuffix precheck parity:
+    // - `create_note` (`Existing`), `create_note_at` (`EnsureSuffix`),
+    //   `rename_note`, and `move_note` by a project-pinned caller colliding
+    //   with hidden Space-only Profile note `private-profile-211` must all
+    //   fail closed with `ResourceNotFound` (never `PathConflict`), while the
+    //   space-wide owner still observes `PathConflict`.
+    // - Passing a visible existing `NoteId` alongside a colliding visible
+    //   sibling slug must return `RevisionConflict` identically across both
+    //   `Existing` and `EnsureSuffix`.
+    {
+        let hidden_slug = "private-profile-211";
+        let hidden_profile_note = sample_note_id(211);
+        let visible_existing = store
+            .create_note(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(220),
+                        parent: Some(destination.clone()),
+                        slug: "visible-sibling-220".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Visible Sibling\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let movable_note = store
+            .create_note(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(221),
+                        parent: Some(origin.clone()),
+                        slug: "movable-221".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Movable Note\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let renameable_note = store
+            .create_note(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(222),
+                        parent: Some(destination.clone()),
+                        slug: "renameable-222".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Renameable Note\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+
+        // 1. Existing vs EnsureSuffix create against hidden Profile note (with
+        //    both fresh NoteId and hidden DeferredUnavailable NoteId).
+        for (probe_note, slug) in [
+            (sample_note_id(223), hidden_slug),
+            (hidden_profile_note.clone(), hidden_slug),
+            (hidden_profile_note.clone(), "absent-slug-223"),
+        ] {
+            let err_existing = store
+                .create_note(
+                    pin.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNote {
+                            folder_page: false,
+                            note: probe_note.clone(),
+                            parent: Some(destination.clone()),
+                            slug: slug.into(),
+                            class: DocClass::UserDoc,
+                            carrier: "# Probe\n".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err_existing,
+                PortError::Domain(DomainError::ResourceNotFound),
+                "pinned Existing create must return ResourceNotFound for slug={slug}"
+            );
+            let err_ensure = store
+                .create_note_at(
+                    pin.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNoteAt {
+                            folder_page: false,
+                            note: probe_note,
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base: Some(destination.clone()),
+                                suffix: String::new(),
+                            },
+                            slug: slug.into(),
+                            class: DocClass::UserDoc,
+                            carrier: "# Probe\n".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err_ensure,
+                PortError::Domain(DomainError::ResourceNotFound),
+                "pinned EnsureSuffix create must return ResourceNotFound for slug={slug}"
+            );
+        }
+
+        // Space-wide owner still sees PathConflict on the visible Profile note.
+        let owner_create_err = store
+            .create_note(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(224),
+                        parent: Some(destination.clone()),
+                        slug: hidden_slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Owner Probe\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            owner_create_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ));
+
+        // 2. Existing vs EnsureSuffix order parity: visible existing NoteId
+        //    takes precedence over colliding visible sibling slug in BOTH modes.
+        let err_existing_id = store
+            .create_note(
+                pin.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: visible_existing.note.clone(),
+                        parent: Some(destination.clone()),
+                        slug: "visible-sibling-220".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Id Collision\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_existing_id,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "Existing create with visible occupied NoteId must return RevisionConflict: {err_existing_id:?}"
+        );
+        let err_ensure_id = store
+            .create_note_at(
+                pin.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: visible_existing.note.clone(),
+                        destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                            base: Some(destination.clone()),
+                            suffix: String::new(),
+                        },
+                        slug: "visible-sibling-220".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Id Collision\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_ensure_id,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "EnsureSuffix create with visible occupied NoteId must return RevisionConflict: {err_ensure_id:?}"
+        );
+
+        // 3. rename_note and move_note colliding with hidden Profile note return
+        //    ResourceNotFound for project-pinned caller, PathConflict for owner.
+        let pinned_rename_err = store
+            .rename_note(
+                pin.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    renameable_note.revision.clone(),
+                    notarium_core::ports::RenameNote {
+                        note: renameable_note.note.clone(),
+                        slug: hidden_slug.into(),
+                        title: None,
+                        plan: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pinned_rename_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        );
+        let owner_rename_err = store
+            .rename_note(
+                ctx.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    renameable_note.revision.clone(),
+                    notarium_core::ports::RenameNote {
+                        note: renameable_note.note.clone(),
+                        slug: hidden_slug.into(),
+                        title: None,
+                        plan: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            owner_rename_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ));
+
+        let pinned_move_err = store
+            .move_note(
+                pin.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    movable_note.revision.clone(),
+                    notarium_core::ports::MoveNote {
+                        note: movable_note.note.clone(),
+                        parent: Some(destination.clone()),
+                        slug: hidden_slug.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pinned_move_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        );
+        let owner_move_err = store
+            .move_note(
+                ctx.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    movable_note.revision.clone(),
+                    notarium_core::ports::MoveNote {
+                        note: movable_note.note.clone(),
+                        parent: Some(destination.clone()),
+                        slug: hidden_slug.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            owner_move_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ));
+    }
+
     // Explicitly verify `contains_project == true` on a no-op + rename + replay
     // for a folder containing a nested project so both boolean branches and
     // receipt-only no-ops are pinned independently.

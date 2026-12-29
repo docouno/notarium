@@ -2285,7 +2285,8 @@ async fn has_any_overlays_in_space_tx(
 pub const ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL: &str = ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE;
 
 const ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE: &str =
-    "SELECT nh.parent_folder_id, nh.slug_fold, nh.note_id
+    "SELECT nh.parent_folder_id, nh.slug_fold, nh.note_id, nh.doc_class,
+            nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
      FROM json_each(?) AS k
      CROSS JOIN note_heads nh
      WHERE nh.space_id = ?
@@ -2321,7 +2322,16 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
     unique_pairs.sort_unstable();
     unique_pairs.dedup();
 
-    let rows: Vec<(String, String, String)> = match tx {
+    type NoteOccupantRow = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<NoteOccupantRow> = match tx {
         BackendConn::Sqlite(conn) => {
             let pairs_json = serde_json::to_string(&unique_pairs).map_err(|err| {
                 internal_not_committed("sqlite_rb_slug_pairs_json", err.to_string())
@@ -2341,6 +2351,10 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
                         r.get("parent_folder_id"),
                         r.get("slug_fold"),
                         r.get("note_id"),
+                        r.get("doc_class"),
+                        r.get("memory_slot_kind"),
+                        r.get("memory_slot_owner"),
+                        r.get("memory_slot_category"),
                     )
                 })
                 .collect()
@@ -2349,7 +2363,8 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
             let parents: Vec<&str> = unique_pairs.iter().map(|(p, _)| *p).collect();
             let slugs: Vec<&str> = unique_pairs.iter().map(|(_, s)| *s).collect();
             let fetched = sqlx::query(
-                "SELECT nh.parent_folder_id, nh.slug_fold, nh.note_id
+                "SELECT nh.parent_folder_id, nh.slug_fold, nh.note_id, nh.doc_class,
+                        nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
                  FROM UNNEST($2::TEXT[], $3::TEXT[]) AS k(pf, sf)
                  JOIN note_heads nh
                    ON nh.space_id = $1
@@ -2370,18 +2385,35 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
                         r.get("parent_folder_id"),
                         r.get("slug_fold"),
                         r.get("note_id"),
+                        r.get("doc_class"),
+                        r.get("memory_slot_kind"),
+                        r.get("memory_slot_owner"),
+                        r.get("memory_slot_category"),
                     )
                 })
                 .collect()
         }
     };
 
-    let mut non_eligible_occupants: HashMap<(String, String), ()> = HashMap::new();
-    for (p_raw, sf, nid_raw) in rows {
+    let mut non_eligible_occupants: HashMap<
+        (String, String),
+        super::common::ActiveNoteSiblingInfo,
+    > = HashMap::new();
+    for (p_raw, sf, nid_raw, doc_class_raw, slot_kind, slot_owner, slot_category) in rows {
         let nid = NoteId::parse(&nid_raw)
             .map_err(|_| internal_not_committed("corrupt_collision_nid", "invalid NoteId"))?;
         if !eligible_notes.contains(&nid) {
-            non_eligible_occupants.insert((p_raw, sf), ());
+            let doc_class = crate::codec::doc_class_from_db(&doc_class_raw)?;
+            let memory_slot =
+                super::common::decode_memory_slot(space_id, slot_kind, slot_owner, slot_category)?;
+            non_eligible_occupants.insert(
+                (p_raw, sf),
+                super::common::ActiveNoteSiblingInfo {
+                    note_id: nid,
+                    doc_class,
+                    memory_slot,
+                },
+            );
         }
     }
 
@@ -2454,8 +2486,22 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
     }
 
     for (parent_id, slug_fold, slug, is_root_child) in checks {
-        if non_eligible_occupants.contains_key(&(parent_id.as_str().to_owned(), slug_fold.clone()))
+        if let Some(occupant) =
+            non_eligible_occupants.get(&(parent_id.as_str().to_owned(), slug_fold.clone()))
         {
+            let (facts, _) = super::common::build_resource_facts_tx(
+                tx,
+                space,
+                parent_id,
+                occupant.doc_class,
+                occupant.memory_slot.as_ref(),
+                Some(occupant.note_id.clone()),
+                true,
+            )
+            .await?;
+            if auth.can_view_resource(&facts).is_err() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             return Err(DomainError::PathConflict {
                 target: PathTarget {
                     space_id: space_id.clone(),

@@ -164,7 +164,7 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         format!(
             "# {title}\n\n{}\n\n```nota\nname: Boundary table\ntype: table\n```\n\n{}\n",
             "A".repeat(prefix_len),
-            "B".repeat(256),
+            "B".repeat(1_200),
         )
     };
     let probe_created = call(
@@ -194,12 +194,13 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         .text
         .find("[nota view] ")
         .expect("concise get_note display must embed [nota view] line");
-    // Reserve ~40 bytes inside the `[nota view] ` line before 32 KiB so the
-    // raw byte cut lands right inside `viewRef`.
+    // Reserve ~90 bytes inside the `[nota view] ` line before 32 KiB so even
+    // after adding `displayTruncated` (~28B) + `…[truncated]` (14B) + closing
+    // overhead (~8B), the raw byte cut lands strictly inside `viewRef`.
     let straddle_prefix =
-        usize::try_from(probe_prefix as isize + (32 * 1024_isize - (view_offset as isize + 40)))
+        usize::try_from(probe_prefix as isize + (32 * 1024_isize - (view_offset as isize + 90)))
             .expect("straddle prefix must stay positive");
-    let fit_prefix = straddle_prefix.saturating_sub(300);
+    let fit_prefix = straddle_prefix.saturating_sub(900);
 
     let straddle_created = call(
         fixture,
@@ -231,8 +232,8 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         .find("[nota view] ")
         .unwrap();
     assert!(
-        straddle_view_pos < 32 * 1024 && straddle_view_pos + 100 > 32 * 1024,
-        "test fixture must place [nota view] across the 32 KiB boundary (pos={straddle_view_pos})"
+        straddle_view_pos + 60 < 32 * 1024 && straddle_view_pos + 130 > 32 * 1024,
+        "test fixture must place [nota view] strictly across the post-overhead 32 KiB cut (pos={straddle_view_pos})"
     );
     let bounded_concise = concise_straddle.bounded_display_for_test(32 * 1024, 16_384);
     assert!(bounded_concise.len() <= 32 * 1024);
@@ -244,6 +245,28 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     assert!(
         !concise_content.contains("[nota view]"),
         "straddling [nota view] must be dropped atomically rather than severed"
+    );
+
+    let detailed_straddle = call(
+        fixture,
+        account,
+        150,
+        "get_note",
+        json!({"ref": straddle_note_id, "responseFormat": "detailed"}),
+    )
+    .await
+    .unwrap();
+    let bounded_detailed_straddle = detailed_straddle.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_detailed_straddle.len() <= 32 * 1024);
+    let parsed_detailed_straddle =
+        check_bounded_json_and_views("get_note detailed straddle", &bounded_detailed_straddle);
+    assert_eq!(parsed_detailed_straddle["displayTruncated"], true);
+    assert!(
+        !parsed_detailed_straddle["content"]
+            .as_str()
+            .unwrap()
+            .contains("[nota view]"),
+        "detailed get_note must also drop straddling inline [nota view] atomically"
     );
 
     let fit_created = call(
@@ -301,9 +324,8 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         parsed_detailed["content"]
             .as_str()
             .unwrap()
-            .contains(expected_view_ref)
-            || bounded_detailed.contains(expected_view_ref),
-        "detailed get_note must retain intact viewRef: {bounded_detailed}"
+            .contains(expected_view_ref),
+        "detailed get_note fit must retain intact viewRef directly inside content: {bounded_detailed}"
     );
 
     let found = call(

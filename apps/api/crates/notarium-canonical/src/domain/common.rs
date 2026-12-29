@@ -3283,32 +3283,6 @@ pub(crate) async fn build_resource_facts_tx(
     Ok(anc.for_resource(space, class, memory_slot, note))
 }
 
-pub(crate) async fn authorized_collision_revision_tx(
-    tx: &mut BackendConn<'_>,
-    space: &Space,
-    auth: &notarium_core::auth::EngineAuthContext,
-    note: &NoteId,
-) -> Result<Option<RevisionId>, PortError> {
-    let Some(head) = load_note_head_row_opt_tx(tx, &space.id, note).await? else {
-        return Ok(None);
-    };
-    if head.lifecycle == Lifecycle::Purged {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let (facts, _) = build_resource_facts_tx(
-        tx,
-        space,
-        &head.parent_folder_id,
-        head.doc_class,
-        head.memory_slot.as_ref(),
-        Some(head.note_id.clone()),
-        false,
-    )
-    .await?;
-    auth.authorize_direct_write(&facts, &facts)?;
-    Ok(Some(head.head_rev_id))
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NoteIdPrecheck {
     /// Neither `revision_purge_fences` nor `note_heads` contains `note` in this TX.
@@ -3318,11 +3292,11 @@ pub(crate) enum NoteIdPrecheck {
     DeferredUnavailable,
 }
 
-/// Pre-descent collision check for unconfirmed `EnsureSuffix` creates:
-/// rejects ONLY when `note` already exists as a live unpurged note visible
-/// to `auth`, so a known visible collision cannot probe hidden/locked suffixes
-/// while hidden/purged IDs behave identically to fresh IDs before sibling checks.
-/// Returns `NoteIdPrecheck` so callers avoid repeating PK lookups in the same TX.
+/// Checks whether `note` collides with an existing live unpurged note visible
+/// to `auth`: rejects immediately with `RevisionConflict` (or write authority
+/// error) on visible collisions while deferring hidden/purged IDs via
+/// `NoteIdPrecheck::DeferredUnavailable` so they behave identically to fresh
+/// IDs before sibling and cap checks.
 pub(crate) async fn check_visible_note_id_collision_tx(
     tx: &mut BackendConn<'_>,
     space: &Space,
@@ -3366,64 +3340,6 @@ pub(crate) async fn check_visible_note_id_collision_tx(
     .into())
 }
 
-pub(crate) async fn check_new_note_id_available_tx(
-    tx: &mut BackendConn<'_>,
-    space: &Space,
-    auth: &notarium_core::auth::EngineAuthContext,
-    note: &NoteId,
-) -> Result<(), PortError> {
-    if crate::runtime::is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await? {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    if let Some(current) = authorized_collision_revision_tx(tx, space, auth, note).await? {
-        return Err(DomainError::RevisionConflict {
-            current,
-            lineage: None,
-        }
-        .into());
-    }
-    Ok(())
-}
-
-pub(crate) async fn active_note_sibling_exists_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-    parent_folder_id: &FolderId,
-    slug_fold: &str,
-    exclude_note_id: Option<&NoteId>,
-) -> Result<bool, PortError> {
-    let excl = exclude_note_id.map(NoteId::as_str).unwrap_or("");
-    let found: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT 1 FROM note_heads
-             WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
-               AND lifecycle_state = 'active' AND note_id <> ?
-             LIMIT 1",
-        )
-        .bind(space_id.as_str())
-        .bind(parent_folder_id.as_str())
-        .bind(slug_fold)
-        .bind(excl)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_note_sibling_check", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT 1::BIGINT FROM note_heads
-             WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-               AND lifecycle_state = 'active' AND note_id <> $4
-             LIMIT 1",
-        )
-        .bind(space_id.as_str())
-        .bind(parent_folder_id.as_str())
-        .bind(slug_fold)
-        .bind(excl)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_note_sibling_check", err.to_string()))?,
-    };
-    Ok(found.is_some())
-}
-
 pub(crate) struct ActiveNoteSiblingInfo {
     pub(crate) note_id: NoteId,
     pub(crate) doc_class: DocClass,
@@ -3435,6 +3351,7 @@ pub(crate) async fn active_note_sibling_info_tx(
     space_id: &SpaceId,
     parent_folder_id: &FolderId,
     slug_fold: &str,
+    exclude_note_id: Option<&NoteId>,
 ) -> Result<Option<ActiveNoteSiblingInfo>, PortError> {
     type Row = (
         String,
@@ -3443,17 +3360,19 @@ pub(crate) async fn active_note_sibling_info_tx(
         Option<String>,
         Option<String>,
     );
+    let excl = exclude_note_id.map(NoteId::as_str).unwrap_or("");
     let found: Option<Row> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
             "SELECT note_id, doc_class, memory_slot_kind, memory_slot_owner, memory_slot_category
              FROM note_heads
              WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
-               AND lifecycle_state = 'active'
+               AND lifecycle_state = 'active' AND note_id <> ?
              LIMIT 1",
         )
         .bind(space_id.as_str())
         .bind(parent_folder_id.as_str())
         .bind(slug_fold)
+        .bind(excl)
         .fetch_optional(&mut **conn)
         .await
         .map_err(|err| internal_not_committed("sqlite_note_sibling_info", err.to_string()))?,
@@ -3461,12 +3380,13 @@ pub(crate) async fn active_note_sibling_info_tx(
             "SELECT note_id, doc_class, memory_slot_kind, memory_slot_owner, memory_slot_category
              FROM note_heads
              WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-               AND lifecycle_state = 'active'
+               AND lifecycle_state = 'active' AND note_id <> $4
              LIMIT 1",
         )
         .bind(space_id.as_str())
         .bind(parent_folder_id.as_str())
         .bind(slug_fold)
+        .bind(excl)
         .fetch_optional(&mut **conn)
         .await
         .map_err(|err| internal_not_committed("pg_note_sibling_info", err.to_string()))?,
@@ -3483,6 +3403,55 @@ pub(crate) async fn active_note_sibling_info_tx(
         doc_class,
         memory_slot,
     }))
+}
+
+/// Rejects an active sibling note with the same `slug_fold` in `parent`.
+/// When the colliding note is hidden from `auth`, fails with `ResourceNotFound`
+/// instead of leaking its existence via `PathConflict`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_note_sibling_collision_tx(
+    tx: &mut BackendConn<'_>,
+    space: &Space,
+    root_folder_id: &FolderId,
+    auth: Option<&EngineAuthContext>,
+    parent: &FolderId,
+    slug: &str,
+    slug_fold: &str,
+    exclude_note_id: Option<&NoteId>,
+    report_root_as_none: bool,
+) -> Result<(), PortError> {
+    let Some(sibling) =
+        active_note_sibling_info_tx(tx, &space.id, parent, slug_fold, exclude_note_id).await?
+    else {
+        return Ok(());
+    };
+    if let Some(auth) = auth {
+        let (facts, _) = build_resource_facts_tx(
+            tx,
+            space,
+            parent,
+            sibling.doc_class,
+            sibling.memory_slot.as_ref(),
+            Some(sibling.note_id),
+            true,
+        )
+        .await?;
+        if auth.can_view_resource(&facts).is_err() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
+    Err(DomainError::PathConflict {
+        target: notarium_core::model::PathTarget {
+            space_id: space.id.clone(),
+            parent: if report_root_as_none && parent == root_folder_id {
+                None
+            } else {
+                Some(parent.clone())
+            },
+            component: slug.to_owned(),
+        },
+    }
+    .into())
 }
 
 /// Rejects an active note `<base>` when writing an active folder `<base>.md`
@@ -3506,7 +3475,8 @@ pub(crate) async fn check_folder_portable_note_collision_tx(
     if note_fold.is_empty() {
         return Ok(());
     }
-    let Some(sibling) = active_note_sibling_info_tx(tx, &space.id, parent, note_fold).await? else {
+    let Some(sibling) = active_note_sibling_info_tx(tx, &space.id, parent, note_fold, None).await?
+    else {
         return Ok(());
     };
     if let Some(auth) = auth {

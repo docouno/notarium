@@ -197,6 +197,11 @@ impl ToolEffectState {
             _ => Self::CommittedNew,
         }
     }
+
+    fn advance(slot: &AtomicU8, next: Self) -> Self {
+        slot.fetch_max(next as u8, Ordering::AcqRel);
+        Self::from_u8(slot.load(Ordering::Acquire))
+    }
 }
 
 /// The trusted adapter supplies the provider and selected model. Tool arguments
@@ -2194,7 +2199,7 @@ impl<'a> ToolCallContext<'a> {
     }
 
     pub(super) fn record_effect(&self, next: ToolEffectState) {
-        self.effect_state.fetch_max(next as u8, Ordering::AcqRel);
+        let _ = ToolEffectState::advance(&self.effect_state, next);
     }
 
     pub(super) fn effect_state(&self) -> ToolEffectState {
@@ -4057,32 +4062,28 @@ mod tests {
     #[test]
     fn tool_effect_state_lattice_is_strictly_monotonic() {
         let state = AtomicU8::new(ToolEffectState::None as u8);
-        let advance = |next: ToolEffectState| {
-            state.fetch_max(next as u8, Ordering::AcqRel);
-            ToolEffectState::from_u8(state.load(Ordering::Acquire))
-        };
         assert_eq!(
-            advance(ToolEffectState::PlanCached),
+            ToolEffectState::advance(&state, ToolEffectState::PlanCached),
             ToolEffectState::PlanCached
         );
         assert_eq!(
-            advance(ToolEffectState::ReplayedCommitted),
+            ToolEffectState::advance(&state, ToolEffectState::ReplayedCommitted),
             ToolEffectState::ReplayedCommitted
         );
         assert_eq!(
-            advance(ToolEffectState::PlanCached),
+            ToolEffectState::advance(&state, ToolEffectState::PlanCached),
             ToolEffectState::ReplayedCommitted
         );
         assert_eq!(
-            advance(ToolEffectState::CommittedNew),
+            ToolEffectState::advance(&state, ToolEffectState::CommittedNew),
             ToolEffectState::CommittedNew
         );
         assert_eq!(
-            advance(ToolEffectState::ReplayedCommitted),
+            ToolEffectState::advance(&state, ToolEffectState::ReplayedCommitted),
             ToolEffectState::CommittedNew
         );
         assert_eq!(
-            advance(ToolEffectState::PlanCached),
+            ToolEffectState::advance(&state, ToolEffectState::PlanCached),
             ToolEffectState::CommittedNew
         );
     }

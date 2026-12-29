@@ -11,7 +11,7 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, LeaseEpoch, NoteId, PrincipalId, RevisionId, SpaceId, SpaceSeq},
-    model::{HistoryScope, Lifecycle, PathTarget},
+    model::{HistoryScope, Lifecycle},
     ports::{
         Committed, DeleteDisposition, DeleteNote, MintAndPurge, MintAndPurgeResult, Mutation,
         NoteRevision, SpaceContext,
@@ -36,11 +36,10 @@ use crate::{
         unknown_commit_outcome,
     },
     domain::common::{
-        StoredCommittedMintAndPurgeV1, StoredCommittedNoteRevV1, active_note_sibling_exists_tx,
-        build_resource_facts_tx, check_collab_preconditions_tx, derive_command_identity_spec,
-        extract_agent_run_from_auth, is_note_room_active_tx, load_current_space_schema_tx,
-        load_note_head_row_tx, note_rank_version_digest, upsert_agent_run_head_tx,
-        validate_mutation_identity,
+        StoredCommittedMintAndPurgeV1, StoredCommittedNoteRevV1, build_resource_facts_tx,
+        check_collab_preconditions_tx, derive_command_identity_spec, extract_agent_run_from_auth,
+        is_note_room_active_tx, load_current_space_schema_tx, load_note_head_row_tx,
+        note_rank_version_digest, upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{insert_revision_row, is_note_purge_fenced_tx, load_space_record},
     sql_exec::{BackendConn, on_backend},
@@ -843,27 +842,30 @@ async fn prepare_mint_and_purge_tx(
         .clone()
         .unwrap_or_else(|| old_head.slug.clone());
     let succ_slug_fold = super::folder_cover::validate_new_slug(&succ_slug, false)?;
-    if active_note_sibling_exists_tx(
+    let new_id_precheck =
+        super::common::check_visible_note_id_collision_tx(tx, &space.space, auth, &input.new_note)
+            .await?;
+    let mut hidden_collision = false;
+    match super::common::check_note_sibling_collision_tx(
         tx,
-        &space.scope.space_id,
+        &space.space,
+        &space.root_folder_id,
+        Some(auth),
         &old_head.parent_folder_id,
+        &succ_slug,
         &succ_slug_fold,
         Some(&input.old_note),
+        true,
     )
-    .await?
+    .await
     {
-        let report_parent = (old_head.parent_folder_id != space.root_folder_id)
-            .then_some(old_head.parent_folder_id.clone());
-        return Err(DomainError::PathConflict {
-            target: PathTarget {
-                space_id: space.scope.space_id.clone(),
-                parent: report_parent,
-                component: succ_slug,
-            },
+        Ok(()) => {}
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+            hidden_collision = true;
         }
-        .into());
+        Err(err) => return Err(err),
     }
-    super::common::check_note_portable_folder_collision_tx(
+    match super::common::check_note_portable_folder_collision_tx(
         tx,
         &space.space,
         &space.root_folder_id,
@@ -873,9 +875,18 @@ async fn prepare_mint_and_purge_tx(
         &succ_slug_fold,
         true,
     )
-    .await?;
+    .await
+    {
+        Ok(()) => {}
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+            hidden_collision = true;
+        }
+        Err(err) => return Err(err),
+    }
     ensure_no_active_backup_holds_for_purge_tx(tx, &space.scope.space_id).await?;
-    super::common::check_new_note_id_available_tx(tx, &space.space, auth, &input.new_note).await?;
+    if hidden_collision || new_id_precheck == super::common::NoteIdPrecheck::DeferredUnavailable {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     Ok(PreparedMintPlan {
         old_head,
         new_anc,

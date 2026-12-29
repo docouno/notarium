@@ -218,16 +218,35 @@ fn tight_8k_multi_tool_budget_never_overshoots_and_utf8_search_keeps_full_char()
     assert_eq!(clipped, "\u{1F4D3}");
 
     // Tight error display budget (e.g. headroom=20 -> 6 tokens for a single tool
-    // slot where `{"error":"resource_not_found"}` is 10 tokens) must never slice
-    // JSON mid-object into `{"error":`.
+    // slot where `{"error":"resource_not_found"}` is 16 tokens and `{}` is 2
+    // tokens under `completion_text_estimate`) must never slice JSON mid-object.
+    let full_json = r#"{"error":"resource_not_found"}"#;
+    let full_tokens = completion_text_estimate(full_json);
+    let empty_obj_tokens = completion_text_estimate("{}");
+    assert_eq!(empty_obj_tokens, 2);
+    assert_eq!(full_tokens, 16);
+
+    assert_eq!(
+        bounded_tool_error_within("resource_not_found", 256, empty_obj_tokens - 1),
+        ""
+    );
+    assert_eq!(
+        bounded_tool_error_within("resource_not_found", 256, empty_obj_tokens),
+        "{}"
+    );
     let tight_err = bounded_tool_error_within("resource_not_found", 256, 6);
     assert_eq!(tight_err, "{}");
     let parsed_tight: serde_json::Value = serde_json::from_str(&tight_err).unwrap();
     assert!(parsed_tight.is_object());
     assert!(completion_text_estimate(&tight_err) <= 6);
-
-    let full_err = bounded_tool_error_within("resource_not_found", 256, 32);
-    assert_eq!(full_err, r#"{"error":"resource_not_found"}"#);
+    assert_eq!(
+        bounded_tool_error_within("resource_not_found", 256, full_tokens - 1),
+        "{}"
+    );
+    assert_eq!(
+        bounded_tool_error_within("resource_not_found", 256, full_tokens),
+        full_json
+    );
     assert_eq!(bounded_tool_error_within("resource_not_found", 1, 6), "");
     assert_eq!(bounded_tool_error_within("resource_not_found", 256, 0), "");
 }
