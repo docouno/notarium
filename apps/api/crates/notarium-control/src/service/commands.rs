@@ -373,6 +373,14 @@ pub(crate) fn validate_command_operation_ref(
             "set-ability-mute" => {
                 require_monotonic()?;
                 let saved = closed_json::<SavedResult<SetAbilityMute>>(result)?;
+                if let AbilityIdentity::System { name } = &saved.value.ability
+                    && !AbilityIdentity::validate_system_name(name)
+                {
+                    return Err(invalid_state());
+                }
+                if let Some(expected) = &saved.value.expected {
+                    validate_ability_identity_scope(&saved.value.ability, &expected.scope)?;
+                }
                 if !saved.events.is_empty() {
                     return Err(invalid_state());
                 }

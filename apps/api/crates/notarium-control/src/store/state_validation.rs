@@ -148,7 +148,7 @@ fn validate_ability_ref(reference: &AbilityRef) -> Result<(), PortError> {
     reference.validate_structure().map_err(Into::into)
 }
 
-fn skill_pins(value: &str) -> Result<(), PortError> {
+fn skill_pins(value: &str) -> Result<Vec<AbilityRef>, PortError> {
     if value.len() > 65_536 {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -165,7 +165,7 @@ fn skill_pins(value: &str) -> Result<(), PortError> {
     for reference in &refs {
         validate_ability_ref(reference)?;
     }
-    Ok(())
+    Ok(refs)
 }
 fn scope(kind: &str, id: &str, space: &str, owner: &str) -> Result<(), PortError> {
     let valid = match kind {
@@ -483,12 +483,13 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             active_role_id,
             ..
         } => {
-            if let Some(project) = project_id {
-                let _: FolderRef = parse(project)?;
-            }
+            let project: Option<FolderRef> = project_id.as_deref().map(parse).transpose()?;
             if let Some(role) = active_role_id {
                 let reference: AbilityRef = parse(role)?;
                 validate_ability_ref(&reference)?;
+                if !reference.scope.matches_episode_project(project.as_ref()) {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
             }
             if name
                 .as_ref()
@@ -691,6 +692,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             }
         }
         TargetRecord::AgentSchedules {
+            space_id,
+            project_folder_id,
             title,
             init_prompt,
             config_revision,
@@ -704,9 +707,31 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             revision,
             ..
         } => {
+            let schedule_space = SpaceId::parse(space_id)?;
+            let schedule_project = project_folder_id
+                .as_deref()
+                .map(FolderId::parse)
+                .transpose()?
+                .map(|folder_id| FolderRef {
+                    space_id: schedule_space.clone(),
+                    folder_id,
+                });
             let role: AbilityRef = parse(approved_role)?;
             validate_ability_ref(&role)?;
-            skill_pins(approved_skills)?;
+            let role_in_scope = match &role.scope {
+                AbilityScope::Project(folder) => schedule_project.as_ref() == Some(folder),
+                AbilityScope::Space(space) => space == &schedule_space,
+                AbilityScope::Instance | AbilityScope::System => true,
+            };
+            if !role_in_scope {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            let skills = skill_pins(approved_skills)?;
+            if skills.iter().any(|skill| {
+                skill.identity == role.identity || !role.scope.can_attach(&skill.scope)
+            }) {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
             let limits: RunLimits = parse(budgets)?;
             let title_invalid = if deleted_at.is_some() {
                 !title.is_empty()

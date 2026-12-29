@@ -847,6 +847,11 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             })
         })
         .await?;
+    if plan.project.is_some() != args.project.is_some()
+        || plan.role.is_some() != args.role.is_some()
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     let sel = match sel {
         EpisodeSelector::New { name, .. } => EpisodeSelector::New {
             name,

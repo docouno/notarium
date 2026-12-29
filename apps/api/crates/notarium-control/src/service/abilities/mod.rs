@@ -33,13 +33,7 @@ pub(super) fn role_scope_matches_project(
     scope: &AbilityScope,
     project: Option<&FolderRef>,
 ) -> bool {
-    match scope {
-        AbilityScope::Project(role_project) => project == Some(role_project),
-        AbilityScope::Space(role_space) => {
-            project.is_none_or(|active| &active.space_id == role_space)
-        }
-        AbilityScope::Instance | AbilityScope::System => true,
-    }
+    scope.matches_episode_project(project)
 }
 
 pub(super) fn role_admitted_by_auth(

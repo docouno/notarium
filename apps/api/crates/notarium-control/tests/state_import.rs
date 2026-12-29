@@ -634,10 +634,226 @@ async fn state_import(pg: bool) {
                     )),
                     revision: notarium_core::ids::RevisionId::from_bytes([130; 16]),
                 }),
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Unscoped,
+            },
+        ))
+        .unwrap();
+    let other_space = SpaceId::from_bytes([0x63; 16]);
+    let other_proj = FolderRef {
+        space_id: space.clone(),
+        folder_id: FolderId::from_bytes([0x64; 16]),
+    };
+    let same_space_valid_role = notarium_core::ports::AbilityRef {
+        identity: notarium_core::ports::AbilityIdentity::Note {
+            note: notarium_core::model::NoteRef {
+                space_id: space.clone(),
+                note_id: notarium_core::ids::NoteId::from_bytes([131; 16]),
+            },
+        },
+        scope: notarium_core::ports::AbilityScope::Space(space.clone()),
+        revision: notarium_core::ids::RevisionId::from_bytes([131; 16]),
+    };
+    let same_project_valid_role = notarium_core::ports::AbilityRef {
+        identity: notarium_core::ports::AbilityIdentity::Note {
+            note: notarium_core::model::NoteRef {
+                space_id: space.clone(),
+                note_id: notarium_core::ids::NoteId::from_bytes([132; 16]),
+            },
+        },
+        scope: notarium_core::ports::AbilityScope::Project(project.clone()),
+        revision: notarium_core::ids::RevisionId::from_bytes([132; 16]),
+    };
+    let other_space_valid_role = notarium_core::ports::AbilityRef {
+        identity: notarium_core::ports::AbilityIdentity::Note {
+            note: notarium_core::model::NoteRef {
+                space_id: other_space.clone(),
+                note_id: notarium_core::ids::NoteId::from_bytes([133; 16]),
+            },
+        },
+        scope: notarium_core::ports::AbilityScope::Space(other_space.clone()),
+        revision: notarium_core::ids::RevisionId::from_bytes([133; 16]),
+    };
+    let other_project_valid_role = notarium_core::ports::AbilityRef {
+        identity: notarium_core::ports::AbilityIdentity::Note {
+            note: notarium_core::model::NoteRef {
+                space_id: space.clone(),
+                note_id: notarium_core::ids::NoteId::from_bytes([134; 16]),
+            },
+        },
+        scope: notarium_core::ports::AbilityScope::Project(other_proj.clone()),
+        revision: notarium_core::ids::RevisionId::from_bytes([134; 16]),
+    };
+    let instance_valid_role = notarium_core::ports::AbilityRef {
+        identity: notarium_core::ports::AbilityIdentity::Note {
+            note: notarium_core::model::NoteRef {
+                space_id: other_space.clone(),
+                note_id: notarium_core::ids::NoteId::from_bytes([135; 16]),
+            },
+        },
+        scope: notarium_core::ports::AbilityScope::Instance,
+        revision: notarium_core::ids::RevisionId::from_bytes([135; 16]),
+    };
+    let valid_bind_space_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::BindEpisodeRole(
+            notarium_core::ports::BindEpisodeRolePlan {
+                already_active: true,
+                role: same_space_valid_role.clone(),
+                project_hint: Some(project.clone()),
+                clear_project_hint: false,
                 expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
             },
         ))
         .unwrap();
+    let valid_bind_instance_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::BindEpisodeRole(
+            notarium_core::ports::BindEpisodeRolePlan {
+                already_active: true,
+                role: instance_valid_role,
+                project_hint: Some(project.clone()),
+                clear_project_hint: false,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ))
+        .unwrap();
+    let bad_bind_other_space_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::BindEpisodeRole(
+            notarium_core::ports::BindEpisodeRolePlan {
+                already_active: true,
+                role: other_space_valid_role.clone(),
+                project_hint: Some(project.clone()),
+                clear_project_hint: false,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ))
+        .unwrap();
+    let bad_bind_other_project_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::BindEpisodeRole(
+            notarium_core::ports::BindEpisodeRolePlan {
+                already_active: true,
+                role: other_project_valid_role,
+                project_hint: Some(project.clone()),
+                clear_project_hint: false,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ))
+        .unwrap();
+    let bad_bind_contradictory_clear_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::BindEpisodeRole(
+            notarium_core::ports::BindEpisodeRolePlan {
+                already_active: false,
+                role: same_space_valid_role.clone(),
+                project_hint: Some(project.clone()),
+                clear_project_hint: true,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ))
+        .unwrap();
+    let bad_bind_expected_mismatch_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::BindEpisodeRole(
+            notarium_core::ports::BindEpisodeRolePlan {
+                already_active: false,
+                role: other_space_valid_role.clone(),
+                project_hint: None,
+                clear_project_hint: false,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Project(
+                    project.clone(),
+                ),
+            },
+        ))
+        .unwrap();
+    let bad_start_other_space_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::StartEpisode(
+            notarium_core::ports::StartEpisodePlan {
+                expected: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                requested: notarium_core::ids::EpisodeId::from_bytes([136; 16]),
+                project: Some(project.clone()),
+                role: Some(other_space_valid_role.clone()),
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ))
+        .unwrap();
+    let bad_start_unscoped_project_role_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::StartEpisode(
+            notarium_core::ports::StartEpisodePlan {
+                expected: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                requested: notarium_core::ids::EpisodeId::from_bytes([137; 16]),
+                project: None,
+                role: Some(same_project_valid_role.clone()),
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Unscoped,
+            },
+        ))
+        .unwrap();
+    let structurally_invalid_skill = notarium_core::ports::AbilityRef {
+        identity: notarium_core::ports::AbilityIdentity::Note {
+            note: notarium_core::model::NoteRef {
+                space_id: other_space.clone(),
+                note_id: notarium_core::ids::NoteId::from_bytes([138; 16]),
+            },
+        },
+        scope: notarium_core::ports::AbilityScope::Space(space.clone()),
+        revision: notarium_core::ids::RevisionId::from_bytes([138; 16]),
+    };
+    let valid_sched_receipt_json = serde_json::json!({
+        "value": {
+            "id": notarium_core::ids::ScheduleId::from_bytes([139; 16]),
+            "owner": PrincipalId::parse(&owner).unwrap(),
+            "approved_skills": [&same_space_valid_role],
+            "paused_reason": null,
+            "revision": 1,
+            "config_revision": 1,
+            "next_slot": notarium_core::value::Timestamp::parse("2026-01-01T00:01:00Z").unwrap(),
+        },
+        "events": [],
+    })
+    .to_string();
+    let bad_sched_receipt_json = serde_json::json!({
+        "value": {
+            "id": notarium_core::ids::ScheduleId::from_bytes([139; 16]),
+            "owner": PrincipalId::parse(&owner).unwrap(),
+            "approved_skills": [&structurally_invalid_skill],
+            "paused_reason": null,
+            "revision": 1,
+            "config_revision": 1,
+            "next_slot": notarium_core::value::Timestamp::parse("2026-01-01T00:01:00Z").unwrap(),
+        },
+        "events": [],
+    })
+    .to_string();
+    let valid_mute_receipt_json = serde_json::json!({
+        "value": notarium_core::ports::SetAbilityMute {
+            ability: same_space_valid_role.identity.clone(),
+            muted: true,
+            expected: Some(notarium_core::ports::AbilityVersion {
+                scope: notarium_core::ports::AbilityScope::Space(space.clone()),
+                revision: notarium_core::ids::RevisionId::from_bytes([140; 16]),
+            }),
+        },
+        "events": [],
+    })
+    .to_string();
+    let bad_mute_cross_space_receipt_json = serde_json::json!({
+        "value": notarium_core::ports::SetAbilityMute {
+            ability: other_space_valid_role.identity.clone(),
+            muted: true,
+            expected: Some(notarium_core::ports::AbilityVersion {
+                scope: notarium_core::ports::AbilityScope::Space(space.clone()),
+                revision: notarium_core::ids::RevisionId::from_bytes([141; 16]),
+            }),
+        },
+        "events": [],
+    })
+    .to_string();
+    let bad_mute_system_name_receipt_json = serde_json::json!({
+        "value": notarium_core::ports::SetAbilityMute {
+            ability: notarium_core::ports::AbilityIdentity::System {
+                name: "Invalid Name!".into(),
+            },
+            muted: true,
+            expected: None,
+        },
+        "events": [],
+    })
+    .to_string();
 
     // Positive boundary control: exactly 4,096 unique native v1 SpaceIds in
     // `selected_spaces`, valid typed `McpDedup` plans (including `plan`-first
@@ -683,6 +899,64 @@ async fn state_import(pg: bool) {
                     expires_at: 100,
                     state: "committed".into(),
                     owner_call: None,
+                },
+                TargetRecord::McpDedup {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    request_key: CommandKey::from_bytes([140; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    operation: "use_role".into(),
+                    safe_result: valid_bind_space_json,
+                    effect: "write".into(),
+                    expires_at: 100,
+                    state: "committed".into(),
+                    owner_call: None,
+                },
+                TargetRecord::McpDedup {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    request_key: CommandKey::from_bytes([141; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    operation: "use_role".into(),
+                    safe_result: valid_bind_instance_json,
+                    effect: "write".into(),
+                    expires_at: 100,
+                    state: "committed".into(),
+                    owner_call: None,
+                },
+                TargetRecord::AgentSessions {
+                    session_id: EpisodeId::from_bytes([142; 16]).to_string(),
+                    owner_id: owner.clone(),
+                    name: Some("valid-bound-ep".into()),
+                    project_id: Some(serde_json::to_string(&project).unwrap()),
+                    active_role_id: Some(serde_json::to_string(&same_space_valid_role).unwrap()),
+                    updated_at: 1,
+                },
+                TargetRecord::ControlCommands {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    command_key: CommandKey::from_bytes([143; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    target: "create-schedule".into(),
+                    expected: 0,
+                    result_revision: Some(1),
+                    state: "committed".into(),
+                    safe_result: Some(valid_sched_receipt_json),
+                    operation_id: None,
+                    expires_at: 100,
+                },
+                TargetRecord::ControlCommands {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    command_key: CommandKey::from_bytes([144; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    target: "set-ability-mute".into(),
+                    expected: 0,
+                    result_revision: Some(1),
+                    state: "committed".into(),
+                    safe_result: Some(valid_mute_receipt_json),
+                    operation_id: None,
+                    expires_at: 100,
                 },
                 TargetRecord::AgentSchedules {
                     schedule_id: notarium_core::ids::ScheduleId::from_bytes([117; 16]).to_string(),
@@ -1159,6 +1433,216 @@ async fn state_import(pg: bool) {
                 expires_at: 100,
                 state: "committed".into(),
                 owner_call: None,
+            },
+        ),
+        (
+            "mismatched Space(B) role with explicit project_hint in mcp_dedup BindEpisodeRole",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([150; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "use_role".into(),
+                safe_result: bad_bind_other_space_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "mismatched Project(Q) role with explicit project_hint in mcp_dedup BindEpisodeRole",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([151; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "use_role".into(),
+                safe_result: bad_bind_other_project_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "contradictory project_hint + clear_project_hint in mcp_dedup BindEpisodeRole",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([152; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "use_role".into(),
+                safe_result: bad_bind_contradictory_clear_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "mismatched Space(B) role with expected Project(A/P) in mcp_dedup BindEpisodeRole",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([153; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "use_role".into(),
+                safe_result: bad_bind_expected_mismatch_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "mismatched Space(B) role with explicit project in mcp_dedup StartEpisode",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([154; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "start_session".into(),
+                safe_result: bad_start_other_space_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "project-scoped role on unscoped mcp_dedup StartEpisode",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([155; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "start_session".into(),
+                safe_result: bad_start_unscoped_project_role_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "cross-space active_role_id vs project_id in AgentSessions",
+            TargetRecord::AgentSessions {
+                session_id: EpisodeId::from_bytes([156; 16]).to_string(),
+                owner_id: owner.clone(),
+                name: Some("bad-bound-ep".into()),
+                project_id: Some(serde_json::to_string(&project).unwrap()),
+                active_role_id: Some(serde_json::to_string(&other_space_valid_role).unwrap()),
+                updated_at: 1,
+            },
+        ),
+        (
+            "project-scoped active_role_id without project_id in AgentSessions",
+            TargetRecord::AgentSessions {
+                session_id: EpisodeId::from_bytes([157; 16]).to_string(),
+                owner_id: owner.clone(),
+                name: Some("bad-unscoped-ep".into()),
+                project_id: None,
+                active_role_id: Some(serde_json::to_string(&same_project_valid_role).unwrap()),
+                updated_at: 1,
+            },
+        ),
+        (
+            "cross-space approved_role in AgentSchedules",
+            TargetRecord::AgentSchedules {
+                schedule_id: notarium_core::ids::ScheduleId::from_bytes([158; 16]).to_string(),
+                owner_id: owner.clone(),
+                space_id: space.to_string(),
+                project_folder_id: None,
+                title: "Bad Role Sched".into(),
+                init_prompt: "hi".into(),
+                config_revision: 1,
+                cron_expr: "0 0 * * * *".into(),
+                timezone: "UTC".into(),
+                approved_role: serde_json::to_string(&other_space_valid_role).unwrap(),
+                approved_skills: "[]".into(),
+                paused_reason: None,
+                write_class_mask: 1,
+                budgets: valid_budgets_json.clone(),
+                misfire_policy: "coalesce_latest".into(),
+                next_slot_utc_ms: None,
+                deleted_at: None,
+                revision: 1,
+                created_at: 1,
+                updated_at: 1,
+            },
+        ),
+        (
+            "downward project skill attached to space role in AgentSchedules",
+            TargetRecord::AgentSchedules {
+                schedule_id: notarium_core::ids::ScheduleId::from_bytes([159; 16]).to_string(),
+                owner_id: owner.clone(),
+                space_id: space.to_string(),
+                project_folder_id: Some(project.folder_id.to_string()),
+                title: "Bad Skill Sched".into(),
+                init_prompt: "hi".into(),
+                config_revision: 1,
+                cron_expr: "0 0 * * * *".into(),
+                timezone: "UTC".into(),
+                approved_role: serde_json::to_string(&same_space_valid_role).unwrap(),
+                approved_skills: serde_json::to_string(&[&same_project_valid_role]).unwrap(),
+                paused_reason: None,
+                write_class_mask: 1,
+                budgets: valid_budgets_json.clone(),
+                misfire_policy: "coalesce_latest".into(),
+                next_slot_utc_ms: None,
+                deleted_at: None,
+                revision: 1,
+                created_at: 1,
+                updated_at: 1,
+            },
+        ),
+        (
+            "structurally invalid AbilityRef inside ControlCommands create-schedule receipt",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([160; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "create-schedule".into(),
+                expected: 0,
+                result_revision: Some(1),
+                state: "committed".into(),
+                safe_result: Some(bad_sched_receipt_json),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "mismatched Note/Space inside ControlCommands set-ability-mute receipt",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([161; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "set-ability-mute".into(),
+                expected: 0,
+                result_revision: Some(1),
+                state: "committed".into(),
+                safe_result: Some(bad_mute_cross_space_receipt_json),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "invalid System ability name inside ControlCommands set-ability-mute receipt",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([162; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "set-ability-mute".into(),
+                expected: 0,
+                result_revision: Some(1),
+                state: "committed".into(),
+                safe_result: Some(bad_mute_system_name_receipt_json),
+                operation_id: None,
+                expires_at: 100,
             },
         ),
         (

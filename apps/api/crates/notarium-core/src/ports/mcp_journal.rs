@@ -477,13 +477,62 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
     let operation_matches = match &entry {
         McpJournalEntry::Invocation(_) => true,
         McpJournalEntry::StartEpisode(plan) => {
+            if matches!(
+                plan.expected_project_hint,
+                ExpectedEpisodeProject::Unavailable
+            ) {
+                return Err(invalid_state());
+            }
+            if let Some(project) = &plan.project
+                && !plan.expected_project_hint.matches(Some(project))
+            {
+                return Err(invalid_state());
+            }
             if let Some(role) = &plan.role {
                 validate_ability_ref(role)?;
+                let effective_project = match (&plan.project, &plan.expected_project_hint) {
+                    (Some(project), _) => Some(project),
+                    (None, ExpectedEpisodeProject::Project(project)) => Some(project),
+                    (None, ExpectedEpisodeProject::Unscoped) => None,
+                    (None, ExpectedEpisodeProject::Any | ExpectedEpisodeProject::Unavailable) => {
+                        return Err(invalid_state());
+                    }
+                };
+                if !role.scope.matches_episode_project(effective_project) {
+                    return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+                }
             }
             operation == "start_session"
         }
         McpJournalEntry::BindEpisodeRole(plan) => {
             validate_ability_ref(&plan.role)?;
+            if plan.project_hint.is_some() && plan.clear_project_hint {
+                return Err(invalid_state());
+            }
+            let effective_project = if let Some(project) = &plan.project_hint {
+                if plan.already_active && !plan.expected_project_hint.matches(Some(project)) {
+                    return Err(invalid_state());
+                }
+                Some(project)
+            } else if plan.clear_project_hint {
+                if matches!(plan.expected_project_hint, ExpectedEpisodeProject::Any)
+                    || (plan.already_active && !plan.expected_project_hint.matches(None))
+                {
+                    return Err(invalid_state());
+                }
+                None
+            } else {
+                match &plan.expected_project_hint {
+                    ExpectedEpisodeProject::Project(project) => Some(project),
+                    ExpectedEpisodeProject::Unscoped => None,
+                    ExpectedEpisodeProject::Any | ExpectedEpisodeProject::Unavailable => {
+                        return Err(invalid_state());
+                    }
+                }
+            };
+            if !plan.role.scope.matches_episode_project(effective_project) {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+            }
             operation == "use_role"
         }
         McpJournalEntry::MemoryRoute(plan) => match (operation, &plan.target) {
@@ -861,42 +910,467 @@ mod tests {
             }),
             revision: rev(1),
         };
-        let start_json = |role: AbilityRef| {
+        let start_json = |project: Option<FolderRef>,
+                          role: Option<AbilityRef>,
+                          expected_project_hint: ExpectedEpisodeProject| {
             serde_json::to_string(&McpJournalEntry::StartEpisode(StartEpisodePlan {
                 expected: ControlRevision::new(1).unwrap(),
                 requested: EpisodeId::from_bytes([7; 16]),
-                project: None,
-                role: Some(role),
-                expected_project_hint: ExpectedEpisodeProject::Any,
+                project,
+                role,
+                expected_project_hint,
             }))
             .unwrap()
         };
+        let proj_a1 = FolderRef {
+            space_id: sp(1),
+            folder_id: fld(1),
+        };
+        let proj_a2 = FolderRef {
+            space_id: sp(1),
+            folder_id: fld(2),
+        };
+        let space_b_role = AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: sp(2),
+                    note_id: nt(2),
+                },
+            },
+            scope: AbilityScope::Space(sp(2)),
+            revision: rev(2),
+        };
+        let proj_a1_role = AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: sp(1),
+                    note_id: nt(3),
+                },
+            },
+            scope: AbilityScope::Project(proj_a1.clone()),
+            revision: rev(3),
+        };
+        let proj_a2_role = AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: sp(1),
+                    note_id: nt(4),
+                },
+            },
+            scope: AbilityScope::Project(proj_a2.clone()),
+            revision: rev(4),
+        };
+        let instance_role = AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: sp(9),
+                    note_id: nt(9),
+                },
+            },
+            scope: AbilityScope::Instance,
+            revision: rev(9),
+        };
+        let system_role = AbilityRef {
+            identity: AbilityIdentity::System {
+                name: "default".into(),
+            },
+            scope: AbilityScope::System,
+            revision: rev(10),
+        };
+
         assert!(
-            validate_mcp_journal_json("start_session", &start_json(same_space_role.clone()))
-                .is_ok()
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(same_space_role.clone()),
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_ok()
         );
         assert!(
-            validate_mcp_journal_json("start_session", &start_json(cross_space_role.clone()))
-                .is_err()
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    Some(proj_a1.clone()),
+                    Some(same_space_role.clone()),
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
         );
         assert!(
-            validate_mcp_journal_json("start_session", &start_json(cross_project_role.clone()))
-                .is_err()
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    Some(proj_a1.clone()),
+                    Some(proj_a1_role.clone()),
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    Some(proj_a1.clone()),
+                    Some(instance_role.clone()),
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    Some(proj_a1.clone()),
+                    Some(system_role.clone()),
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
+        );
+        // Structurally invalid AbilityRefs are rejected.
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(cross_space_role.clone()),
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(cross_project_role.clone()),
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_err()
+        );
+        // Structurally valid roles that contradict the episode's effective project are rejected.
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    Some(proj_a1.clone()),
+                    Some(space_b_role.clone()),
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    Some(proj_a1.clone()),
+                    Some(proj_a2_role.clone()),
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(space_b_role.clone()),
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(proj_a1_role.clone()),
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(same_space_role.clone()),
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(None, None, ExpectedEpisodeProject::Unavailable),
+            )
+            .is_err()
         );
 
-        let bind_json = |role: AbilityRef| {
+        let bind_json = |already_active: bool,
+                         role: AbilityRef,
+                         project_hint: Option<FolderRef>,
+                         clear_project_hint: bool,
+                         expected_project_hint: ExpectedEpisodeProject| {
             serde_json::to_string(&McpJournalEntry::BindEpisodeRole(BindEpisodeRolePlan {
-                already_active: false,
+                already_active,
                 role,
-                project_hint: None,
-                clear_project_hint: false,
-                expected_project_hint: ExpectedEpisodeProject::Any,
+                project_hint,
+                clear_project_hint,
+                expected_project_hint,
             }))
             .unwrap()
         };
-        assert!(validate_mcp_journal_json("use_role", &bind_json(same_space_role)).is_ok());
-        assert!(validate_mcp_journal_json("use_role", &bind_json(cross_space_role)).is_err());
-        assert!(validate_mcp_journal_json("use_role", &bind_json(cross_project_role)).is_err());
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    same_space_role.clone(),
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    same_space_role.clone(),
+                    Some(proj_a1.clone()),
+                    false,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    proj_a1_role.clone(),
+                    Some(proj_a1.clone()),
+                    false,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    instance_role,
+                    Some(proj_a1.clone()),
+                    false,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    system_role,
+                    Some(proj_a1.clone()),
+                    false,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    same_space_role.clone(),
+                    None,
+                    true,
+                    ExpectedEpisodeProject::Unavailable,
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    cross_space_role,
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    cross_project_role,
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_err()
+        );
+        // Explicit project hint must match Space/Project role scope even when
+        // the AbilityRef itself is structurally valid.
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    space_b_role.clone(),
+                    Some(proj_a1.clone()),
+                    false,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    proj_a2_role,
+                    Some(proj_a1.clone()),
+                    false,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    space_b_role,
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    proj_a1_role.clone(),
+                    None,
+                    true,
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    proj_a1_role,
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_err()
+        );
+        // Contradictory flags and impossible expected_project_hint states fail closed.
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    same_space_role.clone(),
+                    Some(proj_a1.clone()),
+                    true,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    same_space_role.clone(),
+                    Some(proj_a1.clone()),
+                    false,
+                    ExpectedEpisodeProject::Unscoped,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    true,
+                    same_space_role.clone(),
+                    None,
+                    true,
+                    ExpectedEpisodeProject::Project(proj_a1),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    same_space_role.clone(),
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    same_space_role,
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Unavailable,
+                ),
+            )
+            .is_err()
+        );
 
         let bad_mute = serde_json::to_string(&McpJournalEntry::MuteAbility(MuteAbilityPlan {
             target: MuteAbilityTarget::Note(NoteSpaceAnchorPlan {

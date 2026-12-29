@@ -2696,7 +2696,19 @@ async fn replay_bound_role_payload(
     episode_id: &EpisodeId,
     saved: &RoleBindPlan,
     budget_tokens: usize,
+    explicit_project_arg: bool,
+    explicit_space_arg: bool,
 ) -> Result<Value, PortError> {
+    let shape_valid = if explicit_project_arg {
+        saved.project_hint.is_some() && !saved.clear_project_hint
+    } else if !explicit_space_arg {
+        saved.project_hint.is_none() && !saved.clear_project_hint
+    } else {
+        !(saved.project_hint.is_some() && saved.clear_project_hint)
+    };
+    if !shape_valid {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     if !saved.already_active {
         call.mark_plan_cached();
     }
@@ -2755,7 +2767,15 @@ async fn use_ability(
             .lookup_journal::<RoleBindPlan>("bind-episode-role")
             .await?
     {
-        return replay_bound_role_payload(call, episode_id, &saved, budget_tokens).await;
+        return replay_bound_role_payload(
+            call,
+            episode_id,
+            &saved,
+            budget_tokens,
+            args.project.is_some(),
+            args.space.is_some(),
+        )
+        .await;
     }
 
     struct PreparedAbilityUse {
@@ -2869,7 +2889,15 @@ async fn use_ability(
                     .lookup_journal::<RoleBindPlan>("bind-episode-role")
                     .await?
             {
-                return replay_bound_role_payload(call, episode_id, &saved, budget_tokens).await;
+                return replay_bound_role_payload(
+                    call,
+                    episode_id,
+                    &saved,
+                    budget_tokens,
+                    args.project.is_some(),
+                    args.space.is_some(),
+                )
+                .await;
             }
             return Err(error);
         }
@@ -2976,11 +3004,7 @@ async fn use_ability(
 }
 
 fn role_scope_matches_project(scope: &AbilityScope, project: Option<&FolderRef>) -> bool {
-    match scope {
-        AbilityScope::System | AbilityScope::Instance => true,
-        AbilityScope::Space(space) => project.is_none_or(|folder| &folder.space_id == space),
-        AbilityScope::Project(folder) => project == Some(folder),
-    }
+    scope.matches_episode_project(project)
 }
 
 use notarium_core::ports::mcp_journal::BindEpisodeRolePlan as RoleBindPlan;

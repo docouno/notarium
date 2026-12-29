@@ -168,9 +168,10 @@ pub(super) fn system_names(role: &AbilityRef, skills: &[AbilityRef]) -> BTreeSet
 pub(super) fn valid_skill_set(skills: &[AbilityRef]) -> bool {
     skills.len() <= MAX_ATTACHED_SKILLS
         && skills.iter().enumerate().all(|(index, skill)| {
-            skills[..index]
-                .iter()
-                .all(|other| skill.identity() != other.identity())
+            skill.validate_structure().is_ok()
+                && skills[..index]
+                    .iter()
+                    .all(|other| skill.identity() != other.identity())
         })
 }
 

@@ -222,6 +222,16 @@ impl AbilityScope {
             Self::Instance | Self::System => true,
         }
     }
+
+    /// Whether a role in this scope may be bound to an episode with the given
+    /// active project selection.
+    pub fn matches_episode_project(&self, project: Option<&FolderRef>) -> bool {
+        match self {
+            Self::Project(role_project) => project == Some(role_project),
+            Self::Space(role_space) => project.is_none_or(|active| &active.space_id == role_space),
+            Self::Instance | Self::System => true,
+        }
+    }
 }
 
 /// Stable logical identity of an ability across note revisions.
