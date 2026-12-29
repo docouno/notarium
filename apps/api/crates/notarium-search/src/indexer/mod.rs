@@ -2513,20 +2513,15 @@ async fn catch_up_to(
                         EntityId::Note(id) => {
                             bg_dirty.notes.insert(id.clone());
                         }
-                        EntityId::Folder(id) => {
+                        EntityId::Folder(id)
                             if change.folder_effects.project_boundary_changed
                                 || matches!(
                                     change.kind,
-                                    ChangeKind::Move | ChangeKind::Trash | ChangeKind::Restore
-                                )
-                            {
-                                bg_dirty.dirty_ancestor_folders.insert(id.clone());
-                            }
-                            if change.folder_effects.project_boundary_changed
-                                || matches!(change.kind, ChangeKind::Trash | ChangeKind::Restore)
-                            {
-                                bg_dirty.needs_remote_sweep = true;
-                            }
+                                    ChangeKind::Trash | ChangeKind::Restore
+                                ) =>
+                        {
+                            bg_dirty.dirty_ancestor_folders.insert(id.clone());
+                            bg_dirty.needs_remote_sweep = true;
                         }
                         _ => {}
                     }

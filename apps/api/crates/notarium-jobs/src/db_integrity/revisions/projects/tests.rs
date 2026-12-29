@@ -549,6 +549,73 @@ fn separate_ability_limits_use_active_skills_in_each_structural_directory() {
 }
 
 #[test]
+fn trashed_ability_directories_enforce_active_skill_limit() {
+    let db = service_folders();
+    let cap = MAX_ABILITIES_PER_FOLDER;
+    db.execute(
+        "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1)
+         INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+             created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         SELECT 'sp_00000000000000000000000000000001','nt_'||substr(folder_id,35,2)||printf('%030x',i),folder_id,'skill-'||i,'skill-'||i,'','','skill',
+                'rev_00000000000000000000000000000001',zeroblob(32),0,'active',1,1,0,0,0,0,'principal_00000000000000000000000000000001'
+         FROM folder_heads, seq WHERE folder_id IN ('fld_00000000000000000000000000000011','fld_00000000000000000000000000000012','fld_00000000000000000000000000000013')",
+        [cap as i64],
+    )
+    .unwrap();
+    db.execute_batch(
+        "UPDATE folder_heads SET lifecycle_state='trashed'
+         WHERE folder_id IN ('fld_00000000000000000000000000000011','fld_00000000000000000000000000000012','fld_00000000000000000000000000000013');",
+    )
+    .unwrap();
+    check_both(
+        &db,
+        true,
+        "512 active skills inside each trashed structural ability directory",
+    );
+    db.execute_batch(
+        "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+             created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         VALUES('sp_00000000000000000000000000000001','nt_0000000000000000000000000000ff02','fld_00000000000000000000000000000013','extra','extra','','','skill',
+                'rev_00000000000000000000000000000002',zeroblob(32),0,'active',1,1,0,0,0,0,'principal_00000000000000000000000000000001');",
+    )
+    .unwrap();
+    for dir in [
+        "fld_00000000000000000000000000000011",
+        "fld_00000000000000000000000000000012",
+        "fld_00000000000000000000000000000013",
+    ] {
+        db.execute(
+            "UPDATE note_heads SET parent_folder_id=?1 WHERE note_id='nt_0000000000000000000000000000ff02'",
+            [dir],
+        )
+        .unwrap();
+        check_both(&db, false, dir);
+    }
+    // Also reject when the owning nested project itself is trashed (non-purged).
+    db.execute_batch(
+        "UPDATE folder_heads SET lifecycle_state='trashed' WHERE folder_id='fld_00000000000000000000000000000003';",
+    )
+    .unwrap();
+    check_both(
+        &db,
+        false,
+        "trashed project with 513 active skills in trashed .abilities",
+    );
+    // An ordinary unmarked folder still allows >512 skills in a non-structural folder.
+    db.execute_batch(
+        "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL WHERE folder_id='fld_00000000000000000000000000000003';",
+    )
+    .unwrap();
+    check_both(
+        &db,
+        true,
+        "trashed ordinary .abilities below an unmarked folder",
+    );
+}
+
+#[test]
 fn project_memory_requires_a_project_even_when_the_parent_exists() {
     let db = service_folders();
     db.execute_batch(

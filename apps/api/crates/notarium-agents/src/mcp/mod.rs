@@ -337,12 +337,13 @@ fn min_json_bytes(value: &Value) -> usize {
 }
 
 #[cfg(test)]
-fn record_copied_bytes(bytes: usize) {
+fn record_copied_value(value: &Value) {
+    let bytes = min_json_bytes(value);
     DISPLAY_COPIED_BYTES.with(|c| c.set(c.get().saturating_add(bytes)));
 }
 
 #[cfg(not(test))]
-fn record_copied_bytes(_bytes: usize) {}
+fn record_copied_value(_value: &Value) {}
 
 fn clone_map_without_key(
     fields: &Map<String, Value>,
@@ -354,7 +355,7 @@ fn clone_map_without_key(
         if k == omit_key || omit_cursor == Some(k.as_str()) {
             continue;
         }
-        record_copied_bytes(min_json_bytes(v));
+        record_copied_value(v);
         out.insert(k.clone(), v.clone());
     }
     out
@@ -428,6 +429,7 @@ fn render_tool_display_parts(
             continue;
         }
         if HEADER_KEYS.contains(&key.as_str()) {
+            record_copied_value(value);
             header.insert(key.clone(), value.clone());
         } else if let Some((_, atomic_subkeys)) = NESTED_HEADER_OBJECTS
             .iter()
@@ -437,6 +439,7 @@ fn render_tool_display_parts(
             let mut sub_header = Map::new();
             let mut sub_body = Map::new();
             for (sub_key, sub_val) in sub {
+                record_copied_value(sub_val);
                 if atomic_subkeys.contains(&sub_key.as_str())
                     && !sub_val.is_object()
                     && !sub_val.is_array()
@@ -453,8 +456,10 @@ fn render_tool_display_parts(
                 meta_body.insert(key.clone(), Value::Object(sub_body));
             }
         } else if TAIL_BODY_KEYS.contains(&key.as_str()) {
+            record_copied_value(value);
             tail_body.insert(key.clone(), value.clone());
         } else {
+            record_copied_value(value);
             meta_body.insert(key.clone(), value.clone());
         }
     }
@@ -656,6 +661,51 @@ fn clone_value_with_capped_free_text(
     }
 }
 
+fn clone_field_with_capped_free_text(
+    k: &str,
+    v: &Value,
+    max_str_bytes: usize,
+    raw_prefix: bool,
+) -> Value {
+    if k == "frontmatter" {
+        clone_all_strings_capped(v, max_str_bytes, raw_prefix)
+    } else if FREE_TEXT_FIELDS.contains(&k)
+        && let Value::String(s) = v
+    {
+        if s.len() > max_str_bytes {
+            if raw_prefix {
+                Value::String(s[..floor_char_boundary(s, max_str_bytes)].to_owned())
+            } else {
+                Value::String(truncate_free_text(s, max_str_bytes))
+            }
+        } else {
+            Value::String(s.clone())
+        }
+    } else if FREE_TEXT_ARRAY_FIELDS.contains(&k)
+        && let Value::Array(arr) = v
+    {
+        Value::Array(
+            arr.iter()
+                .map(|item| {
+                    if let Value::String(s) = item
+                        && s.len() > max_str_bytes
+                    {
+                        if raw_prefix {
+                            Value::String(s[..floor_char_boundary(s, max_str_bytes)].to_owned())
+                        } else {
+                            Value::String(truncate_free_text(s, max_str_bytes))
+                        }
+                    } else {
+                        item.clone()
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        clone_value_with_capped_free_text(v, max_str_bytes, raw_prefix)
+    }
+}
+
 fn clone_map_with_capped_free_text(
     fields: &Map<String, Value>,
     max_str_bytes: usize,
@@ -663,50 +713,45 @@ fn clone_map_with_capped_free_text(
     mark_truncated: bool,
     raw_prefix: bool,
 ) -> Map<String, Value> {
-    let mut out = Map::with_capacity(fields.len() + usize::from(mark_truncated));
+    clone_map_with_capped_free_text_and_overrides(
+        fields,
+        &[],
+        &[],
+        max_str_bytes,
+        omit_key,
+        mark_truncated,
+        raw_prefix,
+    )
+}
+
+fn clone_map_with_capped_free_text_and_overrides(
+    fields: &Map<String, Value>,
+    skip_keys: &[&str],
+    overrides: &[(&str, &Value)],
+    max_str_bytes: usize,
+    omit_key: Option<&str>,
+    mark_truncated: bool,
+    raw_prefix: bool,
+) -> Map<String, Value> {
+    let mut out = Map::with_capacity(fields.len() + overrides.len() + usize::from(mark_truncated));
     for (k, v) in fields {
-        if omit_key == Some(k.as_str()) {
+        if omit_key == Some(k.as_str())
+            || skip_keys.contains(&k.as_str())
+            || overrides.iter().any(|(ok, _)| *ok == k.as_str())
+        {
             continue;
         }
-        let cloned = if k == "frontmatter" {
-            clone_all_strings_capped(v, max_str_bytes, raw_prefix)
-        } else if FREE_TEXT_FIELDS.contains(&k.as_str())
-            && let Value::String(s) = v
-        {
-            if s.len() > max_str_bytes {
-                if raw_prefix {
-                    Value::String(s[..floor_char_boundary(s, max_str_bytes)].to_owned())
-                } else {
-                    Value::String(truncate_free_text(s, max_str_bytes))
-                }
-            } else {
-                Value::String(s.clone())
-            }
-        } else if FREE_TEXT_ARRAY_FIELDS.contains(&k.as_str())
-            && let Value::Array(arr) = v
-        {
-            Value::Array(
-                arr.iter()
-                    .map(|item| {
-                        if let Value::String(s) = item
-                            && s.len() > max_str_bytes
-                        {
-                            if raw_prefix {
-                                Value::String(s[..floor_char_boundary(s, max_str_bytes)].to_owned())
-                            } else {
-                                Value::String(truncate_free_text(s, max_str_bytes))
-                            }
-                        } else {
-                            item.clone()
-                        }
-                    })
-                    .collect(),
-            )
-        } else {
-            clone_value_with_capped_free_text(v, max_str_bytes, raw_prefix)
-        };
-        record_copied_bytes(min_json_bytes(&cloned));
+        let cloned = clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix);
+        record_copied_value(&cloned);
         out.insert(k.clone(), cloned);
+    }
+    for (k, v) in overrides {
+        if omit_key == Some(*k) || skip_keys.contains(k) {
+            continue;
+        }
+        let cloned = clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix);
+        record_copied_value(&cloned);
+        out.insert((*k).to_owned(), cloned);
     }
     if mark_truncated {
         out.insert("displayTruncated".into(), Value::Bool(true));
@@ -739,38 +784,55 @@ fn capped_free_text_min_bytes_value(value: &Value, max_str_bytes: usize) -> usiz
     }
 }
 
+fn capped_free_text_min_bytes_field(k: &str, v: &Value, max_str_bytes: usize) -> usize {
+    let val_bytes = if k == "frontmatter" {
+        capped_all_strings_min_bytes(v, max_str_bytes)
+    } else if FREE_TEXT_FIELDS.contains(&k)
+        && let Value::String(s) = v
+    {
+        s.len().min(max_str_bytes).saturating_add(2)
+    } else if FREE_TEXT_ARRAY_FIELDS.contains(&k)
+        && let Value::Array(arr) = v
+    {
+        arr.iter().fold(2usize, |a, item| {
+            let ib = if let Value::String(s) = item {
+                s.len().min(max_str_bytes).saturating_add(2)
+            } else {
+                min_json_bytes(item)
+            };
+            a.saturating_add(ib)
+        })
+    } else {
+        capped_free_text_min_bytes_value(v, max_str_bytes)
+    };
+    k.len().saturating_add(3).saturating_add(val_bytes)
+}
+
 fn capped_free_text_min_bytes_map(
     fields: &Map<String, Value>,
     omit_cursor: Option<&str>,
     max_str_bytes: usize,
 ) -> usize {
-    fields.iter().fold(2usize, |acc, (k, v)| {
-        if omit_cursor == Some(k.as_str()) {
+    capped_free_text_min_bytes_map_with_overrides(fields, &[], omit_cursor, max_str_bytes)
+}
+
+fn capped_free_text_min_bytes_map_with_overrides(
+    fields: &Map<String, Value>,
+    overrides: &[(&str, &Value)],
+    omit_cursor: Option<&str>,
+    max_str_bytes: usize,
+) -> usize {
+    let base = fields.iter().fold(2usize, |acc, (k, v)| {
+        if omit_cursor == Some(k.as_str()) || overrides.iter().any(|(ok, _)| *ok == k.as_str()) {
             return acc;
         }
-        let val_bytes = if k == "frontmatter" {
-            capped_all_strings_min_bytes(v, max_str_bytes)
-        } else if FREE_TEXT_FIELDS.contains(&k.as_str())
-            && let Value::String(s) = v
-        {
-            s.len().min(max_str_bytes).saturating_add(2)
-        } else if FREE_TEXT_ARRAY_FIELDS.contains(&k.as_str())
-            && let Value::Array(arr) = v
-        {
-            arr.iter().fold(2usize, |a, item| {
-                let ib = if let Value::String(s) = item {
-                    s.len().min(max_str_bytes).saturating_add(2)
-                } else {
-                    min_json_bytes(item)
-                };
-                a.saturating_add(ib)
-            })
-        } else {
-            capped_free_text_min_bytes_value(v, max_str_bytes)
-        };
-        acc.saturating_add(k.len())
-            .saturating_add(3)
-            .saturating_add(val_bytes)
+        acc.saturating_add(capped_free_text_min_bytes_field(k, v, max_str_bytes))
+    });
+    overrides.iter().fold(base, |acc, (k, v)| {
+        if omit_cursor == Some(*k) {
+            return acc;
+        }
+        acc.saturating_add(capped_free_text_min_bytes_field(k, v, max_str_bytes))
     })
 }
 
@@ -781,17 +843,36 @@ fn budget_free_text_fields(
     byte_cap: usize,
     max_tokens: u64,
 ) -> Option<String> {
+    budget_free_text_fields_with_overrides(tool, fields, &[], omit_cursor, byte_cap, max_tokens)
+}
+
+fn budget_free_text_fields_with_overrides(
+    tool: ToolName,
+    fields: &Map<String, Value>,
+    overrides: &[(&str, &Value)],
+    omit_cursor: Option<&str>,
+    byte_cap: usize,
+    max_tokens: u64,
+) -> Option<String> {
     let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
-    let max_len = max_free_text_len_map(fields);
+    let mut max_len = max_free_text_len_map(fields);
+    for (_, v) in overrides {
+        max_len = max_len.max(max_free_text_len(v));
+    }
     if max_len == 0 {
         return None;
     }
     // Zero-allocation lower-bound check before cloning even the empty-text skeleton.
-    if capped_free_text_min_bytes_map(fields, omit_cursor, 0) > byte_cap {
+    if capped_free_text_min_bytes_map_with_overrides(fields, overrides, omit_cursor, 0)
+        .saturating_sub(16)
+        > byte_cap
+    {
         return None;
     }
-    let zero_candidate = Value::Object(clone_map_with_capped_free_text(
+    let zero_candidate = Value::Object(clone_map_with_capped_free_text_and_overrides(
         fields,
+        &[],
+        overrides,
         0,
         omit_cursor,
         true,
@@ -806,12 +887,17 @@ fn budget_free_text_fields(
     let mut hi = max_len.min(byte_cap);
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        if capped_free_text_min_bytes_map(fields, omit_cursor, mid) > byte_cap {
+        if capped_free_text_min_bytes_map_with_overrides(fields, overrides, omit_cursor, mid)
+            .saturating_sub(16)
+            > byte_cap
+        {
             hi = mid - 1;
             continue;
         }
-        let candidate = Value::Object(clone_map_with_capped_free_text(
+        let candidate = Value::Object(clone_map_with_capped_free_text_and_overrides(
             fields,
+            &[],
+            overrides,
             mid,
             omit_cursor,
             mid < max_len || omit_cursor.is_some(),
@@ -830,18 +916,21 @@ fn budget_free_text_fields(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shrink_array_prefix_unmodified(
+fn shrink_array_prefix(
     tool: ToolName,
     fields: &Map<String, Value>,
     key: &str,
+    items_override: Option<&[Value]>,
     omit_cursor: Option<&str>,
     update_omitted: bool,
     min_keep: usize,
+    free_text_cap: Option<usize>,
     byte_cap: usize,
     max_tokens: u64,
 ) -> Option<String> {
     let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
-    let items = fields.get(key)?.as_array()?;
+    let items =
+        items_override.or_else(|| fields.get(key).and_then(Value::as_array).map(Vec::as_slice))?;
     let total = items.len();
     if min_keep > total {
         return None;
@@ -849,19 +938,26 @@ fn shrink_array_prefix_unmodified(
     let other_min_bytes = fields.iter().fold(0usize, |acc, (k, v)| {
         if k == key || omit_cursor == Some(k.as_str()) {
             acc
+        } else if let Some(cap) = free_text_cap {
+            acc.saturating_add(capped_free_text_min_bytes_field(k, v, cap))
         } else {
             acc.saturating_add(k.len())
                 .saturating_add(3)
                 .saturating_add(min_json_bytes(v))
         }
     });
-    if other_min_bytes > byte_cap {
+    let adjusted_other = other_min_bytes.saturating_sub(16);
+    if adjusted_other > byte_cap {
         return None;
     }
-    let mut acc = other_min_bytes;
+    let mut acc = adjusted_other;
     let mut max_keep = 0usize;
     for item in items {
-        acc = acc.saturating_add(min_json_bytes(item));
+        let item_min = match free_text_cap {
+            Some(cap) => capped_free_text_min_bytes_value(item, cap),
+            None => min_json_bytes(item),
+        };
+        acc = acc.saturating_add(item_min);
         if acc > byte_cap {
             break;
         }
@@ -870,24 +966,51 @@ fn shrink_array_prefix_unmodified(
     if max_keep < min_keep {
         return None;
     }
-    let mut base = clone_map_without_key(fields, key, omit_cursor);
-    base.insert("displayTruncated".into(), Value::Bool(true));
-    let build = |keep: usize| -> Value {
+    let mut base = if let Some(cap) = free_text_cap {
+        clone_map_with_capped_free_text_and_overrides(
+            fields,
+            &[key],
+            &[],
+            cap,
+            omit_cursor,
+            true,
+            false,
+        )
+    } else {
+        let mut base = clone_map_without_key(fields, key, omit_cursor);
+        base.insert("displayTruncated".into(), Value::Bool(true));
+        base
+    };
+    let capped_pool: Option<Vec<Value>> = free_text_cap.map(|cap| {
+        items[..max_keep]
+            .iter()
+            .map(|item| {
+                let cloned = clone_value_with_capped_free_text(item, cap, false);
+                record_copied_value(&cloned);
+                cloned
+            })
+            .collect()
+    });
+    let pool: &[Value] = capped_pool.as_deref().unwrap_or(&items[..max_keep]);
+    let build = |base: &mut Map<String, Value>, keep: usize| -> Value {
         let mut candidate = base.clone();
+        for v in candidate.values() {
+            record_copied_value(v);
+        }
         if update_omitted {
             candidate.insert(
                 "omittedItems".into(),
                 Value::from(total.saturating_sub(keep)),
             );
         }
-        let prefix = items[..keep].to_vec();
+        let prefix = pool[..keep].to_vec();
         for item in &prefix {
-            record_copied_bytes(min_json_bytes(item));
+            record_copied_value(item);
         }
         candidate.insert(key.into(), Value::Array(prefix));
         Value::Object(candidate)
     };
-    let min_rendered = render_tool_display(tool, &build(min_keep)).ok()?;
+    let min_rendered = render_tool_display(tool, &build(&mut base, min_keep)).ok()?;
     if !fits(&min_rendered) {
         return None;
     }
@@ -896,7 +1019,7 @@ fn shrink_array_prefix_unmodified(
     let mut hi = max_keep;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        if let Ok(rendered) = render_tool_display(tool, &build(mid))
+        if let Ok(rendered) = render_tool_display(tool, &build(&mut base, mid))
             && fits(&rendered)
         {
             best = rendered;
@@ -906,35 +1029,6 @@ fn shrink_array_prefix_unmodified(
         }
     }
     Some(best)
-}
-
-fn shrink_array_key_to_fit(
-    tool: ToolName,
-    fields: &mut Map<String, Value>,
-    key: &str,
-    update_omitted: bool,
-    byte_cap: usize,
-    max_tokens: u64,
-) -> Option<String> {
-    let total = fields.get(key)?.as_array()?.len();
-    if let Some(rendered) = shrink_array_prefix_unmodified(
-        tool,
-        fields,
-        key,
-        None,
-        update_omitted,
-        0,
-        byte_cap,
-        max_tokens,
-    ) {
-        return Some(rendered);
-    }
-    fields.insert("displayTruncated".into(), Value::Bool(true));
-    if update_omitted {
-        fields.insert("omittedItems".into(), Value::from(total));
-    }
-    fields.insert(key.into(), Value::Array(Vec::new()));
-    None
 }
 
 fn bounded_header_only(
@@ -1007,17 +1101,31 @@ fn bounded_header_only(
     )
 }
 
+#[cfg(test)]
 fn bounded_rendered_value(
     tool: ToolName,
     display: &Value,
     byte_cap: usize,
     max_tokens: u64,
 ) -> String {
+    bounded_rendered_value_inner(tool, display, byte_cap, max_tokens, false)
+}
+
+fn bounded_rendered_value_inner(
+    tool: ToolName,
+    display: &Value,
+    byte_cap: usize,
+    max_tokens: u64,
+    already_checked_full: bool,
+) -> String {
     if max_tokens == 0 || byte_cap == 0 {
         return String::new();
     }
     let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
-    if max_free_text_len(display) <= byte_cap {
+    if !already_checked_full
+        && max_free_text_len(display) <= byte_cap
+        && min_json_bytes(display).saturating_sub(16) <= byte_cap
+    {
         let Ok(parts) = render_tool_display_parts(tool, display) else {
             return String::new();
         };
@@ -1099,11 +1207,34 @@ fn bounded_rendered_value(
 
     // 2. Shrink secondary and primary collections whole-element (never raw-slicing
     //    serialized JSON mid-token), re-attempting free-text budgeting after each drop.
-    //    Pre-bound oversized free-text strings to a raw prefix just past `byte_cap`
-    //    so subsequent shrinks never deep-clone multi-megabyte note bodies while
-    //    preserving exact truncation detection (`len() > byte_cap`).
-    let mut work = clone_map_with_capped_free_text(
+    //    Defer any oversized secondary/primary array (> byte_cap) rather than
+    //    pre-cloning multi-megabyte item lists into `work`; each prefix shrink
+    //    slices directly from `&fields[key]` with a zero-copy byte bound so copied
+    //    bytes stay O(byte_cap * log N).
+    let mut deferred_keys: Vec<&str> = Vec::new();
+    for &sec_key in SECONDARY_ARRAY_KEYS {
+        if Some(sec_key) == primary_list_key {
+            continue;
+        }
+        if let Some(val) = fields.get(sec_key)
+            && val.as_array().is_some_and(|a| !a.is_empty())
+            && min_json_bytes(val) > byte_cap
+        {
+            deferred_keys.push(sec_key);
+        }
+    }
+    if let Some(list_key) = primary_list_key
+        && let Some(val) = fields.get(list_key)
+        && val.as_array().is_some_and(|a| !a.is_empty())
+        && min_json_bytes(val) > byte_cap
+    {
+        deferred_keys.push(list_key);
+    }
+
+    let mut work = clone_map_with_capped_free_text_and_overrides(
         fields,
+        &deferred_keys,
+        &[],
         byte_cap.saturating_add(64),
         cursor_key,
         false,
@@ -1112,57 +1243,109 @@ fn bounded_rendered_value(
 
     // First shrink secondary arrays (e.g. `folders`, `links`, `views`, `skills`)
     // before dropping primary items.
-    for sec_key in SECONDARY_ARRAY_KEYS {
-        if Some(*sec_key) == primary_list_key {
+    for &sec_key in SECONDARY_ARRAY_KEYS {
+        if Some(sec_key) == primary_list_key {
             continue;
         }
-        if work
-            .get(*sec_key)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            if let Some(rendered) =
-                shrink_array_key_to_fit(tool, &mut work, sec_key, false, byte_cap, max_tokens)
+        let is_deferred = deferred_keys.contains(&sec_key);
+        let items_opt = if is_deferred {
+            fields.get(sec_key).and_then(Value::as_array)
+        } else {
+            work.get(sec_key).and_then(Value::as_array)
+        };
+        if items_opt.is_some_and(|a| !a.is_empty()) {
+            let other_deferred_blocking = deferred_keys.iter().any(|&dk| dk != sec_key);
+            if !other_deferred_blocking
+                && let Some(rendered) = shrink_array_prefix(
+                    tool,
+                    &work,
+                    sec_key,
+                    is_deferred.then(|| items_opt.unwrap().as_slice()),
+                    None,
+                    false,
+                    0,
+                    None,
+                    byte_cap,
+                    max_tokens,
+                )
             {
                 return rendered;
             }
-            if let Some(rendered) = budget_free_text_fields(tool, &work, None, byte_cap, max_tokens)
-            {
+            deferred_keys.retain(|&dk| dk != sec_key);
+            work.insert("displayTruncated".into(), Value::Bool(true));
+            work.insert(sec_key.into(), Value::Array(Vec::new()));
+            let overrides: Vec<(&str, &Value)> = deferred_keys
+                .iter()
+                .filter_map(|&dk| fields.get(dk).map(|v| (dk, v)))
+                .collect();
+            if let Some(rendered) = budget_free_text_fields_with_overrides(
+                tool, &work, &overrides, None, byte_cap, max_tokens,
+            ) {
                 return rendered;
             }
         }
     }
 
     // Shrink the primary structured list whole-element. When leading items carry
-    // oversized free text (e.g. a 32 KiB hit title inside a 150-hit result list),
-    // cap free text first so we retain as many whole items as fit instead of
-    // dropping the entire list to zero.
-    if let Some(list_key) = primary_list_key
-        && work
-            .get(list_key)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty() || cursor_key.is_some())
-    {
-        if max_free_text_len_map(&work) > 256 {
-            let mut capped_fields = clone_map_with_capped_free_text(&work, 256, None, false, false);
-            if let Some(rendered) = shrink_array_key_to_fit(
+    // oversized free text (e.g. a 32 KiB hit title inside a 100-item list),
+    // cap free text first so we retain as many whole items as fit without
+    // copying oversized titles from items that cannot fit.
+    if let Some(list_key) = primary_list_key {
+        let is_deferred = deferred_keys.contains(&list_key);
+        deferred_keys.retain(|&dk| dk != list_key);
+        let items_slice: Option<&[Value]> = if is_deferred {
+            fields
+                .get(list_key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+        } else {
+            work.get(list_key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+        };
+        if let Some(items) = items_slice
+            && (!items.is_empty() || cursor_key.is_some())
+        {
+            let total = items.len();
+            let has_long_text = max_free_text_len_map(&work) > 256
+                || items.iter().any(|item| max_free_text_len(item) > 256);
+            if has_long_text
+                && let Some(rendered) = shrink_array_prefix(
+                    tool,
+                    &work,
+                    list_key,
+                    Some(items),
+                    None,
+                    true,
+                    0,
+                    Some(256),
+                    byte_cap,
+                    max_tokens,
+                )
+            {
+                return rendered;
+            }
+            if let Some(rendered) = shrink_array_prefix(
                 tool,
-                &mut capped_fields,
+                &work,
                 list_key,
+                Some(items),
+                None,
                 true,
+                0,
+                None,
                 byte_cap,
                 max_tokens,
             ) {
                 return rendered;
             }
-        }
-        if let Some(rendered) =
-            shrink_array_key_to_fit(tool, &mut work, list_key, true, byte_cap, max_tokens)
-        {
-            return rendered;
-        }
-        if let Some(rendered) = budget_free_text_fields(tool, &work, None, byte_cap, max_tokens) {
-            return rendered;
+            work.insert("displayTruncated".into(), Value::Bool(true));
+            work.insert("omittedItems".into(), Value::from(total));
+            work.insert(list_key.into(), Value::Array(Vec::new()));
+            if let Some(rendered) = budget_free_text_fields(tool, &work, None, byte_cap, max_tokens)
+            {
+                return rendered;
+            }
         }
     }
 
@@ -1342,14 +1525,15 @@ impl McpToolResult {
             // zero-copy size lower bound so oversized items or siblings skip
             // straight to structured budgeting without cloning the full page.
             if let Some(list_key) = list_key
-                && let Some(rendered) = shrink_array_prefix_unmodified(
-                    self.tool, fields, list_key, cursor_key, true, 1, byte_cap, max_tokens,
+                && let Some(rendered) = shrink_array_prefix(
+                    self.tool, fields, list_key, None, cursor_key, true, 1, None, byte_cap,
+                    max_tokens,
                 )
             {
                 return rendered;
             }
         }
-        bounded_rendered_value(self.tool, &self.display_value, byte_cap, max_tokens)
+        bounded_rendered_value_inner(self.tool, &self.display_value, byte_cap, max_tokens, true)
     }
 }
 
@@ -4548,6 +4732,71 @@ mod tests {
             copied <= 1024 * 1024,
             "100x64KiB list_notes display budgeting must not repeatedly deep-clone the 6.4 MiB page (copied {copied} bytes)"
         );
+    }
+
+    #[test]
+    fn bounded_display_avoids_large_clones_on_realistic_32k_and_64k_list_notes() {
+        for title_bytes in [32 * 1024usize, 64 * 1024usize] {
+            let items: Vec<Value> = (0..100)
+                .map(|i| {
+                    let tags: Vec<String> = (0..8)
+                        .map(|t| format!("tag-{i:03}-{t:02}-{}", "x".repeat(28)))
+                        .collect();
+                    json!({
+                        "noteId": format!("nt_{i:032x}"),
+                        "versionToken": format!("rev_{i:032x}"),
+                        "path": format!("docs/section-{i:02}/note-{i:03}.md"),
+                        "viewType": "note",
+                        "tags": tags,
+                        "title": format!("H1-{i:03}-{}", "A".repeat(title_bytes - 7)),
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                "folderId": "fld_0123456789abcdef0123456789abcdef",
+                "path": "docs",
+                "total": 100,
+                "nextCursor": "cur_realistic_oversized_next",
+                "items": items,
+                "folders": [],
+            });
+            let result = McpToolResult::new(
+                ToolName::ListNotes,
+                payload.clone(),
+                None,
+                BranchEgressScope::default(),
+            )
+            .unwrap();
+
+            for via_standalone in [false, true] {
+                DISPLAY_RENDER_EVALS.with(|c| c.set(0));
+                DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+                let bounded = if via_standalone {
+                    bounded_rendered_value(ToolName::ListNotes, &payload, 32 * 1024, 16_384)
+                } else {
+                    result.bounded_display(32 * 1024, 16_384)
+                };
+                let evals = DISPLAY_RENDER_EVALS.with(|c| c.get());
+                let copied = DISPLAY_COPIED_BYTES.with(|c| c.get());
+
+                assert!(bounded.len() <= 32 * 1024);
+                assert!(completion_text_estimate(&bounded) <= 16_384);
+                assert!(!bounded.contains("cur_realistic_oversized_next"));
+                assert!(bounded.contains("\"displayTruncated\": true"));
+                assert!(bounded.contains("\"omittedItems\":"));
+                assert!(bounded.contains("sp_0123456789abcdef0123456789abcdef"));
+                assert!(bounded.contains("fld_0123456789abcdef0123456789abcdef"));
+                assert!(
+                    evals <= 32,
+                    "title={title_bytes} standalone={via_standalone}: renders={evals} > 32"
+                );
+                assert!(
+                    copied <= 1024 * 1024,
+                    "title={title_bytes} standalone={via_standalone}: copied={copied} > 1 MiB"
+                );
+            }
+        }
     }
 
     #[test]

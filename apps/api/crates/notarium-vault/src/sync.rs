@@ -1337,6 +1337,7 @@ impl<'a> Worker<'a> {
         self.retry_paths.clear();
         self.confirmed_edits.clear();
         self.waiting_for_path.clear();
+        self.resolved_folders.clear();
         self.deferred_feed_since = None;
         let loss = self.watcher.loss();
         // The worker may already have drained pairs while waiting for Git.
@@ -1507,6 +1508,7 @@ impl<'a> Worker<'a> {
         tail.paths.extend(self.retry_paths.drain());
         self.include_move_claims(&mut tail.paths);
         let tail_paths = self.expand_reconcile_paths(tail.paths).await?;
+        self.resolved_folders.clear();
         self.reconcile_disk(tail_paths, tail.renames, true).await?;
         Ok(true)
     }
@@ -7543,6 +7545,159 @@ mod tests {
             worker.journal.conflicts()
         );
         assert!(worker.known.contains_key("a/manual.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_reconcile_pass2_clears_resolved_folders_after_parent_folder_rename() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let parent_dir = FolderId::from_bytes([0xF9; 16]);
+        let blocking_child = FolderId::from_bytes([0xFA; 16]);
+        let note_id = NoteId::from_bytes([0xFB; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: parent_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "a".into(),
+                display_name: "a".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_child,
+                parent: Some(parent_dir.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        env.store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 253),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::CreateNote {
+                        note: note_id.clone(),
+                        parent: None,
+                        slug: "old".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Published Note\n\nBody.\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        assert!(env.root.join("old.md").exists());
+
+        // Move published `old.md` locally to `a/manual.md` while empty canonical
+        // folder `a/manual.md` blocks the move during reconcile pass 1.
+        worker.watcher.take();
+        fs::create_dir_all(env.root.join("a")).unwrap();
+        fs::rename(env.root.join("old.md"), env.root.join("a/manual.md")).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.watcher.take();
+        let pass1_disk = worker.enumerate_disk(Path::new(""), true).unwrap();
+        let mut pass1_paths: HashSet<PathBuf> = pass1_disk.keys().cloned().collect();
+        pass1_paths.insert(PathBuf::from("old.md"));
+        worker.unresolved_moves = disk::MoveIndex::default();
+        worker
+            .reconcile_disk(
+                pass1_paths,
+                vec![(PathBuf::from("old.md"), PathBuf::from("a/manual.md"))],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            worker.unresolved_moves.get(&note_id).is_some(),
+            "pass 1 must retain unresolved move claim for old.md -> a/manual.md"
+        );
+        assert!(
+            worker.resolved_folders.values().any(|id| id == &parent_dir),
+            "pass 1 must cache parent folder `a` in resolved_folders"
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("a/manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("a/manual.md"))),
+            "pass 1 must park blocked move target a/manual.md in waiting_for_path"
+        );
+
+        // Concurrent writer renames canonical `a` -> `b` before pass 2, and a
+        // local save event arrives on `a/manual.md` before `finish_reconcile_pass2`.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 254),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: parent_dir,
+                        name: "b".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker.watcher.take();
+        fs::write(env.root.join("a/manual.md"), "# Published Note\n\nBody.\n").unwrap();
+        // Wait until the watcher observes the local save event on `a/manual.md`,
+        // then feed it through `finish_reconcile_pass2` so `include_move_claims`
+        // releases the parked move waiter and retries the move with cleared
+        // `resolved_folders`.
+        let save_dirty = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        assert!(
+            save_dirty
+                .paths
+                .iter()
+                .any(|p| p == Path::new("a/manual.md")),
+            "watcher must observe save event on a/manual.md"
+        );
+        worker.retry_paths.extend(save_dirty.paths);
+        let mut pass2_dirty = Dirty::default();
+        assert!(
+            worker
+                .finish_reconcile_pass2(&pass1_disk, &[], &mut pass2_dirty)
+                .await
+                .unwrap()
+        );
+        assert!(
+            worker.journal.conflicts().is_empty(),
+            "finish_reconcile_pass2 must not fail with CanonicalDiverged on stale resolved_folders: {:?}",
+            worker.journal.conflicts()
+        );
+        let moved = worker
+            .known
+            .get("a/manual.md")
+            .expect("a/manual.md must be committed as known after pass 2");
+        assert_eq!(moved.note, note_id);
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

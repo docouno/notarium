@@ -4552,3 +4552,208 @@ async fn cut_and_fingerprint_regressions(
         "tampering `after` in CatalogPort::projects cursor must fail CursorStale"
     );
 }
+
+#[tokio::test]
+async fn restoring_trashed_ability_directory_enforces_skill_cap_on_both_drivers() {
+    use notarium_canonical::changes::SyntheticNoteSpec;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for postgres in [false, true] {
+        let temp = TempDataRoot::new("restore-ability-cap");
+        let installation = sample_installation_id(95);
+        let open_cfg = async || {
+            if postgres {
+                fixtures
+                    .open_pg_s3_config(installation.clone(), &schema)
+                    .await
+            } else {
+                CanonicalConfig::local_default(installation.clone(), temp.data_root())
+            }
+        };
+        let (store, runtime) = CanonicalRuntime::open(open_cfg().await).await.unwrap();
+        let owner = sample_principal_id(95);
+        let (scope, root) = seed_default_space(
+            &store,
+            sample_space_id(95),
+            sample_incarnation(95),
+            owner.clone(),
+        )
+        .await;
+        let epoch = store
+            .read_space(&scope.space_id)
+            .await
+            .unwrap()
+            .active_epoch;
+        let proj_id = FolderId::from_bytes([0xD1; 16]);
+        let dir_id = FolderId::from_bytes([0xD2; 16]);
+        let (_, proj_rev, _) = store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: epoch,
+                folder_id: proj_id.clone(),
+                parent: Some(root.clone()),
+                slug: "alpha".into(),
+                display_name: "Alpha".into(),
+                is_project: true,
+                project_slug: Some("alpha".into()),
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let (_, dir_rev, _) = store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: epoch,
+                folder_id: dir_id.clone(),
+                parent: Some(proj_id.clone()),
+                slug: "staging".into(),
+                display_name: "staging".into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+        let skills: Vec<SyntheticNoteSpec> = (0..=cap)
+            .map(|i| {
+                let mut b = [0u8; 16];
+                b[0] = 0xD3;
+                b[8..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                SyntheticNoteSpec {
+                    note_id: NoteId::from_bytes(b),
+                    parent_folder: Some(dir_id.clone()),
+                    slug: format!("skill-{i:04}"),
+                    title: format!("Skill {i:04}"),
+                    doc_class: DocClass::Skill,
+                    lifecycle: Lifecycle::Active,
+                    carrier: format!("# Skill {i:04}\n"),
+                    fields: std::collections::BTreeMap::new(),
+                }
+            })
+            .collect();
+        store
+            .commit_synthetic_note_batch_for_test(&scope, epoch, &owner, skills)
+            .await
+            .unwrap();
+        let (trashed_dir_rev, _) = store
+            .set_folder_lifecycle(
+                &scope,
+                epoch,
+                &dir_id,
+                &dir_rev,
+                Lifecycle::Trashed,
+                &owner,
+                None,
+            )
+            .await
+            .unwrap();
+        // Simulate a trashed `.abilities` folder carrying 513 active skills.
+        if postgres {
+            let mut pg = fixtures.open_raw_pg().await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SET search_path TO \"{schema}\""
+            )))
+            .execute(&mut pg)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE folder_heads SET slug = '.abilities', slug_fold = '.abilities' WHERE folder_id = $1",
+            )
+            .bind(dir_id.as_str())
+            .execute(&mut pg)
+            .await
+            .unwrap();
+        } else {
+            let mut sq = temp.open_raw_sqlite().await;
+            sqlx::query(
+                "UPDATE folder_heads SET slug = '.abilities', slug_fold = '.abilities' WHERE folder_id = ?1",
+            )
+            .bind(dir_id.as_str())
+            .execute(&mut sq)
+            .await
+            .unwrap();
+        }
+
+        let err = store
+            .set_folder_lifecycle(
+                &scope,
+                epoch,
+                &dir_id,
+                &trashed_dir_rev,
+                Lifecycle::Active,
+                &owner,
+                None,
+            )
+            .await
+            .expect_err("restoring trashed .abilities with 513 active skills must fail");
+        assert!(
+            matches!(
+                err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "pg={postgres}: expected BudgetExceeded on ability dir restore, got {err:?}"
+        );
+
+        // Also verify restoring a trashed project whose active `.abilities` child
+        // holds 513 active skills rejects with BudgetExceeded.
+        if postgres {
+            let mut pg = fixtures.open_raw_pg().await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SET search_path TO \"{schema}\""
+            )))
+            .execute(&mut pg)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE folder_heads SET lifecycle_state = 'active' WHERE folder_id = $1")
+                .bind(dir_id.as_str())
+                .execute(&mut pg)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE folder_heads SET lifecycle_state = 'trashed' WHERE folder_id = $1")
+                .bind(proj_id.as_str())
+                .execute(&mut pg)
+                .await
+                .unwrap();
+        } else {
+            let mut sq = temp.open_raw_sqlite().await;
+            sqlx::query("UPDATE folder_heads SET lifecycle_state = 'active' WHERE folder_id = ?1")
+                .bind(dir_id.as_str())
+                .execute(&mut sq)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE folder_heads SET lifecycle_state = 'trashed' WHERE folder_id = ?1")
+                .bind(proj_id.as_str())
+                .execute(&mut sq)
+                .await
+                .unwrap();
+        }
+
+        let err = store
+            .set_folder_lifecycle(
+                &scope,
+                epoch,
+                &proj_id,
+                &proj_rev,
+                Lifecycle::Active,
+                &owner,
+                None,
+            )
+            .await
+            .expect_err("restoring trashed project with 513 active skills in .abilities must fail");
+        assert!(
+            matches!(
+                err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "pg={postgres}: expected BudgetExceeded on project restore, got {err:?}"
+        );
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}

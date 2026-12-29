@@ -158,7 +158,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             ) n
             JOIN folder_heads d ON d.space_id=n.space_id AND d.folder_id=n.parent_folder_id
             JOIN folder_heads p ON p.space_id=d.space_id AND p.folder_id=d.parent_folder_id
-            WHERE d.lifecycle_state='active' AND p.lifecycle_state='active'
+            WHERE d.lifecycle_state<>'purged' AND p.lifecycle_state<>'purged'
               AND ((d.slug_fold=?1 AND (p.is_root=1 OR p.is_project=1))
                 OR (d.slug_fold=?2 AND p.is_root=1 AND p.is_project=1))
         )",
@@ -1070,7 +1070,7 @@ struct Ancestor {
     // None marks a direct child of the already verified Space root.
     parent: Option<Key>,
     reserved: bool,
-    active_project: bool,
+    non_purged_project: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1095,7 +1095,7 @@ impl Walk {
     fn advance(mut self, node: Ancestor) -> Result<Self, PortError> {
         if self.remaining == 0
             || self.project_below && node.reserved
-            || self.excess_skills && node.active_project
+            || self.excess_skills && node.non_purged_project
         {
             return Err(invalid_history());
         }
@@ -1287,7 +1287,7 @@ impl<'a> Folder<'a> {
         Ok(Ancestor {
             parent: (parent != root).then_some(parent),
             reserved: self.name != FolderName::Ordinary,
-            active_project: self.project && self.lifecycle == "active",
+            non_purged_project: self.project && self.lifecycle != "purged",
         })
     }
 }
@@ -1324,7 +1324,7 @@ impl Partition<'_> {
                 REQUIRED,
             );
         }
-        if f.lifecycle == "active" && (f.name == FolderName::Abilities || root_project_dir) {
+        if f.lifecycle != "purged" && (f.name == FolderName::Abilities || root_project_dir) {
             let dir = key(&[f.space, "ability_dir", f.id]);
             if self.includes(&dir) {
                 self.history.folders.abilities.insert(

@@ -62,8 +62,17 @@ pub(super) fn metadata(
                 && f.parent_folder_id.as_ref() != Some(&f.folder_id)
         }
         (Note(n), "note") => {
+            let keys_ok = if n.lifecycle == Lifecycle::Purged {
+                n.slug.strip_prefix("purged-") == Some(n.note_id.as_str())
+                    && n.slug_fold == n.slug
+                    && n.title.is_empty()
+            } else {
+                n.title.len() <= MAX_NOTE_TITLE_BYTES
+                    && normalize_slug_key(&n.slug).is_ok_and(|key| key == n.slug_fold)
+                    && PortableFilename::note_slug(&n.slug).is_ok()
+            };
             n.note_id.as_str() == owner
-                && n.title.len() <= MAX_NOTE_TITLE_BYTES
+                && keys_ok
                 && (!n.folder_page
                     || (n.doc_class == DocClass::UserDoc
                         && n.lifecycle != Lifecycle::Purged
@@ -3528,6 +3537,234 @@ mod tests {
         assert!(
             sqlite(&rev_db, &Cancellation::default()).is_err(),
             "SQLite integrity check must reject folder_heads.created_seq != root revision space_seq"
+        );
+    }
+
+    #[test]
+    fn historical_note_revision_rejects_mismatched_slug_fold_and_invalid_slug() {
+        use notarium_canonical::codec::{NoteRevisionMetadata, RevisionMetadataEnvelope};
+        use notarium_core::ids::SpaceId;
+
+        let space = SpaceId::from_bytes([0x61; 16]);
+        let inc = vec![0x62u8; 16];
+        let root = FolderId::from_bytes([0x63; 16]);
+        let note = NoteId::from_bytes([0x64; 16]);
+        let actor = PrincipalId::from_bytes([0x65; 16]);
+        let rev_root = RevisionId::from_bytes([0x66; 16]);
+        let rev_note_1 = RevisionId::from_bytes([0x67; 16]);
+        let rev_note_2 = RevisionId::from_bytes([0x68; 16]);
+
+        let make_note_meta = |slug: &str, slug_fold: &str, title: &str, lifecycle: Lifecycle| {
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(NoteRevisionMetadata {
+                folder_page: false,
+                note_id: note.clone(),
+                parent_folder_id: root.clone(),
+                is_root_child: true,
+                slug: slug.into(),
+                slug_fold: slug_fold.into(),
+                title: title.into(),
+                doc_class: notarium_core::classes::DocClass::UserDoc,
+                memory_slot: None,
+                lifecycle,
+                visibility_mask: 0,
+                byte_size: 0,
+                content_digest: (lifecycle != Lifecycle::Purged)
+                    .then(|| notarium_core::ids::ContentDigest::from_bytes([0u8; 32])),
+                schema_revision: None,
+                raw_fields: None,
+                evaluated_fields: BTreeMap::new(),
+                diagnostics: Vec::new(),
+                logical_updated_at: None,
+            }))
+            .encode()
+            .unwrap()
+        };
+
+        // Direct metadata decoder parity (shared by both SQLite and PostgreSQL spool).
+        assert!(
+            metadata(
+                "note",
+                note.as_str(),
+                &make_note_meta("Guide", "guide", "Guide", Lifecycle::Active)
+            )
+            .is_ok()
+        );
+        assert!(
+            metadata(
+                "note",
+                note.as_str(),
+                &make_note_meta("guide", "spare", "Guide", Lifecycle::Active)
+            )
+            .is_err(),
+            "historical NoteRevisionMetadata with mismatched slug_fold must be rejected"
+        );
+        assert!(
+            metadata(
+                "note",
+                note.as_str(),
+                &make_note_meta("bad/name", "bad/name", "Bad", Lifecycle::Active)
+            )
+            .is_err(),
+            "historical NoteRevisionMetadata with non-portable slug must be rejected"
+        );
+        let purged_slug = format!("purged-{note}");
+        assert!(
+            metadata(
+                "note",
+                note.as_str(),
+                &make_note_meta(&purged_slug, &purged_slug, "", Lifecycle::Purged)
+            )
+            .is_ok()
+        );
+        assert!(
+            metadata(
+                "note",
+                note.as_str(),
+                &make_note_meta(&purged_slug, "other", "", Lifecycle::Purged)
+            )
+            .is_err()
+        );
+        assert!(
+            metadata(
+                "note",
+                note.as_str(),
+                &make_note_meta(&purged_slug, &purged_slug, "NonEmpty", Lifecycle::Purged)
+            )
+            .is_err()
+        );
+
+        // End-to-end SQLite check: valid current head `other`, forged historical
+        // revision 1 (`slug = "guide"`, `slug_fold = "spare"`).
+        let root_meta =
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(FolderRevisionMetadata {
+                confirmation: None,
+                folder_id: root.clone(),
+                parent_folder_id: None,
+                is_root: true,
+                slug: "root".into(),
+                slug_fold: "root".into(),
+                display_name: "/".into(),
+                is_project: false,
+                project_slug: None,
+                project_archived: false,
+                root_project_display_name: None,
+                description: None,
+                cover_note_id: None,
+                write_locked: false,
+                lifecycle: Lifecycle::Active,
+            }))
+            .encode()
+            .unwrap();
+        let valid_rev1 = make_note_meta("guide", "guide", "Guide", Lifecycle::Active);
+        let forged_rev1 = make_note_meta("guide", "spare", "Guide", Lifecycle::Active);
+        let valid_rev2 = make_note_meta("other", "other", "Other", Lifecycle::Active);
+
+        let rev_db = trusted(true).unwrap();
+        rev_db.pragma_update(None, "foreign_keys", false).unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO spaces VALUES (?1, ?2, ?3, 'shared', 'shared', 'shared', ?4, 'active', 0, 2, 0, '{}', 1, 0)",
+                params![space.as_str(), &inc, root.as_str(), actor.as_str()],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO folder_heads
+                    (space_id, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                     is_project, project_slug, project_slug_fold, project_archived, project_marked_seq,
+                     lifecycle_state, rev_seq, head_rev_id, created_seq, updated_seq,
+                     updated_at_sec, updated_at_nsec)
+                 VALUES (?1, ?2, NULL, 1, 'root', 'root', '/', 0, NULL, NULL, 0, NULL, 'active', 0, ?3, 0, 0, 1, 0)",
+                params![space.as_str(), root.as_str(), rev_root.as_str()],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO note_heads
+                    (space_id, note_id, parent_folder_id, slug, slug_fold, title, title_fold,
+                     doc_class, head_rev_id, content_blake3, byte_size, lifecycle_state, visibility_mask,
+                     created_seq, updated_seq, created_at_sec, created_at_nsec,
+                     updated_at_sec, updated_at_nsec, last_actor_id)
+                 VALUES (?1, ?2, ?3, 'other', 'other', 'Other', 'other', 'user-doc', ?4, zeroblob(32), 0, 'active', 0, 1, 2, 1, 0, 1, 0, ?5)",
+                params![
+                    space.as_str(),
+                    note.as_str(),
+                    root.as_str(),
+                    rev_note_2.as_str(),
+                    actor.as_str(),
+                ],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO blob_catalog
+                    (space_id, content_blake3, raw_size, compressed_size, ref_count,
+                     current_publication_id, admission_state, blob_state, touched_at_ms, quarantined_at_ms)
+                 VALUES (?1, zeroblob(32), 0, 0, 2, NULL, 'open', 'active', 1, NULL)",
+                params![space.as_str()],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO revisions
+                    (space_id, history_incarnation, rev_id, entity_type, entity_key, space_seq,
+                     visibility_seq, parent_rev_id, content_blake3, metadata_msgpack,
+                     actor_id, created_at_sec, created_at_nsec)
+                 VALUES (?1, ?2, ?3, 'folder', ?4, 0, 0, NULL, NULL, ?5, ?6, 1, 0),
+                        (?1, ?2, ?7, 'note', ?8, 1, 1, NULL, zeroblob(32), ?9, ?6, 1, 0),
+                        (?1, ?2, ?10, 'note', ?8, 2, 2, ?7, zeroblob(32), ?11, ?6, 1, 0)",
+                params![
+                    space.as_str(),
+                    &inc,
+                    rev_root.as_str(),
+                    root.as_str(),
+                    &root_meta,
+                    actor.as_str(),
+                    rev_note_1.as_str(),
+                    note.as_str(),
+                    &valid_rev1,
+                    rev_note_2.as_str(),
+                    &valid_rev2,
+                ],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO change_commands
+                    (space_id, history_incarnation, command_id, first_seq, last_seq, command_kind, payload_id, committed_at_ms)
+                 VALUES (?1, ?2, 'c1', 1, 1, 'create_note', NULL, 1),
+                        (?1, ?2, 'c2', 2, 2, 'rename_note', NULL, 1)",
+                params![space.as_str(), &inc],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO change_log
+                    (space_id, space_seq, history_incarnation, command_id, command_first_seq,
+                     command_last_seq, entity_type, entity_id, op_kind, rev_id, doc_class,
+                     lifecycle_state, folder_effects, committed_at_ms)
+                 VALUES (?1, 1, ?2, 'c1', 1, 1, 'note', ?3, 'create', ?4, 'user-doc', 'active', 0, 1),
+                        (?1, 2, ?2, 'c2', 2, 2, 'note', ?3, 'edit', ?5, 'user-doc', 'active', 0, 1)",
+                params![
+                    space.as_str(),
+                    &inc,
+                    note.as_str(),
+                    rev_note_1.as_str(),
+                    rev_note_2.as_str(),
+                ],
+            )
+            .unwrap();
+        sqlite(&rev_db, &Cancellation::default())
+            .expect("baseline note history with valid historical slug_fold must pass");
+        rev_db
+            .execute(
+                "UPDATE revisions SET metadata_msgpack = ?1 WHERE rev_id = ?2",
+                params![&forged_rev1, rev_note_1.as_str()],
+            )
+            .unwrap();
+        assert!(
+            sqlite(&rev_db, &Cancellation::default()).is_err(),
+            "SQLite integrity check must reject forged historical NoteRevisionMetadata slug_fold"
         );
     }
 }

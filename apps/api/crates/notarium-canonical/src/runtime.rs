@@ -2891,6 +2891,88 @@ impl CanonicalStore {
                                 }
                                 .into());
                             }
+                            let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+                            let parent_row =
+                                load_folder_head_row(tx, &scope_cl.space_id, &parent_id).await?;
+                            let parent_is_root = parent_id == item_ctx.root_folder_id;
+                            let restoring_ability_dir = (parent_is_root
+                                && folder_row.slug_fold
+                                    == notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+                                || (item_ctx.space.kind != SpaceKind::Instance
+                                    && parent_row.is_project
+                                    && folder_row.slug_fold
+                                        == notarium_syntax::ability::project_abilities_folder_slug(
+                                            parent_is_root,
+                                        ));
+                            if restoring_ability_dir
+                                && crate::domain::common::count_active_skill_notes_capped_tx(
+                                    tx,
+                                    &scope_cl.space_id,
+                                    &folder_cl,
+                                    None,
+                                    cap + 1,
+                                )
+                                .await?
+                                    > cap
+                            {
+                                return Err(DomainError::validation(
+                                    ValidationReason::BudgetExceeded,
+                                )
+                                .into());
+                            }
+                            if folder_row.is_project && item_ctx.space.kind != SpaceKind::Instance {
+                                let ability_dir: Option<String> = match tx {
+                                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                                        "SELECT folder_id FROM folder_heads
+                                          WHERE space_id = ?1 AND parent_folder_id = ?2
+                                            AND slug_fold = ?3 AND lifecycle_state = 'active'
+                                          LIMIT 1",
+                                    )
+                                    .bind(scope_cl.space_id.as_str())
+                                    .bind(folder_cl.as_str())
+                                    .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+                                    .fetch_optional(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        internal_not_committed(
+                                            "sqlite_restore_project_abilities_dir",
+                                            err.to_string(),
+                                        )
+                                    })?,
+                                    BackendConn::Postgres(conn) => sqlx::query_scalar(
+                                        "SELECT folder_id FROM folder_heads
+                                          WHERE space_id = $1 AND parent_folder_id = $2
+                                            AND slug_fold = $3 AND lifecycle_state = 'active'
+                                          LIMIT 1",
+                                    )
+                                    .bind(scope_cl.space_id.as_str())
+                                    .bind(folder_cl.as_str())
+                                    .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+                                    .fetch_optional(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        pg_read_error("pg_restore_project_abilities_dir", err)
+                                    })?,
+                                };
+                                if let Some(dir_raw) = ability_dir {
+                                    let dir_id = FolderId::parse(&dir_raw)?;
+                                    if crate::domain::common::count_active_skill_notes_capped_tx(
+                                        tx,
+                                        &scope_cl.space_id,
+                                        &dir_id,
+                                        None,
+                                        cap + 1,
+                                    )
+                                    .await?
+                                        > cap
+                                    {
+                                        return Err(DomainError::validation(
+                                            ValidationReason::BudgetExceeded,
+                                        )
+                                        .into());
+                                    }
+                                }
+                            }
                             "restore"
                         }
                         _ => {

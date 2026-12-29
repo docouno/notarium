@@ -513,7 +513,11 @@ pub(crate) fn validate_stored_call_log(row: &ProviderCallLogRow) -> Result<(), P
             }
         }
         Some(scope) => {
-            if row.model_id.is_none() || spaces.is_empty() || !spaces.contains(&scope.space_id) {
+            if row.model_id.is_none()
+                || row.reserved_tokens <= 0
+                || spaces.is_empty()
+                || !spaces.contains(&scope.space_id)
+            {
                 return Err(invalid(ValidationReason::InvalidState));
             }
         }

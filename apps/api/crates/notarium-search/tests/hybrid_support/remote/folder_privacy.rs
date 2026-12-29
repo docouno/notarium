@@ -382,6 +382,17 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .map(|chunk| chunk.metadata.note.clone())
         .collect();
     assert_eq!(interim, BTreeSet::from([id.clone()]));
+    // An intra-project move ingested while an EmbedBatch is actively in flight
+    // must not trigger an extra remote sweep or re-embed.
+    let intra_move_seq = move_to(&destination).await;
+    latest = latest.max(intra_move_seq);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while layout.search_manifest().unwrap().unwrap().tantivy_seq < intra_move_seq {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+    })
+    .await
+    .unwrap();
     provider.release_part.notify_one();
     ready(latest).await;
     assert_eq!(provider.parts.load(Ordering::SeqCst), baseline + 3);

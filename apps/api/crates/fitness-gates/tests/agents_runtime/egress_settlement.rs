@@ -2361,16 +2361,96 @@ async fn exercise(pg: bool) {
         noop_rename.structured_content["outcome"],
         json!("unchanged")
     );
+    let noop_move_args = json!({ "folder": "peer/fx-sub-a", "toFolder": "peer" });
     let noop_move = local
         .registry
         .call_tool(
             in_app_ctx(&local, make_run(11, 2), 11, 2, None),
             "move_folder",
-            json!({ "folder": "peer/fx-sub-a", "toFolder": "peer" }),
+            noop_move_args.clone(),
         )
         .await
         .expect("no-op move_folder must succeed");
     assert_eq!(noop_move.structured_content["outcome"], json!("unchanged"));
+    assert_eq!(
+        fixture
+            .canonical
+            .read_space(&personal.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_before_noops,
+        "pg={pg}: initial no-op rename_folder and move_folder must allocate 0 new SpaceSeq"
+    );
+    // Also create a parent folder containing a nested project and verify its
+    // no-op `move_folder` preserves `contains_project` across a later rename replay.
+    let proj_parent_id = FolderId::from_bytes([0xE5, 11, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let nested_proj_id = FolderId::from_bytes([0xE5, 11, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let personal_actor = personal.auth().principal().clone();
+    let personal_epoch = fixture
+        .canonical
+        .read_space(&personal.scope().space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let personal_root = fixture
+        .canonical
+        .read_space(&personal.scope().space_id)
+        .await
+        .unwrap()
+        .root_folder_id;
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_epoch,
+            folder_id: proj_parent_id.clone(),
+            parent: Some(personal_root.clone()),
+            slug: "fx-wrap".into(),
+            display_name: "fx-wrap".into(),
+            is_project: false,
+            project_slug: None,
+            actor: personal_actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_epoch,
+            folder_id: nested_proj_id,
+            parent: Some(proj_parent_id.clone()),
+            slug: "fx-inner-proj".into(),
+            display_name: "fx-inner-proj".into(),
+            is_project: true,
+            project_slug: Some("fx-inner-proj".into()),
+            actor: personal_actor,
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let seq_after_wrap_setup = fixture
+        .canonical
+        .read_space(&personal.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let noop_wrap_move_args = json!({ "folder": "fx-wrap", "toFolder": "" });
+    let noop_wrap_move = local
+        .registry
+        .call_tool(
+            in_app_ctx(&local, make_run(11, 4), 11, 4, None),
+            "move_folder",
+            noop_wrap_move_args.clone(),
+        )
+        .await
+        .expect("no-op move_folder on folder containing nested project must succeed");
+    assert_eq!(
+        noop_wrap_move.structured_content["outcome"],
+        json!("unchanged")
+    );
     let noop_rp = local
         .registry
         .call_tool(
@@ -2388,10 +2468,10 @@ async fn exercise(pg: bool) {
             .await
             .unwrap()
             .last_seq,
-        seq_before_noops,
+        seq_after_wrap_setup,
         "pg={pg}: no-op rename_folder, move_folder, rename_project must allocate 0 new SpaceSeq"
     );
-    // Perform a real rename afterward, then replay the original no-op command key.
+    // Perform real renames afterward, then replay the original no-op command keys.
     fixture
         .canonical
         .rename_folder(
@@ -2409,13 +2489,34 @@ async fn exercise(pg: bool) {
         )
         .await
         .unwrap();
+    let wrap_ref = FolderRef {
+        space_id: personal.scope().space_id.clone(),
+        folder_id: proj_parent_id.clone(),
+    };
+    fixture
+        .canonical
+        .rename_folder(
+            personal.clone(),
+            change(
+                &fixture.canonical,
+                &personal,
+                &wrap_ref,
+                RenameFolder {
+                    folder: proj_parent_id.clone(),
+                    name: "fx-wrap-later".into(),
+                },
+            )
+            .await,
+        )
+        .await
+        .unwrap();
     let seq_after_real_rename = fixture
         .canonical
         .read_space(&personal.scope().space_id)
         .await
         .unwrap()
         .last_seq;
-    assert!(seq_after_real_rename > seq_before_noops);
+    assert!(seq_after_real_rename > seq_after_wrap_setup);
     let replayed_noop = local
         .registry
         .call_tool(
@@ -2429,6 +2530,36 @@ async fn exercise(pg: bool) {
         replayed_noop.structured_content["outcome"],
         json!("unchanged")
     );
+    let replayed_noop_move = local
+        .registry
+        .call_tool(
+            in_app_ctx(&local, make_run(11, 2), 11, 2, None),
+            "move_folder",
+            noop_move_args,
+        )
+        .await
+        .expect("replaying original no-op move_folder after later rename must succeed");
+    assert_eq!(
+        replayed_noop_move.structured_content["outcome"],
+        json!("unchanged")
+    );
+    let replayed_noop_wrap_move = local
+        .registry
+        .call_tool(
+            in_app_ctx(&local, make_run(11, 4), 11, 4, None),
+            "move_folder",
+            noop_wrap_move_args,
+        )
+        .await
+        .expect("replaying original no-op move_folder on project-containing folder after rename must succeed");
+    assert_eq!(
+        replayed_noop_wrap_move.structured_content["outcome"],
+        json!("unchanged")
+    );
+    assert_eq!(
+        replayed_noop_wrap_move.structured_content["folderId"],
+        json!(proj_parent_id.to_string())
+    );
     assert_eq!(
         fixture
             .canonical
@@ -2437,7 +2568,7 @@ async fn exercise(pg: bool) {
             .unwrap()
             .last_seq,
         seq_after_real_rename,
-        "pg={pg}: replaying no-op receipt must allocate 0 new SpaceSeq"
+        "pg={pg}: replaying no-op receipts must allocate 0 new SpaceSeq"
     );
 
     // =========================================================================

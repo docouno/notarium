@@ -2870,7 +2870,11 @@ mod tests {
             .unwrap(),
             Some(23)
         );
+        let purged_slug = format!("purged-{owner}");
         stored["payload"]["data"]["lifecycle"] = "Purged".into();
+        stored["payload"]["data"]["slug"] = purged_slug.clone().into();
+        stored["payload"]["data"]["slug_fold"] = purged_slug.into();
+        stored["payload"]["data"]["title"] = "".into();
         assert!(
             note_carrier_size(
                 owner,
@@ -2885,6 +2889,9 @@ mod tests {
             None
         );
         stored["payload"]["data"]["lifecycle"] = "Trashed".into();
+        stored["payload"]["data"]["slug"] = "history".into();
+        stored["payload"]["data"]["slug_fold"] = "history".into();
+        stored["payload"]["data"]["title"] = "History".into();
         assert!(note_carrier_size(owner, None, &encode_msgpack(&stored).unwrap()).is_err());
     }
 

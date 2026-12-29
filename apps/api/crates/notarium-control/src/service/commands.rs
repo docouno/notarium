@@ -297,12 +297,16 @@ pub(crate) fn validate_command_operation_ref(
                 let saved = closed_json::<SavedResult<AccountInfo>>(result)?;
                 let changed = result_revision != row.expected;
                 let events_match = if changed {
-                    !saved.events.is_empty()
-                        && saved
-                            .events
-                            .iter()
-                            .enumerate()
-                            .all(|(idx, event)| *event == expected_event(idx))
+                    if saved.value.disabled {
+                        saved.events.as_slice() == [expected_event(0)]
+                    } else {
+                        !saved.events.is_empty()
+                            && saved
+                                .events
+                                .iter()
+                                .enumerate()
+                                .all(|(idx, event)| *event == expected_event(idx))
+                    }
                 } else {
                     saved.events.is_empty()
                 };
@@ -417,7 +421,10 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
-                if saved.value.revision != ControlRevision::ZERO || !saved.events.is_empty() {
+                if saved.value.revision != ControlRevision::ZERO
+                    || saved.value.consent_epoch != 1
+                    || !saved.events.is_empty()
+                {
                     return Err(invalid_state());
                 }
             }
@@ -427,6 +434,7 @@ pub(crate) fn validate_command_operation_ref(
                 }
                 let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
                 if saved.value.revision == ControlRevision::ZERO
+                    || saved.value.consent_epoch == 0
                     || saved.events.as_slice() != [expected_event(0)]
                 {
                     return Err(invalid_state());
@@ -439,6 +447,7 @@ pub(crate) fn validate_command_operation_ref(
                 let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
                 if saved.value.owner.as_str() != row.owner
                     || saved.value.revision != ControlRevision::ZERO
+                    || saved.value.consent_epoch != 1
                     || !saved.events.is_empty()
                 {
                     return Err(invalid_state());
@@ -451,6 +460,7 @@ pub(crate) fn validate_command_operation_ref(
                 let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
                 if saved.value.owner.as_str() != row.owner
                     || saved.value.revision == ControlRevision::ZERO
+                    || saved.value.consent_epoch == 0
                     || saved.events.as_slice() != [expected_event(0)]
                 {
                     return Err(invalid_state());
@@ -479,14 +489,27 @@ pub(crate) fn validate_command_operation_ref(
                         saved.value.state == ProviderAttachmentState::Pending
                     }
                 };
+                let disclosure_ok = !saved.value.disclosure.classes.is_empty()
+                    && !saved
+                        .value
+                        .disclosure
+                        .classes
+                        .contains(&notarium_core::classes::DocClass::EncryptedNote);
                 let epochs_ok = saved.value.resource_consent_epoch >= 1
                     && saved
                         .value
                         .credential_consent_epoch
                         .is_none_or(|epoch| epoch >= 1);
-                let valid_events = saved.events.as_slice() == [expected_event(0)]
-                    || saved.events.as_slice() == [expected_event(0), expected_event(1)];
-                if !state_ok || !epochs_ok || !valid_events {
+                let valid_events = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { .. } => {
+                        saved.events.as_slice() == [expected_event(0)]
+                            || saved.events.as_slice() == [expected_event(0), expected_event(1)]
+                    }
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        saved.events.as_slice() == [expected_event(0)]
+                    }
+                };
+                if !state_ok || !disclosure_ok || !epochs_ok || !valid_events {
                     return Err(invalid_state());
                 }
             }
@@ -501,6 +524,12 @@ pub(crate) fn validate_command_operation_ref(
                         true
                     }
                 };
+                let disclosure_ok = !saved.value.disclosure.classes.is_empty()
+                    && !saved
+                        .value
+                        .disclosure
+                        .classes
+                        .contains(&notarium_core::classes::DocClass::EncryptedNote);
                 let epochs_ok = saved.value.resource_consent_epoch >= 1
                     && saved
                         .value
@@ -511,6 +540,7 @@ pub(crate) fn validate_command_operation_ref(
                 if saved.value.state != ProviderAttachmentState::Approved
                     || saved.value.revision == ControlRevision::ZERO
                     || !personal_owner_ok
+                    || !disclosure_ok
                     || !epochs_ok
                     || !valid_events
                 {

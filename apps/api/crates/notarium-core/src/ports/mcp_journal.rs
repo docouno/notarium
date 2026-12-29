@@ -9,7 +9,7 @@ use crate::{
     classes::{AbilityKind, DocClass},
     error::{DomainError, PortError, ValidationReason},
     ids::{ContentDigest, ControlRevision, EpisodeId, FolderId, NoteId, RevisionId},
-    model::{FolderRef, HistoryScope, NoteRef},
+    model::{FolderRef, HistoryScope, MAX_FOLDER_DEPTH, NoteRef},
     ports::{
         control::{
             AbilityIdentity, AbilityRef, AbilityScope, AbilityVersion, ExpectedEpisodeProject,
@@ -24,6 +24,10 @@ use serde::{
 };
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fmt};
+
+/// Matches the `links` array maximum enforced by the MCP schema for `create_note`
+/// and `create_notes`.
+const MAX_CREATE_LINKS: usize = 100;
 
 fn invalid_state() -> PortError {
     DomainError::validation(ValidationReason::InvalidState).into()
@@ -588,7 +592,10 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
                     stripped_segments,
                     ..
                 },
-            ) => base.is_some() || *stripped_segments == 0,
+            ) => {
+                *stripped_segments <= MAX_FOLDER_DEPTH as u16
+                    && (base.is_some() || *stripped_segments == 0)
+            }
             _ => false,
         },
         McpJournalEntry::LinkPlan(plan) => {
@@ -607,18 +614,28 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
                 return Err(invalid_state());
             }
             matches!(
-                (operation, &plan.expected_revision),
-                ("link", Some(_)) | ("link_many", _)
+                (operation, &plan.target, &plan.expected_revision),
+                ("link", _, Some(_))
+                    | ("link_many", JournaledLinkTarget::Authored { .. }, _)
+                    | ("link_many", JournaledLinkTarget::Stable { .. }, None)
             )
         }
         McpJournalEntry::CreateProject(plan) => {
             matches!(operation, "create_note" | "create_notes")
                 && plan.reference.space_id == plan.scope.space_id
         }
-        McpJournalEntry::CreatePathSuffix(_) | McpJournalEntry::CreateLinkTargets(_) => {
+        McpJournalEntry::CreatePathSuffix(plan) => {
             matches!(operation, "create_note" | "create_notes")
+                && plan.stripped_segments <= MAX_FOLDER_DEPTH as u16
         }
-        McpJournalEntry::CreateLinkBindings(_) => operation == "create_notes",
+        McpJournalEntry::CreateLinkTargets(plan) => {
+            matches!(operation, "create_note" | "create_notes")
+                && !plan.targets.is_empty()
+                && plan.targets.len() <= MAX_CREATE_LINKS
+        }
+        McpJournalEntry::CreateLinkBindings(bindings) => {
+            operation == "create_notes" && bindings.keys().all(|index| *index < MAX_CREATE_LINKS)
+        }
         McpJournalEntry::FolderRoute(plan) => {
             if (plan.is_project && !plan.contains_project)
                 || (plan.addressed_project.is_some()
@@ -1089,6 +1106,111 @@ mod tests {
             }))
             .unwrap();
         assert!(validate_mcp_journal_json("link", &cross_proj_no_alias).is_ok());
+        // `link_many` never observes `expected_revision` on `Stable` targets;
+        // only `Authored` targets may carry `expected_revision: Some(_)`.
+        assert!(validate_mcp_journal_json("link_many", &cross_proj_no_alias).is_err());
+        let link_many_stable_no_rev =
+            serde_json::to_string(&McpJournalEntry::LinkPlan(JournaledLinkPlan {
+                scope: scope(1),
+                source: nt(1),
+                source_class: DocClass::UserDoc,
+                source_project: Some(fld(1)),
+                expected_revision: None,
+                target: JournaledLinkTarget::Stable {
+                    note: nt(2),
+                    project: Some(fld(2)),
+                    class: DocClass::AgentMemory,
+                    alias_revision: None,
+                    alias_title_digest: None,
+                },
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("link_many", &link_many_stable_no_rev).is_ok());
+        for expected_revision in [Some(rev(1)), None] {
+            let authored = serde_json::to_string(&McpJournalEntry::LinkPlan(JournaledLinkPlan {
+                scope: scope(1),
+                source: nt(1),
+                source_class: DocClass::UserDoc,
+                source_project: Some(fld(1)),
+                expected_revision,
+                target: JournaledLinkTarget::Authored {
+                    name_digest: ContentDigest::from_bytes([0xcc; 32]),
+                },
+            }))
+            .unwrap();
+            assert!(validate_mcp_journal_json("link_many", &authored).is_ok());
+        }
+
+        // `CreatePathSuffix` and `DirectProofPlan::Move` bound `stripped_segments` to MAX_FOLDER_DEPTH (256).
+        for (segs, ok) in [
+            (MAX_FOLDER_DEPTH as u16, true),
+            (MAX_FOLDER_DEPTH as u16 + 1, false),
+        ] {
+            let create_suffix =
+                serde_json::to_string(&McpJournalEntry::CreatePathSuffix(CreatePathSuffixPlan {
+                    stripped_segments: segs,
+                    space_metadata_probed: false,
+                    raw_path_digest: ContentDigest::from_bytes([5; 32]),
+                }))
+                .unwrap();
+            assert_eq!(
+                validate_mcp_journal_json("create_note", &create_suffix).is_ok(),
+                ok
+            );
+            let move_route =
+                serde_json::to_string(&McpJournalEntry::DirectNoteRoute(DirectNoteRoutePlan {
+                    route: NoteRoutePlan {
+                        scope: scope(1),
+                        note: nt(1),
+                        revision: rev(1),
+                        class: DocClass::UserDoc,
+                        project: None,
+                    },
+                    proof: DirectProofPlan::Move {
+                        slug_digest: ContentDigest::from_bytes([4; 32]),
+                        base: Some(fld(1)),
+                        stripped_segments: segs,
+                        space_metadata_probed: false,
+                    },
+                }))
+                .unwrap();
+            assert_eq!(
+                validate_mcp_journal_json("move_note", &move_route).is_ok(),
+                ok
+            );
+        }
+
+        // `CreateLinkTargets` requires 1..=100 targets; `CreateLinkBindings` allows empty
+        // and requires every index < 100.
+        for (count, ok) in [(0usize, false), (100, true), (101, false)] {
+            let targets: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                    (NoteId::from_bytes(b), None, DocClass::UserDoc)
+                })
+                .collect();
+            let raw =
+                serde_json::to_string(&McpJournalEntry::CreateLinkTargets(CreateLinkTargetsPlan {
+                    targets,
+                    space_metadata_probed: false,
+                }))
+                .unwrap();
+            assert_eq!(validate_mcp_journal_json("create_note", &raw).is_ok(), ok);
+        }
+        let empty_bindings =
+            serde_json::to_string(&McpJournalEntry::CreateLinkBindings(BTreeMap::new())).unwrap();
+        assert!(validate_mcp_journal_json("create_notes", &empty_bindings).is_ok());
+        let max_valid_binding = serde_json::to_string(&McpJournalEntry::CreateLinkBindings(
+            BTreeMap::from([(MAX_CREATE_LINKS - 1, nt(1))]),
+        ))
+        .unwrap();
+        assert!(validate_mcp_journal_json("create_notes", &max_valid_binding).is_ok());
+        let out_of_range_binding = serde_json::to_string(&McpJournalEntry::CreateLinkBindings(
+            BTreeMap::from([(MAX_CREATE_LINKS, nt(1))]),
+        ))
+        .unwrap();
+        assert!(validate_mcp_journal_json("create_notes", &out_of_range_binding).is_err());
 
         // Contradictory FolderRoute, DirectNoteRoute::Move, LinkPlan, and MemoryRoute owner cases.
         let bad_folder_planned =
