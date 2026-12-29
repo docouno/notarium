@@ -135,7 +135,11 @@ pub(super) async fn run_keeper_turn(
             .is_some_and(|entry| entry.run.as_ref() == Some(turn.run))
             .then_some(branch.leaf_egress.as_ref())
             .flatten();
-        BranchEgressScope::validate_merged(inherited_egress, egress_delta.as_ref())?;
+        BranchEgressScope::validate_merged(
+            Some(&abilities_ctx.scope().space_id),
+            inherited_egress,
+            egress_delta.as_ref(),
+        )?;
         let compacting = compacts_through.is_some();
         let target_tokens = request.budget.max_output_tokens;
         let step_ctx = turn.context(&budget)?;

@@ -986,9 +986,13 @@ impl BranchEgressScope {
 
     /// Validates the cumulative branch egress scope that would result from
     /// merging `delta` into `inherited`, enforcing count caps, forbidden
-    /// classes, space limits, and the serialized JSON byte cap before provider
-    /// dispatch or budget reservation.
-    pub fn validate_merged(inherited: Option<&Self>, delta: Option<&Self>) -> DomainResult<()> {
+    /// classes, space limits (including `primary_space` when present), and the
+    /// serialized JSON byte cap before provider dispatch or budget reservation.
+    pub fn validate_merged(
+        primary_space: Option<&SpaceId>,
+        inherited: Option<&Self>,
+        delta: Option<&Self>,
+    ) -> DomainResult<()> {
         let mut merged = inherited.cloned().unwrap_or_default();
         if let Some(delta) = delta {
             merged.merge_from(delta);
@@ -997,6 +1001,13 @@ impl BranchEgressScope {
             return Ok(());
         }
         merged.validate()?;
+        if let Some(primary) = primary_space {
+            let mut spaces = merged.spaces();
+            spaces.insert(primary.clone());
+            if spaces.len() > super::MAX_PROVIDER_SOURCE_SPACES {
+                return Err(DomainError::validation(ValidationReason::InvalidLimit));
+            }
+        }
         let bytes = serde_json::to_vec(&merged)
             .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?
             .len();

@@ -777,9 +777,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             ..
         } => {
             notarium_core::ids::CommandKey::parse(request_key)?;
-            let valid_actor = PrincipalId::parse(actor).is_ok()
-                || GrantId::parse(actor).is_ok()
-                || AgentRunId::parse(actor).is_ok();
+            let valid_actor =
+                actor == owner || GrantId::parse(actor).is_ok() || AgentRunId::parse(actor).is_ok();
             if !valid_actor
                 || operation.is_empty()
                 || operation.len() > 128

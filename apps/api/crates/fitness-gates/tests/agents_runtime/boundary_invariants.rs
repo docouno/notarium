@@ -10633,17 +10633,19 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         "operation": "append",
         "content": "\nLive turn must never commit.\n",
     });
+    let (gate_tx, mut gate_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Receiver<()>>();
     let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel::<()>();
+    gate_tx.send(subscribed_rx).unwrap();
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        let mut subscribed_rx = Some(subscribed_rx);
         loop {
             let mut stream = tokio::select! {
                 _ = &mut done_rx => return,
                 (stream, _body) = read_request(&listener) => stream,
             };
             let call_num = model_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            if let Some(rx) = subscribed_rx.take() {
+            if let Ok(rx) = gate_rx.try_recv() {
                 let _ = rx.await;
             }
             if call_num == 1 {
@@ -10832,17 +10834,127 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         }
     };
 
+    let inst_role_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "role",
+                "scope": { "kind": "instance" },
+                "name": "overflow-instance-role-65",
+                "description": "Instance role for primary-space inclusive 64-space egress cap check",
+                "instructions": "Respond concisely from Instance role.",
+            }),
+        )
+        .await
+        .expect("create_ability instance role must succeed");
+    let inst_role_ref_str = inst_role_created.structured_content["ref"]
+        .as_str()
+        .expect("instance role ref string")
+        .to_owned();
+    let inst_role_note_ref =
+        match notarium_core::ports::AbilityIdentity::parse_mute_key(&inst_role_ref_str)
+            .expect("valid instance role ref")
+        {
+            notarium_core::ports::AbilityIdentity::Note { note } => note,
+            other => panic!("expected Note instance ability ref, got {other:?}"),
+        };
+    let build_foreign_space_scope = |count: usize| {
+        let mut scope = BranchEgressScope::default();
+        for idx in 0..count {
+            let mut sb = [0xF1u8; 16];
+            sb[14] = (idx >> 8) as u8;
+            sb[15] = (idx & 0xFF) as u8;
+            scope.insert_folder_scope(notarium_core::ports::FolderEgressScope {
+                space_id: SpaceId::from_bytes(sb),
+                project: None,
+            });
+        }
+        scope
+    };
+    let scope_62_foreign = build_foreign_space_scope(62);
+    let scope_63_foreign = build_foreign_space_scope(63);
+    let mut inst_role_delta = BranchEgressScope::default();
+    inst_role_delta.insert_disclosed_note(inst_role_note_ref);
+    assert!(
+        BranchEgressScope::validate_merged(
+            Some(&personal.scope().space_id),
+            Some(&scope_62_foreign),
+            Some(&inst_role_delta),
+        )
+        .is_ok(),
+        "pg={pg}: 62 foreign spaces + Instance role + primary Space = 64 must pass"
+    );
+    assert!(
+        matches!(
+            BranchEgressScope::validate_merged(
+                Some(&personal.scope().space_id),
+                Some(&scope_63_foreign),
+                Some(&inst_role_delta),
+            ),
+            Err(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidLimit
+        ),
+        "pg={pg}: 63 foreign spaces + Instance role + primary Space = 65 must fail InvalidLimit"
+    );
+
     let cases = [
-        (0x10u8, full_disclosed_scope, false, "1024 + new role"),
-        (0x11u8, scope_1023, true, "1023 + new role"),
+        (
+            0x10u8,
+            full_disclosed_scope,
+            role_ref_str.clone(),
+            false,
+            false,
+            Some(RunFailure::BudgetExceeded),
+            "1024 + new role",
+        ),
+        (
+            0x11u8,
+            scope_1023,
+            role_ref_str.clone(),
+            false,
+            true,
+            None,
+            "1023 + new role",
+        ),
         (
             0x12u8,
             scope_1024_with_role,
+            role_ref_str,
+            false,
             true,
+            None,
             "1024 + already-disclosed role",
         ),
+        (
+            0x13u8,
+            scope_62_foreign,
+            inst_role_ref_str.clone(),
+            true,
+            true,
+            None,
+            "62 foreign spaces + redacted model + Instance role",
+        ),
+        (
+            0x14u8,
+            scope_63_foreign,
+            inst_role_ref_str,
+            true,
+            false,
+            Some(RunFailure::Internal),
+            "63 foreign spaces + redacted model + Instance role",
+        ),
     ];
-    for (tag, seed_scope, expect_finish, label) in cases {
+    for (tag, seed_scope, case_role_ref, redact_seeded, expect_finish, expected_failure, label) in
+        cases
+    {
         let thread =
             ChatThreadId::from_bytes([0xEF, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         fixture
@@ -10872,15 +10984,29 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
             .unwrap();
         let seed_run =
             AgentRunId::from_bytes([0xEF, tag, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        let seed_auth = human
-            .auth()
-            .for_agent_run(
-                seed_run.clone(),
-                personal.scope().space_id.clone(),
-                ChatAudience::Personal,
-                human.auth().spaces().clone(),
+        let mut seed_spaces = human.auth().spaces().clone();
+        let base_grant = seed_spaces[&personal.scope().space_id].clone();
+        for scope in &seed_scope.folder_scopes {
+            seed_spaces
+                .entry(scope.space_id.clone())
+                .or_insert_with(|| base_grant.clone());
+        }
+        let seed_auth = EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                actor.clone(),
+                GrantId::from_bytes([tag; 16]),
+                seed_spaces.clone(),
+                true,
             )
-            .unwrap();
+            .with_instance_space(human.auth().instance_space().cloned()),
+        )
+        .for_agent_run(
+            seed_run.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            seed_spaces,
+        )
+        .unwrap();
         let seed_ctx = SpaceContext::new(seed_auth, personal.scope().clone(), budget()).unwrap();
         fixture
             .canonical
@@ -10976,9 +11102,45 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
             .await
             .unwrap()
             .value;
+        if redact_seeded {
+            let expected_thread_revision = prompt_entry
+                .thread_revision
+                .clone()
+                .expect("prompt entry thread revision");
+            fixture
+                .canonical
+                .redact_chat_entry(
+                    personal.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: personal.scope().clone(),
+                            actor: actor.clone(),
+                            key: CommandKey::from_bytes([
+                                0xEF, tag, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                            ]),
+                            hash: ContentDigest::from_bytes([tag.wrapping_add(3); 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: notarium_core::ports::RedactChatEntry {
+                            thread: thread.clone(),
+                            entry: seeded.seq,
+                            expected_thread_revision,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
 
         let http_before = model_calls.load(std::sync::atomic::Ordering::SeqCst);
         let log_before = count_provider_calls().await;
+        let case_gate_tx = if expect_finish {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            gate_tx.send(rx).unwrap();
+            Some(tx)
+        } else {
+            None
+        };
         let run_owner = fresh_human(&fixture).await;
         let sub_owner = fresh_human(&fixture).await;
         let _ = supervisor
@@ -10991,18 +11153,21 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                     options: ChatRunOptions {
                         provider: Some(local.resource.id.clone()),
                         model: Some(local.model.clone()),
-                        role: Some(role_ref_str.clone()),
+                        role: Some(case_role_ref),
                         ..ChatRunOptions::default()
                     },
                 },
             )
             .await
             .unwrap();
-        let terminal = if let Some(mut sub) = supervisor
+        let sub_opt = supervisor
             .subscribe(sub_owner, personal.scope().clone(), thread.clone(), None)
             .await
-            .unwrap()
-        {
+            .unwrap();
+        if let Some(tx) = case_gate_tx {
+            let _ = tx.send(());
+        }
+        let terminal = if let Some(mut sub) = sub_opt {
             let mut found = None;
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
@@ -11041,9 +11206,10 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
             .await
             .unwrap();
         if expect_finish {
-            assert!(
-                matches!(terminal, Some(RunTerminal::Finished) | None),
-                "pg={pg} [{label}]: expected Finished, got {terminal:?}"
+            assert_eq!(
+                terminal,
+                Some(RunTerminal::Finished),
+                "pg={pg} [{label}]: expected deterministic Finished terminal, got {terminal:?}"
             );
             assert!(
                 branch_after.thread.head > prompt_entry.seq,
@@ -11062,14 +11228,18 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                 "pg={pg} [{label}]: positive control must create exactly 1 provider_call_log row"
             );
         } else {
+            if let Some(term) = &terminal {
+                assert_eq!(
+                    *term,
+                    RunTerminal::Failed {
+                        code: expected_failure.expect("expected failure code"),
+                    },
+                    "pg={pg} [{label}]: unexpected failure terminal"
+                );
+            }
             assert!(
-                matches!(
-                    terminal,
-                    Some(RunTerminal::Failed {
-                        code: RunFailure::BudgetExceeded
-                    }) | None
-                ),
-                "pg={pg} [{label}]: expected BudgetExceeded failure, got {terminal:?}"
+                branch_after.thread.active_run.is_none(),
+                "pg={pg} [{label}]: failed run must have cleared active_run"
             );
             assert_eq!(
                 branch_after.thread.head, prompt_entry.seq,

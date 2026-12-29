@@ -368,7 +368,11 @@ impl AgentRunSupervisor {
             let (branch, request, compacts_through) =
                 history.plan(request, budget.input_ceiling())?;
             let egress_delta = prompt::prompt_egress_delta(&request);
-            BranchEgressScope::validate_merged(branch.leaf_egress.as_ref(), egress_delta.as_ref())?;
+            BranchEgressScope::validate_merged(
+                Some(&run.scope.space_id),
+                branch.leaf_egress.as_ref(),
+                egress_delta.as_ref(),
+            )?;
             if let Some(through) = compacts_through {
                 let target_tokens = request.budget.max_output_tokens;
                 let compact_ctx = run.context(budget.remaining())?;

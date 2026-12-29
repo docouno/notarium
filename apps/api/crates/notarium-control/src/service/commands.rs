@@ -306,7 +306,8 @@ pub(crate) fn validate_command_operation_ref(
                 } else {
                     saved.events.is_empty()
                 };
-                if saved.value.id.as_str() != row.owner
+                if row.owner == row.actor
+                    || saved.value.id.as_str() != row.owner
                     || saved.value.revision.get() as i64 != result_revision
                     || (changed && result_revision != next(row.expected)?)
                     || !events_match
@@ -342,7 +343,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ContextScopeInfo>>(result)?;
-                if !saved.events.is_empty() {
+                if saved.value.revision == ControlRevision::ZERO || !saved.events.is_empty() {
                     return Err(invalid_state());
                 }
             }
@@ -464,14 +465,55 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
             }
-            "request-provider-attachment" | "approve-provider-attachment" => {
+            "request-provider-attachment" => {
                 if row.owner != row.actor || result_revision != next(row.expected)? {
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
+                let state_ok = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { owner, .. } => {
+                        saved.value.state == ProviderAttachmentState::Approved
+                            && owner.as_str() == row.owner
+                    }
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        saved.value.state == ProviderAttachmentState::Pending
+                    }
+                };
+                let epochs_ok = saved.value.resource_consent_epoch >= 1
+                    && saved
+                        .value
+                        .credential_consent_epoch
+                        .is_none_or(|epoch| epoch >= 1);
                 let valid_events = saved.events.as_slice() == [expected_event(0)]
                     || saved.events.as_slice() == [expected_event(0), expected_event(1)];
-                if !valid_events {
+                if !state_ok || !epochs_ok || !valid_events {
+                    return Err(invalid_state());
+                }
+            }
+            "approve-provider-attachment" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
+                let personal_owner_ok = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { owner, .. } => owner.as_str() == row.owner,
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        true
+                    }
+                };
+                let epochs_ok = saved.value.resource_consent_epoch >= 1
+                    && saved
+                        .value
+                        .credential_consent_epoch
+                        .is_none_or(|epoch| epoch >= 1);
+                let valid_events = saved.events.as_slice() == [expected_event(0)]
+                    || saved.events.as_slice() == [expected_event(0), expected_event(1)];
+                if saved.value.state != ProviderAttachmentState::Approved
+                    || saved.value.revision == ControlRevision::ZERO
+                    || !personal_owner_ok
+                    || !epochs_ok
+                    || !valid_events
+                {
                     return Err(invalid_state());
                 }
             }
@@ -510,7 +552,23 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
             }
-            "revoke-pat" | "revoke-oauth-grant" => {
+            "revoke-pat" => {
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                let valid = if result_revision == row.expected {
+                    saved.events.is_empty()
+                } else if result_revision == next(row.expected)? {
+                    saved.events.as_slice() == [expected_event(0)]
+                } else {
+                    false
+                };
+                if !valid {
+                    return Err(invalid_state());
+                }
+            }
+            "revoke-oauth-grant" => {
+                if row.owner != row.actor {
+                    return Err(invalid_state());
+                }
                 let saved = closed_json::<SavedResult<()>>(result)?;
                 let valid = if result_revision == row.expected {
                     saved.events.is_empty()

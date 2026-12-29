@@ -489,15 +489,25 @@ pub(crate) fn validate_stored_call_log(row: &ProviderCallLogRow) -> Result<(), P
     }
     match &parsed_scope {
         None => {
-            // `scope_id == "account"` is reserved strictly for provider
-            // connection checks, which carry no run, model, token reservation,
-            // participating Spaces, disclosed classes, or project scope.
-            if row.run_id.is_some()
+            // `scope_id == "account"` is reserved strictly for owner-only
+            // provider connection checks, which carry no run, model, token
+            // reservation, participating Spaces, disclosed classes, project
+            // scope, or positive token spend.
+            let positive_usage = matches!(
+                parsed.usage,
+                ProviderUsage::Exact {
+                    input_tokens,
+                    output_tokens,
+                } if input_tokens > 0 || output_tokens > 0
+            );
+            if row.owner_id != row.principal
+                || row.run_id.is_some()
                 || row.model_id.is_some()
                 || row.reserved_tokens != 0
                 || !spaces.is_empty()
                 || !classes.is_empty()
                 || project_only.is_some()
+                || positive_usage
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }

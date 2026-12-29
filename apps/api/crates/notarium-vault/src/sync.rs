@@ -1417,6 +1417,7 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         if !unsettled.is_empty() || !self.retry_paths.is_empty() {
+            self.resolved_folders.clear();
             self.process_dirty(unsettled).await?;
             if self.watcher.loss() != loss || self.git_busy() {
                 return Ok(false);
@@ -7436,6 +7437,112 @@ mod tests {
         worker.process_dirty(Dirty::default()).await.unwrap();
         assert!(worker.journal.conflicts().is_empty());
         assert!(worker.known.contains_key("manual.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seed_clears_resolved_folders_after_parent_folder_rename() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let parent_dir = FolderId::from_bytes([0xF7; 16]);
+        let blocking_child = FolderId::from_bytes([0xF8; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: parent_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "a".into(),
+                display_name: "a".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_child,
+                parent: Some(parent_dir.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Local file `a/manual.md` caches folder `a` in `resolved_folders`, hits
+        // `PathConflict` against empty canonical folder `a/manual.md`, and parks
+        // in `waiting_for_path`.
+        worker.watcher.take();
+        fs::create_dir_all(env.root.join("a")).unwrap();
+        fs::write(env.root.join("a/manual.md"), "# Nested Manual\n").unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.process_dirty(created).await.unwrap();
+        assert!(
+            worker.resolved_folders.values().any(|id| id == &parent_dir),
+            "reconcile/process_dirty must have cached parent folder `a` in resolved_folders"
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("a/manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("a/manual.md"))),
+            "blocked a/manual.md import must park in waiting_for_path"
+        );
+
+        // Concurrent writer renames parent canonical folder `a` -> `b` before
+        // `seed()` snapshots `vault_head()`, freeing path `a/manual.md` while
+        // invalidating the cached folder ID for `a`.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 252),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: parent_dir,
+                        name: "b".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(worker.seed().await.unwrap());
+        assert!(
+            worker.resolved_folders.is_empty(),
+            "seed() waking waiting_for_path must clear stale resolved_folders cache"
+        );
+        assert!(
+            worker.retry_paths.contains(Path::new("a/manual.md")),
+            "seed() must wake parked nested a/manual.md arrival"
+        );
+
+        // Immediate retry (matching `reconcile_all` tail with NO sync_step cache
+        // reset and NO new FS events) must import `a/manual.md` without stale
+        // parent-folder CursorStale -> NameCollision.
+        worker.process_dirty(Dirty::default()).await.unwrap();
+        assert!(
+            worker.journal.conflicts().is_empty(),
+            "unexpected conflicts after parent rename wakeup: {:?}",
+            worker.journal.conflicts()
+        );
+        assert!(worker.known.contains_key("a/manual.md"));
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

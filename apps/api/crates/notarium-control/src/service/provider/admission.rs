@@ -608,6 +608,26 @@ impl ProviderService {
                 chat_scopes.push(scope.as_ref());
             }
         }
+        let is_completion = snapshot
+            .model
+            .as_ref()
+            .is_some_and(|model| model.kind == ProviderModelKind::Completion);
+        if !chat_scopes.is_empty() || is_completion {
+            let mut merged_chat_scope = BranchEgressScope::default();
+            for scope in &chat_scopes {
+                merged_chat_scope.merge_from(scope);
+            }
+            for part in parts {
+                if !matches!(part, ProviderMessage::Chat(_)) {
+                    merged_chat_scope.record_provider_message(part);
+                }
+            }
+            BranchEgressScope::validate_merged(
+                primary.map(|entry| &entry.space.id),
+                Some(&merged_chat_scope),
+                None,
+            )?;
+        }
         if !chat_scopes.is_empty() {
             let primary_space = &primary.ok_or_else(selection::unavailable)?.space;
             let primary_policy = policies
@@ -626,19 +646,7 @@ impl ProviderService {
 
             // Union scopes and disclosed notes across all distinct chat branch
             // anchors so each unique entry is policy-checked once under the
-            // Control write lock, and enforce cumulative branch egress caps
-            // including prompt-attached documents before reserving budget.
-            let mut merged_chat_scope = BranchEgressScope::default();
-            for scope in &chat_scopes {
-                merged_chat_scope.merge_from(scope);
-            }
-            for part in parts {
-                if !matches!(part, ProviderMessage::Chat(_)) {
-                    merged_chat_scope.record_provider_message(part);
-                }
-            }
-            BranchEgressScope::validate_merged(Some(&merged_chat_scope), None)?;
-
+            // Control write lock.
             let mut any_system_ability = false;
             let mut union_class_scopes = BTreeSet::new();
             let mut union_folder_scopes = BTreeSet::new();

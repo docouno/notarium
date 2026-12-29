@@ -162,6 +162,7 @@ impl Worker<'_> {
     }
 
     fn release_all_path_waiters(&mut self) {
+        self.resolved_folders.clear();
         if self.waiting_for_path.is_empty() {
             return;
         }
