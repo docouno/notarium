@@ -216,4 +216,18 @@ fn tight_8k_multi_tool_budget_never_overshoots_and_utf8_search_keeps_full_char()
     assert!(completion_text_estimate(pair) > emoji_tokens);
     let clipped = bounded_tool_text_within(pair, pair.len(), emoji_tokens);
     assert_eq!(clipped, "\u{1F4D3}");
+
+    // Tight error display budget (e.g. headroom=20 -> 6 tokens for a single tool
+    // slot where `{"error":"resource_not_found"}` is 10 tokens) must never slice
+    // JSON mid-object into `{"error":`.
+    let tight_err = bounded_tool_error_within("resource_not_found", 256, 6);
+    assert_eq!(tight_err, "{}");
+    let parsed_tight: serde_json::Value = serde_json::from_str(&tight_err).unwrap();
+    assert!(parsed_tight.is_object());
+    assert!(completion_text_estimate(&tight_err) <= 6);
+
+    let full_err = bounded_tool_error_within("resource_not_found", 256, 32);
+    assert_eq!(full_err, r#"{"error":"resource_not_found"}"#);
+    assert_eq!(bounded_tool_error_within("resource_not_found", 1, 6), "");
+    assert_eq!(bounded_tool_error_within("resource_not_found", 256, 0), "");
 }

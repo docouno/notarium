@@ -4,7 +4,7 @@ use crate::{
     mcp::{EgressTarget, McpInvocationContext, PersonalToolInvocation, runtime_abilities},
 };
 use notarium_core::receipt::AccountCommandIdentity;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 impl AgentRunSupervisor {
     pub(super) fn run_task<'a>(
@@ -730,8 +730,8 @@ impl AgentRunSupervisor {
                 egress: result.egress,
             }),
             Err(failure) => Ok(ToolReply {
-                display: crate::completion::bounded_tool_text_within(
-                    &json!({"error":failure.error.code()}).to_string(),
+                display: crate::completion::bounded_tool_error_within(
+                    failure.error.code(),
                     display_budget.0,
                     display_budget.1,
                 ),

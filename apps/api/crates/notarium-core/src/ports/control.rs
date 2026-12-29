@@ -278,6 +278,46 @@ impl AbilityIdentity {
     }
 }
 
+/// Validates structural parity between an ability's identity and its placement
+/// scope without consulting storage: `System` identities pair only with
+/// `AbilityScope::System` (with a valid system name), while `Note` identities
+/// pair only with `Instance`, `Space(same_space)`, or `Project(same_space)`.
+pub fn validate_ability_identity_scope(
+    identity: &AbilityIdentity,
+    scope: &AbilityScope,
+) -> crate::DomainResult<()> {
+    match (identity, scope) {
+        (AbilityIdentity::System { name }, AbilityScope::System) => {
+            if !AbilityIdentity::validate_system_name(name) {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::InvalidState,
+                ));
+            }
+            Ok(())
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Space(space)) => {
+            if &note.space_id != space {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::ScopeMismatch,
+                ));
+            }
+            Ok(())
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Project(project)) => {
+            if note.space_id != project.space_id {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::ScopeMismatch,
+                ));
+            }
+            Ok(())
+        }
+        (AbilityIdentity::Note { .. }, AbilityScope::Instance) => Ok(()),
+        _ => Err(crate::DomainError::validation(
+            crate::error::ValidationReason::ScopeMismatch,
+        )),
+    }
+}
+
 /// Revision-pinned reference to a Role or Skill (used in episodes and schedules).
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
@@ -289,6 +329,10 @@ pub struct AbilityRef {
     pub revision: RevisionId,
 }
 impl AbilityRef {
+    pub fn validate_structure(&self) -> crate::DomainResult<()> {
+        validate_ability_identity_scope(&self.identity, &self.scope)
+    }
+
     pub fn identity(&self) -> &AbilityIdentity {
         &self.identity
     }

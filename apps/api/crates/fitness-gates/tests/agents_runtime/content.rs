@@ -107,29 +107,10 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     assert_eq!(payload["links"]["edges"][0]["from"], note);
 
     // Real `get_note` path (concise and detailed) with a valid `nota` view
-    // straddling the 32 KiB display cap must never sever `[nota view]` JSON
-    // or `viewRef` mid-token.
-    let boundary_body = format!(
-        "# Boundary View\n\n{}\n\n```nota\nname: Boundary table\ntype: table\n```\n\n{}\n",
-        "A".repeat(32_152),
-        "B".repeat(256),
-    );
-    let boundary_created = call(
-        fixture,
-        account,
-        143,
-        "create_note",
-        json!({
-            "project": project,
-            "path": "guides",
-            "body": boundary_body,
-        }),
-    )
-    .await
-    .unwrap();
-    let boundary_note_id = boundary_created.structured_content["noteId"]
-        .as_str()
-        .unwrap();
+    // strictly straddling the 32 KiB display cap must keep `content` present
+    // while dropping `[nota view]` atomically (never severing `viewRef`), and
+    // a slightly shorter note whose `[nota view]` fits must retain intact JSON
+    // and `viewRef` directly inside `content`.
     let check_bounded_json_and_views = |label: &str, text: &str| -> Value {
         let mut rest = text;
         let mut merged = serde_json::Map::new();
@@ -153,59 +134,176 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
             blocks > 0,
             "{label}: expected at least one valid json block"
         );
-        if let Some(content) = merged.get("content").and_then(Value::as_str) {
-            for line in content.lines() {
-                if let Some(raw_view) = line.strip_prefix("[nota view] ") {
-                    let parsed: Value = serde_json::from_str(raw_view).unwrap_or_else(|e| {
-                        panic!("{label}: severed [nota view] line ({e}): {line}")
-                    });
-                    assert!(
-                        parsed.get("viewRef").and_then(Value::as_str).is_some(),
-                        "{label}: missing intact viewRef in {line}"
-                    );
-                } else {
-                    assert!(
-                        !line.contains("[nota view]"),
-                        "{label}: partial [nota view] prefix survived truncation: {line}"
-                    );
-                }
+        let content = merged
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{label}: expected `content` field in bounded display"));
+        for line in content.lines() {
+            if let Some(raw_view) = line.strip_prefix("[nota view] ") {
+                let parsed: Value = serde_json::from_str(raw_view)
+                    .unwrap_or_else(|e| panic!("{label}: severed [nota view] line ({e}): {line}"));
+                assert!(
+                    parsed.get("viewRef").and_then(Value::as_str).is_some(),
+                    "{label}: missing intact viewRef in {line}"
+                );
+            } else {
+                assert!(
+                    !line.contains("[nota view]"),
+                    "{label}: partial [nota view] prefix survived truncation: {line}"
+                );
             }
         }
         Value::Object(merged)
     };
-    let concise_view = call(
+
+    // First create a probe note so we measure the exact rendered byte offset of
+    // `[nota view] ` with this runtime's metadata/title/path, then build two
+    // notes whose `[nota view]` respectively straddles and fits under 32 KiB.
+    let probe_prefix = 31_600usize;
+    let make_view_body = |title: &str, prefix_len: usize| {
+        format!(
+            "# {title}\n\n{}\n\n```nota\nname: Boundary table\ntype: table\n```\n\n{}\n",
+            "A".repeat(prefix_len),
+            "B".repeat(256),
+        )
+    };
+    let probe_created = call(
+        fixture,
+        account,
+        143,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Probe", probe_prefix),
+        }),
+    )
+    .await
+    .unwrap();
+    let probe_note_id = probe_created.structured_content["noteId"].as_str().unwrap();
+    let probe_concise = call(
         fixture,
         account,
         144,
         "get_note",
-        json!({"ref": boundary_note_id, "responseFormat": "concise"}),
+        json!({"ref": probe_note_id, "responseFormat": "concise"}),
     )
     .await
     .unwrap();
-    let bounded_concise = concise_view.bounded_display_for_test(32 * 1024, 16_384);
-    assert!(bounded_concise.len() <= 32 * 1024);
-    let parsed_concise = check_bounded_json_and_views("get_note concise", &bounded_concise);
-    assert_eq!(parsed_concise["displayTruncated"], true);
+    let view_offset = probe_concise.content[0]
+        .text
+        .find("[nota view] ")
+        .expect("concise get_note display must embed [nota view] line");
+    // Reserve ~40 bytes inside the `[nota view] ` line before 32 KiB so the
+    // raw byte cut lands right inside `viewRef`.
+    let straddle_prefix =
+        usize::try_from(probe_prefix as isize + (32 * 1024_isize - (view_offset as isize + 40)))
+            .expect("straddle prefix must stay positive");
+    let fit_prefix = straddle_prefix.saturating_sub(300);
 
-    let detailed_view = call(
+    let straddle_created = call(
         fixture,
         account,
         145,
-        "get_note",
-        json!({"ref": boundary_note_id, "responseFormat": "detailed"}),
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Strad", straddle_prefix),
+        }),
     )
     .await
     .unwrap();
-    let expected_view_ref = detailed_view.structured_content["views"][0]["viewRef"]
+    let straddle_note_id = straddle_created.structured_content["noteId"]
         .as_str()
         .unwrap();
-    let bounded_detailed = detailed_view.bounded_display_for_test(32 * 1024, 16_384);
+    let concise_straddle = call(
+        fixture,
+        account,
+        146,
+        "get_note",
+        json!({"ref": straddle_note_id, "responseFormat": "concise"}),
+    )
+    .await
+    .unwrap();
+    let straddle_view_pos = concise_straddle.content[0]
+        .text
+        .find("[nota view] ")
+        .unwrap();
+    assert!(
+        straddle_view_pos < 32 * 1024 && straddle_view_pos + 100 > 32 * 1024,
+        "test fixture must place [nota view] across the 32 KiB boundary (pos={straddle_view_pos})"
+    );
+    let bounded_concise = concise_straddle.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_concise.len() <= 32 * 1024);
+    let parsed_concise =
+        check_bounded_json_and_views("get_note concise straddle", &bounded_concise);
+    assert_eq!(parsed_concise["displayTruncated"], true);
+    let concise_content = parsed_concise["content"].as_str().unwrap();
+    assert!(concise_content.ends_with("…[truncated]"));
+    assert!(
+        !concise_content.contains("[nota view]"),
+        "straddling [nota view] must be dropped atomically rather than severed"
+    );
+
+    let fit_created = call(
+        fixture,
+        account,
+        147,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Fits!", fit_prefix),
+        }),
+    )
+    .await
+    .unwrap();
+    let fit_note_id = fit_created.structured_content["noteId"].as_str().unwrap();
+    let detailed_fit = call(
+        fixture,
+        account,
+        148,
+        "get_note",
+        json!({"ref": fit_note_id, "responseFormat": "detailed"}),
+    )
+    .await
+    .unwrap();
+    let expected_view_ref = detailed_fit.structured_content["views"][0]["viewRef"]
+        .as_str()
+        .unwrap();
+    let concise_fit = call(
+        fixture,
+        account,
+        149,
+        "get_note",
+        json!({"ref": fit_note_id, "responseFormat": "concise"}),
+    )
+    .await
+    .unwrap();
+    let bounded_concise_fit = concise_fit.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_concise_fit.len() <= 32 * 1024);
+    let parsed_concise_fit =
+        check_bounded_json_and_views("get_note concise fit", &bounded_concise_fit);
+    assert_eq!(parsed_concise_fit["displayTruncated"], true);
+    assert!(
+        parsed_concise_fit["content"]
+            .as_str()
+            .unwrap()
+            .contains(expected_view_ref),
+        "concise get_note with fitting [nota view] must preserve intact viewRef inside content"
+    );
+    let bounded_detailed = detailed_fit.bounded_display_for_test(32 * 1024, 16_384);
     assert!(bounded_detailed.len() <= 32 * 1024);
-    let parsed_detailed = check_bounded_json_and_views("get_note detailed", &bounded_detailed);
+    let parsed_detailed = check_bounded_json_and_views("get_note detailed fit", &bounded_detailed);
     assert_eq!(parsed_detailed["displayTruncated"], true);
     assert!(
-        bounded_detailed.contains(expected_view_ref),
-        "detailed get_note must retain intact viewRef inside views: {bounded_detailed}"
+        parsed_detailed["content"]
+            .as_str()
+            .unwrap()
+            .contains(expected_view_ref)
+            || bounded_detailed.contains(expected_view_ref),
+        "detailed get_note must retain intact viewRef: {bounded_detailed}"
     );
 
     let found = call(

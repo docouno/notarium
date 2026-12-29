@@ -3424,12 +3424,77 @@ pub(crate) async fn active_note_sibling_exists_tx(
     Ok(found.is_some())
 }
 
-/// Rejects an active note `<base>` when writing an active folder `<base>.md`
-/// in the same parent (portable physical namespace invariant).
-pub(crate) async fn check_folder_portable_note_collision_tx(
+pub(crate) struct ActiveNoteSiblingInfo {
+    pub(crate) note_id: NoteId,
+    pub(crate) doc_class: DocClass,
+    pub(crate) memory_slot: Option<MemorySlotBinding>,
+}
+
+pub(crate) async fn active_note_sibling_info_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
+    parent_folder_id: &FolderId,
+    slug_fold: &str,
+) -> Result<Option<ActiveNoteSiblingInfo>, PortError> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let found: Option<Row> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT note_id, doc_class, memory_slot_kind, memory_slot_owner, memory_slot_category
+             FROM note_heads
+             WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
+               AND lifecycle_state = 'active'
+             LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .bind(parent_folder_id.as_str())
+        .bind(slug_fold)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_note_sibling_info", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT note_id, doc_class, memory_slot_kind, memory_slot_owner, memory_slot_category
+             FROM note_heads
+             WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
+               AND lifecycle_state = 'active'
+             LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .bind(parent_folder_id.as_str())
+        .bind(slug_fold)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_note_sibling_info", err.to_string()))?,
+    };
+    let Some((note_id, doc_class, slot_kind, slot_owner, slot_category)) = found else {
+        return Ok(None);
+    };
+    let note_id = NoteId::parse(&note_id)
+        .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
+    let doc_class = doc_class_from_db(&doc_class)?;
+    let memory_slot = decode_memory_slot(space_id, slot_kind, slot_owner, slot_category)?;
+    Ok(Some(ActiveNoteSiblingInfo {
+        note_id,
+        doc_class,
+        memory_slot,
+    }))
+}
+
+/// Rejects an active note `<base>` when writing an active folder `<base>.md`
+/// in the same parent (portable physical namespace invariant). When the
+/// colliding note is hidden from `auth`, fails with `ResourceNotFound` instead
+/// of leaking its existence via `PathConflict`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_folder_portable_note_collision_tx(
+    tx: &mut BackendConn<'_>,
+    space: &Space,
     root_folder_id: &FolderId,
+    auth: Option<&EngineAuthContext>,
     parent: &FolderId,
     slug: &str,
     slug_fold: &str,
@@ -3441,21 +3506,36 @@ pub(crate) async fn check_folder_portable_note_collision_tx(
     if note_fold.is_empty() {
         return Ok(());
     }
-    if active_note_sibling_exists_tx(tx, space_id, parent, note_fold, None).await? {
-        return Err(DomainError::PathConflict {
-            target: notarium_core::model::PathTarget {
-                space_id: space_id.clone(),
-                parent: if report_root_as_none && parent == root_folder_id {
-                    None
-                } else {
-                    Some(parent.clone())
-                },
-                component: slug.to_owned(),
-            },
+    let Some(sibling) = active_note_sibling_info_tx(tx, &space.id, parent, note_fold).await? else {
+        return Ok(());
+    };
+    if let Some(auth) = auth {
+        let (facts, _) = build_resource_facts_tx(
+            tx,
+            space,
+            parent,
+            sibling.doc_class,
+            sibling.memory_slot.as_ref(),
+            Some(sibling.note_id),
+            true,
+        )
+        .await?;
+        if auth.can_view_resource(&facts).is_err() {
+            return Err(DomainError::ResourceNotFound.into());
         }
-        .into());
     }
-    Ok(())
+    Err(DomainError::PathConflict {
+        target: notarium_core::model::PathTarget {
+            space_id: space.id.clone(),
+            parent: if report_root_as_none && parent == root_folder_id {
+                None
+            } else {
+                Some(parent.clone())
+            },
+            component: slug.to_owned(),
+        },
+    }
+    .into())
 }
 
 /// Rejects an active folder `<note_slug_fold>.md` when writing an active note

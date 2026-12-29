@@ -433,9 +433,21 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+fn is_atomic_generated_line(rest_of_line: &str) -> bool {
+    if rest_of_line.starts_with("[nota view] ") {
+        return true;
+    }
+    if let Some(rest) = rest_of_line.strip_prefix("## ") {
+        let token = rest.split_once('\n').map_or(rest, |(head, _)| head);
+        if NoteId::parse(token).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 fn truncate_free_text(text: &str, max_bytes: usize) -> String {
     const ELLIPSIS: &str = "…[truncated]";
-    const VIEW_PREFIX: &str = "[nota view] ";
     if text.len() <= max_bytes {
         return text.to_owned();
     }
@@ -443,16 +455,18 @@ fn truncate_free_text(text: &str, max_bytes: usize) -> String {
         return String::new();
     }
     let mut cut = floor_char_boundary(text, max_bytes - ELLIPSIS.len());
-    // Keep generated `[nota view] {...}\n` lines atomic so truncation never
-    // severs a serialized `viewRef` or inline view JSON block mid-token.
+    // Keep generated `[nota view] {...}` and `## <noteId>` lines atomic so
+    // truncation never severs a serialized `viewRef`, inline view JSON block,
+    // or recall note-ID heading mid-token (and never glues the ellipsis onto a
+    // preceding atomic line).
     let line_start = text[..cut].rfind('\n').map_or(0, |idx| idx + 1);
     let rest_of_line = &text[line_start..];
-    if rest_of_line.starts_with(VIEW_PREFIX) {
+    if is_atomic_generated_line(rest_of_line) {
         let line_end = rest_of_line
             .find('\n')
             .map_or(text.len(), |rel| line_start + rel);
         if cut <= line_end {
-            cut = line_start.saturating_sub(1);
+            cut = line_start;
         }
     }
     let mut out = String::with_capacity(cut + ELLIPSIS.len());
@@ -3885,6 +3899,68 @@ mod tests {
                 assert!(!bounded_view.contains("vk_2222"));
             }
         }
+
+        // Adjacent `[nota view]` lines: truncating line 2 must leave line 1's
+        // trailing newline intact so `…[truncated]` never glues onto line 1 JSON.
+        let view_line_2 = "[nota view] {\"block\":2,\"viewRef\":\"nt_11111111111111111111111111111111:vk_33333333333333333333333333333333\",\"status\":\"ready\",\"rows\":[]}";
+        let two_views = format!("{view_line}\n{view_line_2}\n");
+        let cut_in_second = truncate_free_text(&two_views, view_line.len() + 30);
+        let first_line = cut_in_second.lines().next().unwrap();
+        let parsed_first: Value =
+            serde_json::from_str(first_line.strip_prefix("[nota view] ").unwrap()).unwrap();
+        assert_eq!(parsed_first["viewRef"], view_ref);
+        assert!(
+            !cut_in_second.contains("vk_3333"),
+            "second [nota view] line must be dropped atomically"
+        );
+
+        // 9. `recall` context containing generated `## <noteId>\n` headings must
+        //    never sever a note ID mid-token (both single title-only result at
+        //    tight token budget and multi-note consecutive headings).
+        let tight_note_id = "nt_11111111111111111111111111111111";
+        let tight_recall = McpToolResult::new(
+            ToolName::Recall,
+            json!({
+                "sources": [{
+                    "noteId": tight_note_id,
+                    "spaceId": "sp_11111111111111111111111111111111",
+                    "versionToken": "rev_11111111111111111111111111111111",
+                    "title": "A",
+                    "path": "a.md",
+                    "class": "user-doc",
+                }],
+                "context": format!("## {tight_note_id}\n"),
+                "tokens": 39,
+                "degraded": [],
+            }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let full_recall_tokens = completion_text_estimate(&tight_recall.content[0].text);
+        let bounded_tight_recall =
+            tight_recall.bounded_display(32 * 1024, full_recall_tokens.saturating_sub(1));
+        assert_all_json_blocks_valid("recall tight generated heading", &bounded_tight_recall);
+        assert!(
+            !bounded_tight_recall.contains("## nt_111"),
+            "recall heading noteId must never be severed mid-ID: {bounded_tight_recall}"
+        );
+        assert!(
+            bounded_tight_recall.contains(tight_note_id),
+            "sources[].noteId must remain intact in recall display"
+        );
+
+        let two_headings =
+            format!("## {tight_note_id}\n## nt_22222222222222222222222222222222\nbody\n");
+        let cut_in_second_heading = truncate_free_text(&two_headings, 55);
+        assert_eq!(
+            cut_in_second_heading.lines().next().unwrap(),
+            format!("## {tight_note_id}")
+        );
+        assert!(
+            !cut_in_second_heading.contains("nt_2222"),
+            "second recall heading must be dropped atomically: {cut_in_second_heading}"
+        );
     }
 
     #[test]

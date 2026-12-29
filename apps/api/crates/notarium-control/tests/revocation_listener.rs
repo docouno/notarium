@@ -548,7 +548,8 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
     //    (with a valid v1 RequestId), missing/wrong schema version, or legacy selector ID
     //    must fail closed and increment listener_failures.
     let valid_v1_event_id = RequestId::from_bytes([0x01; 16]).to_string();
-    let legacy_cred_selector = serde_json::json!({ "Credential": "abcdefghijkl" });
+    let legacy_cred_selector =
+        serde_json::json!({ "kind": "credential", "target": "abcdefghijkl" });
     for (label, payload) in [
         (
             "legacy 12-char NOTIFY",
@@ -654,18 +655,6 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
             notarium_core::ids::CredentialId::from_bytes([0x42; 16]),
         );
         let secondary = CancellationRegistry::new();
-
-        let cred_cancel = Cancellation::default();
-        let _cred_lease = secondary
-            .register_sync(
-                &maintenance_ctx(90),
-                vec![VersionedSelector {
-                    selector: valid_cred_selector.clone(),
-                    observed_version: 0,
-                }],
-                cred_cancel.clone(),
-            )
-            .unwrap();
         let shutdown = Cancellation::default();
         let handle = spawn_pg_revocation_listener_with_fallback(
             pool.clone(),
@@ -679,6 +668,23 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
             "v1 CredentialId positive control initial health",
         )
         .await;
+        // Register AFTER the listener enters the healthy state so initial
+        // startup authority-lost signalling cannot pre-cancel the lease.
+        let cred_cancel = Cancellation::default();
+        let _cred_lease = secondary
+            .register_sync(
+                &maintenance_ctx(90),
+                vec![VersionedSelector {
+                    selector: valid_cred_selector.clone(),
+                    observed_version: 0,
+                }],
+                cred_cancel.clone(),
+            )
+            .unwrap();
+        assert!(
+            !cred_cancel.is_cancelled(),
+            "lease must stay active before credential_removed NOTIFY is sent"
+        );
         let payload = serde_json::json!({
             "version": 1,
             "event_id": RequestId::from_bytes([0x43; 16]).to_string(),

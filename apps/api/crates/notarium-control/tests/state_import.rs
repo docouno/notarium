@@ -555,9 +555,94 @@ async fn state_import(pg: bool) {
     let valid_budgets_json =
         serde_json::to_string(&notarium_core::ports::RunLimits::HARD_CEILING).unwrap();
 
+    let valid_plan_first_bindings_json = format!(
+        r#"{{"plan":{{"0":"{}"}},"kind":"create_link_bindings"}}"#,
+        notarium_core::ids::NoteId::from_bytes([121; 16])
+    );
+    let dup_bindings_json = format!(
+        r#"{{"kind":"create_link_bindings","plan":{{"0":"{}","0":"{}"}}}}"#,
+        notarium_core::ids::NoteId::from_bytes([121; 16]),
+        notarium_core::ids::NoteId::from_bytes([122; 16])
+    );
+    let mismatched_memory_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::MemoryRoute(
+            notarium_core::ports::MemoryRoutePlan {
+                scope: notarium_core::model::HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                },
+                target: notarium_core::ports::MemoryTarget::User {
+                    owner: PrincipalId::parse(&owner).unwrap(),
+                },
+            },
+        ))
+        .unwrap();
+    let mismatched_delete_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::DirectNoteRoute(
+            notarium_core::ports::DirectNoteRoutePlan {
+                route: notarium_core::ports::NoteRoutePlan {
+                    scope: notarium_core::model::HistoryScope {
+                        space_id: space.clone(),
+                        incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                    },
+                    note: notarium_core::ids::NoteId::from_bytes([123; 16]),
+                    revision: notarium_core::ids::RevisionId::from_bytes([124; 16]),
+                    class: notarium_core::classes::DocClass::UserDoc,
+                    project: None,
+                },
+                proof: notarium_core::ports::DirectProofPlan::Rename { folder_page: false },
+            },
+        ))
+        .unwrap();
+    let mismatched_folder_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::FolderRoute(
+            notarium_core::ports::FolderRoutePlan {
+                scope: notarium_core::model::HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                },
+                folder: FolderId::from_bytes([125; 16]),
+                revision: notarium_core::ids::RevisionId::from_bytes([126; 16]),
+                mutation_class: notarium_core::classes::DocClass::UserDoc,
+                is_project: false,
+                contains_project: false,
+                addressed_project: None,
+                planned_project: None,
+                space_metadata_probed: false,
+                operation: notarium_core::ports::FolderOperationPlan::Move {
+                    parent: FolderId::from_bytes([127; 16]),
+                },
+                ancestor_revisions: Vec::new(),
+            },
+        ))
+        .unwrap();
+    let cross_space_start_role_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::StartEpisode(
+            notarium_core::ports::StartEpisodePlan {
+                expected: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                requested: notarium_core::ids::EpisodeId::from_bytes([128; 16]),
+                project: None,
+                role: Some(notarium_core::ports::AbilityRef {
+                    identity: notarium_core::ports::AbilityIdentity::Note {
+                        note: notarium_core::model::NoteRef {
+                            space_id: SpaceId::from_bytes([0x61; 16]),
+                            note_id: notarium_core::ids::NoteId::from_bytes([129; 16]),
+                        },
+                    },
+                    scope: notarium_core::ports::AbilityScope::Space(SpaceId::from_bytes(
+                        [0x62; 16],
+                    )),
+                    revision: notarium_core::ids::RevisionId::from_bytes([130; 16]),
+                }),
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ))
+        .unwrap();
+
     // Positive boundary control: exactly 4,096 unique native v1 SpaceIds in
-    // `selected_spaces` and a valid typed `McpDedup` `StartEpisode` plan must
-    // import cleanly on both SQLite and PostgreSQL.
+    // `selected_spaces`, valid typed `McpDedup` plans (including `plan`-first
+    // `CreateLinkBindings`), and a valid `AgentSchedules` row must pass
+    // validation on both SQLite and PostgreSQL.
     {
         let mut boundary_import = f.store.begin_target_import(restore()).await.unwrap();
         boundary_import
@@ -587,9 +672,45 @@ async fn state_import(pg: bool) {
                     state: "committed".into(),
                     owner_call: None,
                 },
+                TargetRecord::McpDedup {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    request_key: CommandKey::from_bytes([116; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    operation: "create_notes".into(),
+                    safe_result: valid_plan_first_bindings_json,
+                    effect: "write".into(),
+                    expires_at: 100,
+                    state: "committed".into(),
+                    owner_call: None,
+                },
+                TargetRecord::AgentSchedules {
+                    schedule_id: notarium_core::ids::ScheduleId::from_bytes([117; 16]).to_string(),
+                    owner_id: owner.clone(),
+                    space_id: space.to_string(),
+                    project_folder_id: None,
+                    title: "Valid Sched".into(),
+                    init_prompt: "hi".into(),
+                    config_revision: 1,
+                    cron_expr: "0 0 * * * *".into(),
+                    timezone: "UTC".into(),
+                    approved_role: valid_system_role_json.clone(),
+                    approved_skills: "[]".into(),
+                    paused_reason: None,
+                    write_class_mask: 1,
+                    budgets: valid_budgets_json.clone(),
+                    misfire_policy: "coalesce_latest".into(),
+                    next_slot_utc_ms: None,
+                    deleted_at: None,
+                    revision: 1,
+                    created_at: 1,
+                    updated_at: 1,
+                },
             ])
             .await
-            .expect("4096 selected_spaces and valid StartEpisode plan must pass validation");
+            .expect(
+                "4096 selected_spaces, plan-first CreateLinkBindings, and valid schedule must pass",
+            );
         // Discard without committing so the main restore state below stays pristine.
         drop(boundary_import);
     }
@@ -812,7 +933,7 @@ async fn state_import(pg: bool) {
             "malformed oauth_clients.redirect_uris",
             TargetRecord::OauthClients {
                 client_id: "bad-client".into(),
-                kind: "public".into(),
+                kind: "dcr".into(),
                 redirect_uris: "not-a-json-array".into(),
                 client_name: "Bad Client".into(),
                 metadata_uri: None,
@@ -966,6 +1087,81 @@ async fn state_import(pg: bool) {
             },
         ),
         (
+            "duplicate JSON key in mcp_dedup.safe_result CreateLinkBindings",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([118; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "create_notes".into(),
+                safe_result: dup_bindings_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "mismatched inner MemoryTarget for remember_about_project",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([119; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "remember_about_project".into(),
+                safe_result: mismatched_memory_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "mismatched inner DirectProofPlan for delete_note",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([120; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "delete_note".into(),
+                safe_result: mismatched_delete_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "mismatched inner FolderOperationPlan for rename_folder",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([121; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "rename_folder".into(),
+                safe_result: mismatched_folder_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "cross-space AbilityRef inside mcp_dedup.safe_result StartEpisode",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([122; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "start_session".into(),
+                safe_result: cross_space_start_role_json,
+                effect: "none".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
             "legacy provider_preferences.model_id",
             TargetRecord::ProviderPreferences {
                 owner_id: owner.clone(),
@@ -984,18 +1180,18 @@ async fn state_import(pg: bool) {
                 owner_id: owner.clone(),
                 space_id: space.to_string(),
                 project_folder_id: None,
-                title: "Legacy Sched".into(),
+                title: "Valid Sched".into(),
                 init_prompt: "hi".into(),
                 config_revision: 1,
-                cron_expr: "0 * * * *".into(),
+                cron_expr: "0 0 * * * *".into(),
                 timezone: "UTC".into(),
                 approved_role: valid_system_role_json,
                 approved_skills: "[]".into(),
                 paused_reason: None,
-                write_class_mask: 0,
+                write_class_mask: 1,
                 budgets: valid_budgets_json,
-                misfire_policy: "skip".into(),
-                next_slot_utc_ms: Some(1_000),
+                misfire_policy: "coalesce_latest".into(),
+                next_slot_utc_ms: None,
                 deleted_at: None,
                 revision: 1,
                 created_at: 1,
@@ -1020,15 +1216,27 @@ async fn state_import(pg: bool) {
             .append(&[bad_record])
             .await
             .expect_err(&format!("TargetImport must reject {label}"));
-        assert!(
-            matches!(
-                err,
-                notarium_core::error::PortError::Domain(
-                    notarium_core::DomainError::ValidationFailed { .. }
-                )
-            ),
-            "expected ValidationFailed on {label}, got {err:?}"
-        );
+        if label == "legacy agent_schedules.schedule_id" {
+            assert!(
+                matches!(
+                    err,
+                    notarium_core::error::PortError::Domain(
+                        notarium_core::DomainError::ValidationFailed { ref diagnostic }
+                    ) if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
+                ),
+                "expected ValidationReason::InvalidId on {label}, got {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    err,
+                    notarium_core::error::PortError::Domain(
+                        notarium_core::DomainError::ValidationFailed { .. }
+                    )
+                ),
+                "expected ValidationFailed on {label}, got {err:?}"
+            );
+        }
     }
     let mut mixed_import = f.store.begin_target_import(restore()).await.unwrap();
     mixed_import

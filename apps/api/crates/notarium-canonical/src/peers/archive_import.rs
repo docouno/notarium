@@ -353,8 +353,9 @@ impl ImportFolderCommit {
         self.auth.authorize_direct_write(&facts, &facts)?;
         check_folder_portable_note_collision_tx(
             tx,
-            &self.fence.scope.space_id,
+            &space.space,
             &space.root_folder_id,
+            None,
             self.parent.folder(),
             &self.slug,
             &import_folder_key(&self.slug, self.parent.ancestors.is_empty())?,

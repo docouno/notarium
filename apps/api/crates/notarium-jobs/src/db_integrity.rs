@@ -2765,6 +2765,11 @@ mod tests {
             [],
         )
         .unwrap();
+        db.execute(
+            "UPDATE revisions SET agent_run_id='run_00000000000000000000000000000002' WHERE space_seq=3",
+            [],
+        )
+        .unwrap();
         mutate(
             "UPDATE chat_pending_inputs SET status='consumed',consumed_entry_seq=2 WHERE status='cancelled'",
             false,

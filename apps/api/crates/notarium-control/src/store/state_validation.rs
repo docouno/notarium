@@ -145,26 +145,7 @@ fn canonical<T: DeserializeOwned + Serialize>(s: &str) -> Result<T, PortError> {
 }
 
 fn validate_ability_ref(reference: &AbilityRef) -> Result<(), PortError> {
-    match (&reference.identity, &reference.scope) {
-        (AbilityIdentity::System { name }, AbilityScope::System) => {
-            if !AbilityIdentity::validate_system_name(name) {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-        }
-        (AbilityIdentity::Note { note }, AbilityScope::Space(space)) => {
-            if &note.space_id != space {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-        }
-        (AbilityIdentity::Note { note }, AbilityScope::Project(project)) => {
-            if note.space_id != project.space_id {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-        }
-        (AbilityIdentity::Note { .. }, AbilityScope::Instance) => {}
-        _ => return Err(invalid(ValidationReason::ScopeMismatch)),
-    }
-    Ok(())
+    reference.validate_structure().map_err(Into::into)
 }
 
 fn skill_pins(value: &str) -> Result<(), PortError> {

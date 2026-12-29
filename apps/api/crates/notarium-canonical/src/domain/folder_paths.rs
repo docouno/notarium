@@ -2235,8 +2235,9 @@ pub(crate) async fn try_insert_child(
     notarium_syntax::ability::validate_project_display_name(slug)?;
     super::common::check_folder_portable_note_collision_tx(
         tx,
-        &space.scope.space_id,
+        &space.space,
         &space.root_folder_id,
+        Some(auth),
         parent,
         slug,
         folded,

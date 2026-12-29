@@ -827,6 +827,128 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
         }
     }
 
+    // Hidden Space-only note portable collision (`<slug>` vs `<slug>.md`):
+    // a project-pinned caller with UserDoc access must not observe
+    // `PathConflict` from a Space-only Profile note, and an inadmissible source
+    // (locked descendant) must fail identically whether or not the hidden note exists.
+    for (id, locked) in [(211u8, true), (216u8, false)] {
+        let profile_note_slug = format!("private-profile-{id}");
+        let profile_folder_name = format!("{profile_note_slug}.md");
+        store
+            .create_note(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(id),
+                        parent: Some(destination.clone()),
+                        slug: profile_note_slug,
+                        class: DocClass::Profile,
+                        carrier: "# Private Profile\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        for moving in [false, true] {
+            let source = if moving {
+                create(id + 1, Some(&origin), &profile_folder_name, false).await
+            } else {
+                create(
+                    id + 2,
+                    Some(&destination),
+                    &format!("profile-src-{id}"),
+                    false,
+                )
+                .await
+            };
+            if locked {
+                let child = create(
+                    id + 3 + u8::from(moving),
+                    Some(&source),
+                    "locked-child",
+                    false,
+                )
+                .await;
+                store
+                    .set_folder_write_lock(ctx.clone(), child, true)
+                    .await
+                    .unwrap();
+            }
+            let revision = get(store, ctx, &source).await.revision;
+            let seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
+            for (caller, occupied) in [(ctx, true), (&pin, true), (&pin, false)] {
+                let target_parent = if occupied { &destination } else { &free };
+                let target_name = if occupied {
+                    profile_folder_name.clone()
+                } else {
+                    format!("free-profile-{id}.md")
+                };
+                let result = if moving {
+                    store
+                        .move_folder(
+                            caller.clone(),
+                            next_mutation_rev(
+                                scope,
+                                owner,
+                                revision.clone(),
+                                MoveFolder {
+                                    folder: source.clone(),
+                                    new_parent: Some(target_parent.clone()),
+                                },
+                            ),
+                        )
+                        .await
+                } else {
+                    store
+                        .rename_folder(
+                            caller.clone(),
+                            next_mutation_rev(
+                                scope,
+                                owner,
+                                revision.clone(),
+                                RenameFolder {
+                                    folder: source.clone(),
+                                    name: target_name,
+                                },
+                            ),
+                        )
+                        .await
+                };
+                if !occupied && !locked {
+                    let committed = result.unwrap();
+                    assert!(!committed.is_unchanged());
+                    continue;
+                }
+                let err = result.unwrap_err();
+                if caller.auth().can_access_space_wide(&scope.space_id) {
+                    assert!(
+                        matches!(err, PortError::Domain(DomainError::PathConflict { .. })),
+                        "space-wide caller must observe PathConflict on visible Profile note: {err:?}"
+                    );
+                } else if locked {
+                    assert_eq!(
+                        err,
+                        PortError::Domain(DomainError::SpaceReadOnly),
+                        "project-pinned caller with locked source must get identical SpaceReadOnly (occupied={occupied}, moving={moving})"
+                    );
+                } else {
+                    assert_eq!(
+                        err,
+                        PortError::Domain(DomainError::ResourceNotFound),
+                        "project-pinned caller colliding with hidden Profile note must get ResourceNotFound, not PathConflict"
+                    );
+                }
+                assert_eq!(
+                    store.read_space(&scope.space_id).await.unwrap().last_seq,
+                    seq
+                );
+            }
+        }
+    }
+
     // Explicitly verify `contains_project == true` on a no-op + rename + replay
     // for a folder containing a nested project so both boolean branches and
     // receipt-only no-ops are pinned independently.

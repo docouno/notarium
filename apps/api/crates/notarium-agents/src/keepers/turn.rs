@@ -13,13 +13,13 @@ use notarium_core::{
     },
     receipt::CommandIdentity,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::{
     chats::prompt,
     completion::{
-        CompletionActor, CompletionRunBudget, bounded_tool_text_within, call_key, complete_step,
+        CompletionActor, CompletionRunBudget, bounded_tool_error_within, call_key, complete_step,
         step_tool_display_budget,
     },
     mcp::{
@@ -554,11 +554,7 @@ impl KeeperTurn<'_> {
             )),
             Ok(_) => Err(invalid(ValidationReason::InvalidAuthority)),
             Err(failure) => Ok((
-                bounded_tool_text_within(
-                    &json!({"error":failure.error.code()}).to_string(),
-                    display_budget.0,
-                    display_budget.1,
-                ),
+                bounded_tool_error_within(failure.error.code(), display_budget.0, display_budget.1),
                 failure.egress,
             )),
         }

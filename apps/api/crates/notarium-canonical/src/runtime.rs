@@ -2521,8 +2521,9 @@ impl CanonicalStore {
                     }
                     crate::domain::common::check_folder_portable_note_collision_tx(
                         tx,
-                        &spec.scope.space_id,
+                        &item_ctx.space,
                         &item_ctx.root_folder_id,
+                        None,
                         &parent_id,
                         &spec.slug,
                         &slug_fold,
@@ -2865,8 +2866,9 @@ impl CanonicalStore {
                             }
                             crate::domain::common::check_folder_portable_note_collision_tx(
                                 tx,
-                                &scope_cl.space_id,
+                                &item_ctx.space,
                                 &item_ctx.root_folder_id,
+                                None,
                                 &parent_id,
                                 &folder_row.slug,
                                 &folder_row.slug_fold,

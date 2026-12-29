@@ -611,16 +611,25 @@ async fn apply_change(
             // A hidden project must not change the error for an inadmissible source.
             hidden_sibling_collision = true;
         }
-        crate::domain::common::check_folder_portable_note_collision_tx(
+        match crate::domain::common::check_folder_portable_note_collision_tx(
             tx,
-            &space.id,
+            space,
             &live.root_folder_id,
+            Some(auth),
             parent,
             &after.slug,
             &after.slug_fold,
             true,
         )
-        .await?;
+        .await
+        {
+            Ok(()) => {}
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                // A hidden note must not change the error for an inadmissible source.
+                hidden_sibling_collision = true;
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     // P4: Subtree authority (nested projects, locks, classes, ability cap).

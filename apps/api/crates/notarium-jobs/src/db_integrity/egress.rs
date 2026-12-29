@@ -484,18 +484,14 @@ mod tests {
 
         let stripped_json = serde_json::to_string(&BranchEgressScope::default()).unwrap();
 
-        // 1. Forging `chat_entries.agent_run_id = NULL` on entry 5 (whose parent 3
-        //    has run_...02 and whose thread revision keeps run_...02) to claim a
-        //    Keeper reset and strip parent disclosures must fail on both backends.
+        // 1. Forging `chat_entries.agent_run_id = NULL` on leaf entry 6 (whose
+        //    parent 5 and thread revision space_seq=7 keep run_...02) to claim
+        //    a Keeper reset and strip parent disclosures must fail on both
+        //    backends. Mutating the leaf isolates the check from child anchors.
         db.execute_batch("SAVEPOINT sp_null_run").unwrap();
         db.execute(
-            "UPDATE chat_entries SET agent_run_id=NULL, branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            "UPDATE chat_entries SET agent_run_id=NULL, branch_egress_json=?1, egress_anchor_seq=6 WHERE entry_seq=6",
             [&stripped_json],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
-            [],
         )
         .unwrap();
         check(
@@ -505,17 +501,12 @@ mod tests {
         db.execute_batch("ROLLBACK TO sp_null_run; RELEASE sp_null_run")
             .unwrap();
 
-        // 2. Forging a distinct `agent_run_id = R3` on entry 5 while the thread
-        //    revision still records `run_...02` must also fail on both backends.
+        // 2. Forging a distinct `agent_run_id = R3` on leaf entry 6 while its
+        //    thread revision (space_seq=7) still records `run_...02` must fail.
         db.execute_batch("SAVEPOINT sp_forged_run").unwrap();
         db.execute(
-            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', branch_egress_json=?1, egress_anchor_seq=6 WHERE entry_seq=6",
             [&stripped_json],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
-            [],
         )
         .unwrap();
         check(
@@ -525,21 +516,17 @@ mod tests {
         db.execute_batch("ROLLBACK TO sp_forged_run; RELEASE sp_forged_run")
             .unwrap();
 
-        // 3. Clearing `agent_run_id = NULL` on BOTH `chat_entries` and `revisions`
-        //    for a direct Keeper append must still fail (Keeper appends require a run).
+        // 3. Clearing `agent_run_id = NULL` on BOTH leaf `chat_entries` and its
+        //    `revisions` row (space_seq=7) for a direct Keeper append must still
+        //    fail because direct Keeper appends require a non-NULL run ID.
         db.execute_batch("SAVEPOINT sp_both_null").unwrap();
         db.execute(
-            "UPDATE chat_entries SET agent_run_id=NULL, branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            "UPDATE chat_entries SET agent_run_id=NULL, branch_egress_json=?1, egress_anchor_seq=6 WHERE entry_seq=6",
             [&stripped_json],
         )
         .unwrap();
         db.execute(
-            "UPDATE revisions SET agent_run_id=NULL WHERE space_seq=6",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
+            "UPDATE revisions SET agent_run_id=NULL WHERE space_seq=7",
             [],
         )
         .unwrap();
@@ -550,22 +537,16 @@ mod tests {
         db.execute_batch("ROLLBACK TO sp_both_null; RELEASE sp_both_null")
             .unwrap();
 
-        // 4. Positive control: matching run change on BOTH `chat_entries` and
-        //    `revisions` legitimately resets Keeper scope (updating child entry 6
-        //    to the same new run so it inherits anchor 5).
+        // 4. Positive control: matching run change on BOTH leaf `chat_entries`
+        //    and its `revisions` row legitimately resets Keeper scope.
         db.execute_batch("SAVEPOINT sp_legit_reset").unwrap();
         db.execute(
-            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', branch_egress_json=?1, egress_anchor_seq=6 WHERE entry_seq=6",
             [&stripped_json],
         )
         .unwrap();
         db.execute(
-            "UPDATE revisions SET agent_run_id='run_00000000000000000000000000000003' WHERE space_seq IN (6, 7)",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', egress_anchor_seq=5 WHERE entry_seq=6",
+            "UPDATE revisions SET agent_run_id='run_00000000000000000000000000000003' WHERE space_seq=7",
             [],
         )
         .unwrap();

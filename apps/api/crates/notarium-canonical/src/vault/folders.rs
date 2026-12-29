@@ -123,8 +123,9 @@ impl FolderComponent {
         }
         check_folder_portable_note_collision_tx(
             tx,
-            &space.scope.space_id,
+            &space.space,
             &space.root_folder_id,
+            Some(ctx.auth()),
             &self.parent,
             &self.slug,
             &self.folded,
