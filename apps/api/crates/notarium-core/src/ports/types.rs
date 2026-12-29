@@ -983,6 +983,28 @@ impl BranchEgressScope {
         }
         Ok(())
     }
+
+    /// Validates the cumulative branch egress scope that would result from
+    /// merging `delta` into `inherited`, enforcing count caps, forbidden
+    /// classes, space limits, and the serialized JSON byte cap before provider
+    /// dispatch or budget reservation.
+    pub fn validate_merged(inherited: Option<&Self>, delta: Option<&Self>) -> DomainResult<()> {
+        let mut merged = inherited.cloned().unwrap_or_default();
+        if let Some(delta) = delta {
+            merged.merge_from(delta);
+        }
+        if merged.is_empty() {
+            return Ok(());
+        }
+        merged.validate()?;
+        let bytes = serde_json::to_vec(&merged)
+            .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?
+            .len();
+        if bytes > Self::MAX_BYTES {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded));
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug)]
 pub struct CreateChat {

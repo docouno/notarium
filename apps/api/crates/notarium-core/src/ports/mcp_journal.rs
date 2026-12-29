@@ -593,11 +593,13 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
         },
         McpJournalEntry::LinkPlan(plan) => {
             if let JournaledLinkTarget::Stable {
+                note,
                 alias_revision,
                 alias_title_digest,
                 ..
             } = &plan.target
-                && alias_revision.is_some() != alias_title_digest.is_some()
+                && (note == &plan.source
+                    || alias_revision.is_some() != alias_title_digest.is_some())
             {
                 return Err(invalid_state());
             }
@@ -625,6 +627,12 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
                 && (!plan.is_project
                     || !plan.contains_project
                     || plan.addressed_project.as_ref() != Some(&plan.folder))
+            {
+                return Err(invalid_state());
+            }
+            if let FolderOperationPlan::Move { parent } = &plan.operation
+                && (parent == &plan.folder
+                    || plan.ancestor_revisions.first().map(|(id, _)| id) != Some(parent))
             {
                 return Err(invalid_state());
             }
@@ -939,6 +947,10 @@ mod tests {
 
         let folder_json = |operation: FolderOperationPlan| {
             let is_rename_proj = matches!(operation, FolderOperationPlan::RenameProject);
+            let ancestor_revisions = match &operation {
+                FolderOperationPlan::Move { parent } => vec![(parent.clone(), rev(2))],
+                _ => Vec::new(),
+            };
             serde_json::to_string(&McpJournalEntry::FolderRoute(FolderRoutePlan {
                 scope: scope(1),
                 folder: fld(1),
@@ -950,7 +962,7 @@ mod tests {
                 planned_project: is_rename_proj.then(|| fld(1)),
                 space_metadata_probed: false,
                 operation,
-                ancestor_revisions: Vec::new(),
+                ancestor_revisions,
             }))
             .unwrap()
         };
@@ -963,6 +975,55 @@ mod tests {
         assert!(validate_mcp_journal_json("rename_folder", &f_move).is_err());
         assert!(validate_mcp_journal_json("rename_project", &f_rename_proj).is_ok());
         assert!(validate_mcp_journal_json("rename_project", &f_rename).is_err());
+
+        for bad_move_ancestors in [Vec::new(), vec![(fld(3), rev(2))]] {
+            let bad_move = serde_json::to_string(&McpJournalEntry::FolderRoute(FolderRoutePlan {
+                scope: scope(1),
+                folder: fld(1),
+                revision: rev(1),
+                mutation_class: DocClass::UserDoc,
+                is_project: false,
+                contains_project: false,
+                addressed_project: None,
+                planned_project: None,
+                space_metadata_probed: false,
+                operation: FolderOperationPlan::Move { parent: fld(2) },
+                ancestor_revisions: bad_move_ancestors,
+            }))
+            .unwrap();
+            assert!(validate_mcp_journal_json("move_folder", &bad_move).is_err());
+        }
+        let self_move = serde_json::to_string(&McpJournalEntry::FolderRoute(FolderRoutePlan {
+            scope: scope(1),
+            folder: fld(1),
+            revision: rev(1),
+            mutation_class: DocClass::UserDoc,
+            is_project: false,
+            contains_project: false,
+            addressed_project: None,
+            planned_project: None,
+            space_metadata_probed: false,
+            operation: FolderOperationPlan::Move { parent: fld(1) },
+            ancestor_revisions: vec![(fld(1), rev(2))],
+        }))
+        .unwrap();
+        assert!(validate_mcp_journal_json("move_folder", &self_move).is_err());
+        let self_link = serde_json::to_string(&McpJournalEntry::LinkPlan(JournaledLinkPlan {
+            scope: scope(1),
+            source: nt(1),
+            source_class: DocClass::UserDoc,
+            source_project: None,
+            expected_revision: Some(rev(1)),
+            target: JournaledLinkTarget::Stable {
+                note: nt(1),
+                project: None,
+                class: DocClass::UserDoc,
+                alias_revision: None,
+                alias_title_digest: None,
+            },
+        }))
+        .unwrap();
+        assert!(validate_mcp_journal_json("link", &self_link).is_err());
 
         // Contradictory FolderRoute, DirectNoteRoute::Move, LinkPlan, and MemoryRoute owner cases.
         let bad_folder_planned =

@@ -3376,6 +3376,9 @@ pub(super) async fn validate_session_role(
     )
     .await?;
     let summary = resolved.summary;
+    if !summary.reference.scope.matches_episode_project(project) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let (instructions, _) = read_ability_body(call, &summary).await?;
     let used_tokens = estimate_conservative_tokens(&summary.name)
         .saturating_add(

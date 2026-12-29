@@ -8,7 +8,7 @@ pub(crate) const LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL: &str = "SELECT s.* FROM
 #[serde(deny_unknown_fields)]
 pub(in crate::service) struct SavedContextSetMeta {
     owner: PrincipalId,
-    revision: ControlRevision,
+    pub(in crate::service) revision: ControlRevision,
 }
 
 #[derive(Serialize, Deserialize)]

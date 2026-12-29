@@ -176,7 +176,7 @@ async fn state_import(pg: bool) {
                     policy_epochs: "[2,1,1,null,[],null]".into(),
                     participating_spaces: "[]".into(),
                     model_id: None,
-                    reserved_tokens: 10,
+                    reserved_tokens: 0,
                     bucket_keys: serde_json::json!([{
                         "kind": "resource",
                         "owner": ProviderResourceId::from_bytes([27; 16]).to_string(),
@@ -186,9 +186,9 @@ async fn state_import(pg: bool) {
                     .to_string(),
                     delivery_state: "settled".into(),
                     outcome: Some("completed".into()),
-                    usage_source: "exact".into(),
-                    input_tokens: Some(5),
-                    output_tokens: Some(5),
+                    usage_source: "unknown".into(),
+                    input_tokens: None,
+                    output_tokens: None,
                     diagnostic: Some("unavailable".into()),
                     dispatch_owner: None,
                     created_at: 0,
@@ -421,12 +421,17 @@ async fn state_import(pg: bool) {
         { "kind": "space", "owner": space.to_string(), "start": 0, "end": 60_000 },
     ])
     .to_string();
+    let valid_call_scope = serde_json::to_string(&notarium_core::model::HistoryScope {
+        space_id: space.clone(),
+        incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([1; 16]),
+    })
+    .unwrap();
     let base_valid_call = |seed: u8| TargetRecord::ProviderCallLog {
         call_id: RequestId::from_bytes([seed; 16]).to_string(),
         owner_id: owner.clone(),
         principal: owner.clone(),
         run_id: None,
-        scope_id: "account".into(),
+        scope_id: valid_call_scope.clone(),
         intent_key: CommandKey::from_bytes([seed; 16]).to_string(),
         request_hash: vec![seed; 32],
         resource_id: res_id.clone(),
@@ -612,7 +617,10 @@ async fn state_import(pg: bool) {
                 operation: notarium_core::ports::FolderOperationPlan::Move {
                     parent: FolderId::from_bytes([127; 16]),
                 },
-                ancestor_revisions: Vec::new(),
+                ancestor_revisions: vec![(
+                    FolderId::from_bytes([127; 16]),
+                    notarium_core::ids::RevisionId::from_bytes([127; 16]),
+                )],
             },
         ))
         .unwrap();
@@ -1889,6 +1897,339 @@ async fn state_import(pg: bool) {
                 expires_at: 100,
                 state: "committed".into(),
                 owner_call: None,
+            },
+        ),
+        (
+            "FolderRoute move_folder with empty ancestor_revisions in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([170; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "move_folder".into(),
+                safe_result: serde_json::to_string(&notarium_core::ports::McpJournalEntry::FolderRoute(
+                    notarium_core::ports::FolderRoutePlan {
+                        scope: notarium_core::model::HistoryScope {
+                            space_id: space.clone(),
+                            incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                        },
+                        folder: FolderId::from_bytes([170; 16]),
+                        revision: notarium_core::ids::RevisionId::from_bytes([170; 16]),
+                        mutation_class: notarium_core::classes::DocClass::UserDoc,
+                        is_project: false,
+                        contains_project: false,
+                        addressed_project: None,
+                        planned_project: None,
+                        space_metadata_probed: false,
+                        operation: notarium_core::ports::FolderOperationPlan::Move {
+                            parent: FolderId::from_bytes([171; 16]),
+                        },
+                        ancestor_revisions: Vec::new(),
+                    },
+                ))
+                .unwrap(),
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "FolderRoute move_folder with mismatched ancestor_revisions[0] in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([171; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "move_folder".into(),
+                safe_result: serde_json::to_string(&notarium_core::ports::McpJournalEntry::FolderRoute(
+                    notarium_core::ports::FolderRoutePlan {
+                        scope: notarium_core::model::HistoryScope {
+                            space_id: space.clone(),
+                            incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                        },
+                        folder: FolderId::from_bytes([170; 16]),
+                        revision: notarium_core::ids::RevisionId::from_bytes([170; 16]),
+                        mutation_class: notarium_core::classes::DocClass::UserDoc,
+                        is_project: false,
+                        contains_project: false,
+                        addressed_project: None,
+                        planned_project: None,
+                        space_metadata_probed: false,
+                        operation: notarium_core::ports::FolderOperationPlan::Move {
+                            parent: FolderId::from_bytes([171; 16]),
+                        },
+                        ancestor_revisions: vec![(
+                            FolderId::from_bytes([172; 16]),
+                            notarium_core::ids::RevisionId::from_bytes([172; 16]),
+                        )],
+                    },
+                ))
+                .unwrap(),
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "LinkPlan Stable self-link in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([172; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "link".into(),
+                safe_result: serde_json::to_string(&notarium_core::ports::McpJournalEntry::LinkPlan(
+                    notarium_core::ports::JournaledLinkPlan {
+                        scope: notarium_core::model::HistoryScope {
+                            space_id: space.clone(),
+                            incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                        },
+                        source: notarium_core::ids::NoteId::from_bytes([172; 16]),
+                        source_class: notarium_core::classes::DocClass::UserDoc,
+                        source_project: None,
+                        expected_revision: Some(notarium_core::ids::RevisionId::from_bytes([172; 16])),
+                        target: notarium_core::ports::JournaledLinkTarget::Stable {
+                            note: notarium_core::ids::NoteId::from_bytes([172; 16]),
+                            project: None,
+                            class: notarium_core::classes::DocClass::UserDoc,
+                            alias_revision: None,
+                            alias_title_digest: None,
+                        },
+                    },
+                ))
+                .unwrap(),
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "ControlCommands bind-oidc mismatched saved account vs row.owner",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: PrincipalId::from_bytes([173; 16]).to_string(),
+                command_key: CommandKey::from_bytes([173; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "bind-oidc".into(),
+                expected: 1,
+                result_revision: Some(2),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::OidcIdentity {
+                            issuer: "https://idp.example/".into(),
+                            subject: "sub-173".into(),
+                            account: PrincipalId::from_bytes([174; 16]),
+                            created_at_ms: 1_000,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands link-oidc owner != actor",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: PrincipalId::from_bytes([175; 16]).to_string(),
+                command_key: CommandKey::from_bytes([175; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "link-oidc".into(),
+                expected: 1,
+                result_revision: Some(2),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::OidcIdentity {
+                            issuer: "https://idp.example/".into(),
+                            subject: "sub-175".into(),
+                            account: PrincipalId::parse(&owner).unwrap(),
+                            created_at_ms: 1_000,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands create-provider-resource mismatched saved owner",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([176; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "create-provider-resource".into(),
+                expected: 1,
+                result_revision: Some(2),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::ProviderResourceInfo {
+                            id: ProviderResourceId::from_bytes([176; 16]),
+                            owner: PrincipalId::from_bytes([177; 16]),
+                            name: "Res".into(),
+                            wire: notarium_core::ports::ProviderWireKind::OpenaiCompatible,
+                            base_url: "https://api.example/v1".into(),
+                            credential: None,
+                            secret_headers: Vec::new(),
+                            timeout_ms: 10_000,
+                            limits: notarium_core::ports::ProviderLimits::default(),
+                            disabled: false,
+                            consent_epoch: 1,
+                            revision: notarium_core::ids::ControlRevision::ZERO,
+                            default_model: None,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands set-ability-mute owner != actor",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: PrincipalId::from_bytes([178; 16]).to_string(),
+                command_key: CommandKey::from_bytes([178; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "set-ability-mute".into(),
+                expected: 0,
+                result_revision: Some(1),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::SetAbilityMute {
+                            ability: notarium_core::ports::AbilityIdentity::System { name: "base".into() },
+                            muted: true,
+                            expected: None,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands set-ability-mute expected == 0 with result_revision == 0",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([179; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "set-ability-mute".into(),
+                expected: 0,
+                result_revision: Some(0),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::SetAbilityMute {
+                            ability: notarium_core::ports::AbilityIdentity::System { name: "base".into() },
+                            muted: true,
+                            expected: None,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands set-ability-mute expected == 1 with non-incremented result_revision == 1",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([180; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "set-ability-mute".into(),
+                expected: 1,
+                result_revision: Some(1),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::SetAbilityMute {
+                            ability: notarium_core::ports::AbilityIdentity::System { name: "base".into() },
+                            muted: true,
+                            expected: None,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "OauthClients empty redirect_uris array",
+            TargetRecord::OauthClients {
+                client_id: "empty-redirects".into(),
+                kind: "dcr".into(),
+                redirect_uris: "[]".into(),
+                client_name: "Empty Redirects".into(),
+                metadata_uri: None,
+                metadata_digest: None,
+                cache_expires_at: None,
+                activated_at: None,
+                created_at: 1,
+                last_seen_at: None,
+            },
+        ),
+        (
+            "OauthClients invalid non-HTTPS non-loopback redirect_uri",
+            TargetRecord::OauthClients {
+                client_id: "http-redirects".into(),
+                kind: "dcr".into(),
+                redirect_uris: "[\"http://evil.example/cb\"]".into(),
+                client_name: "Insecure Redirect".into(),
+                metadata_uri: None,
+                metadata_digest: None,
+                cache_expires_at: None,
+                activated_at: None,
+                created_at: 1,
+                last_seen_at: None,
+            },
+        ),
+        (
+            "ProviderCallLog scope_id account with model_id and participating_spaces",
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([181; 16]).to_string(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: "account".into(),
+                intent_key: CommandKey::from_bytes([181; 16]).to_string(),
+                request_hash: vec![181; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "[2,1,1,null,[],null]".into(),
+                participating_spaces: serde_json::to_string(&[&space]).unwrap(),
+                model_id: Some(ModelProfileId::from_bytes([181; 16]).to_string()),
+                reserved_tokens: 10,
+                bucket_keys: valid_call_buckets.clone(),
+                delivery_state: "sending".into(),
+                outcome: None,
+                usage_source: "unknown".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: Some(RequestId::from_bytes([182; 16]).to_string()),
+                created_at: 1_000,
+                settled_at: None,
             },
         ),
         (

@@ -282,12 +282,6 @@ pub(crate) fn validate_command_operation_ref(
         let _ = PrincipalId::parse(&row.actor).map_err(|_| invalid_state())?;
         let _ = CommandKey::parse(&row.command_key).map_err(|_| invalid_state())?;
         let result = reference.safe_result.ok_or_else(invalid_state)?;
-        let require_monotonic = || -> Result<(), PortError> {
-            if result_revision < row.expected {
-                return Err(invalid_state());
-            }
-            Ok(())
-        };
         let expected_event = |idx: usize| {
             command_revocation_event_id(
                 &row.owner,
@@ -333,11 +327,13 @@ pub(crate) fn validate_command_operation_ref(
                 }
             }
             "put-context-set" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let saved = closed_json::<
                     SavedResult<super::context_state::sets::SavedContextSetMeta>,
                 >(result)?;
-                if !saved.events.is_empty() {
+                if saved.value.revision == ControlRevision::ZERO || !saved.events.is_empty() {
                     return Err(invalid_state());
                 }
             }
@@ -371,7 +367,14 @@ pub(crate) fn validate_command_operation_ref(
                 }
             }
             "set-ability-mute" => {
-                require_monotonic()?;
+                let valid_rev = if row.expected == 0 {
+                    result_revision >= 1
+                } else {
+                    result_revision == next(row.expected)?
+                };
+                if row.owner != row.actor || !valid_rev {
+                    return Err(invalid_state());
+                }
                 let saved = closed_json::<SavedResult<SetAbilityMute>>(result)?;
                 if let AbilityIdentity::System { name } = &saved.value.ability
                     && !AbilityIdentity::validate_system_name(name)
@@ -385,10 +388,26 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
             }
-            "bind-oidc" | "link-oidc" => {
-                require_monotonic()?;
+            "bind-oidc" => {
                 let saved = closed_json::<SavedResult<OidcIdentity>>(result)?;
-                if !saved.events.is_empty() {
+                let valid_rev =
+                    result_revision == row.expected || result_revision == next(row.expected)?;
+                if saved.value.account.as_str() != row.owner
+                    || !valid_rev
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "link-oidc" => {
+                let saved = closed_json::<SavedResult<OidcIdentity>>(result)?;
+                let valid_rev =
+                    result_revision == row.expected || result_revision == next(row.expected)?;
+                if row.owner != row.actor
+                    || saved.value.account.as_str() != row.owner
+                    || !valid_rev
+                    || !saved.events.is_empty()
+                {
                     return Err(invalid_state());
                 }
             }
@@ -397,7 +416,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
-                if !saved.events.is_empty() {
+                if saved.value.revision != ControlRevision::ZERO || !saved.events.is_empty() {
                     return Err(invalid_state());
                 }
             }
@@ -406,7 +425,9 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
-                if saved.events.as_slice() != [expected_event(0)] {
+                if saved.value.revision == ControlRevision::ZERO
+                    || saved.events.as_slice() != [expected_event(0)]
+                {
                     return Err(invalid_state());
                 }
             }
@@ -415,7 +436,10 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
-                if !saved.events.is_empty() {
+                if saved.value.owner.as_str() != row.owner
+                    || saved.value.revision != ControlRevision::ZERO
+                    || !saved.events.is_empty()
+                {
                     return Err(invalid_state());
                 }
             }
@@ -424,7 +448,10 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
-                if saved.events.as_slice() != [expected_event(0)] {
+                if saved.value.owner.as_str() != row.owner
+                    || saved.value.revision == ControlRevision::ZERO
+                    || saved.events.as_slice() != [expected_event(0)]
+                {
                     return Err(invalid_state());
                 }
             }
@@ -496,8 +523,19 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
             }
-            "delete-context-set" | "set-favorite" | "unlink-oidc" => {
-                require_monotonic()?;
+            "delete-context-set" | "set-favorite" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                if !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            "unlink-oidc" => {
+                if result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let saved = closed_json::<SavedResult<()>>(result)?;
                 if !saved.events.is_empty() {
                     return Err(invalid_state());

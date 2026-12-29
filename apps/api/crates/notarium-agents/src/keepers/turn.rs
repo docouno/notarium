@@ -129,6 +129,13 @@ pub(super) async fn run_keeper_turn(
             notarium_control::service::provider::completion_input_estimate(&request)?;
         let (branch, request, compacts_through) = history.plan(request, budget.input_ceiling())?;
         let egress_delta = prompt::prompt_egress_delta(&request);
+        let inherited_egress = branch
+            .entries
+            .last()
+            .is_some_and(|entry| entry.run.as_ref() == Some(turn.run))
+            .then_some(branch.leaf_egress.as_ref())
+            .flatten();
+        BranchEgressScope::validate_merged(inherited_egress, egress_delta.as_ref())?;
         let compacting = compacts_through.is_some();
         let target_tokens = request.budget.max_output_tokens;
         let step_ctx = turn.context(&budget)?;

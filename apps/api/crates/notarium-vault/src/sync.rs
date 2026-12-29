@@ -1416,7 +1416,7 @@ impl<'a> Worker<'a> {
             *dirty = unsettled;
             return Ok(false);
         }
-        if !unsettled.is_empty() {
+        if !unsettled.is_empty() || !self.retry_paths.is_empty() {
             self.process_dirty(unsettled).await?;
             if self.watcher.loss() != loss || self.git_busy() {
                 return Ok(false);
@@ -7360,6 +7360,79 @@ mod tests {
 
         // Processing with NO new disk watcher events imports `manual.md` and
         // clears the stale NameCollision diagnostic.
+        worker.process_dirty(Dirty::default()).await.unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert!(worker.known.contains_key("manual.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seed_wakes_waiting_for_path_after_concurrent_empty_folder_rename() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let blocking_dir = FolderId::from_bytes([0xF6; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Simulate `reconcile_disk` parking `manual.md` in `waiting_for_path`
+        // against empty canonical folder `manual.md`.
+        worker.watcher.take();
+        fs::write(env.root.join("manual.md"), "# Seed Race Manual\n").unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.process_dirty(created).await.unwrap();
+        assert!(
+            worker
+                .waiting_for_path
+                .get("manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("manual.md"))),
+            "blocked manual.md import must park in waiting_for_path before seed()"
+        );
+
+        // Concurrent empty-folder rename happens BEFORE `seed()` snapshots
+        // `vault_head()`, so `seed()` advances the cursor directly to `cutoff`
+        // and `read_changes()` sees `cursor == head` with zero pages.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 251),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: blocking_dir,
+                        name: "guide".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(worker.seed().await.unwrap());
+        assert!(
+            worker.retry_paths.contains(Path::new("manual.md")),
+            "seed() advancing cursor past an empty-folder rename must wake waiting_for_path"
+        );
+
+        // Next dirty pass with NO new FS events imports `manual.md` cleanly.
         worker.process_dirty(Dirty::default()).await.unwrap();
         assert!(worker.journal.conflicts().is_empty());
         assert!(worker.known.contains_key("manual.md"));

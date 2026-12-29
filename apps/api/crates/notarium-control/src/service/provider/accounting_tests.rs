@@ -2,13 +2,21 @@ use super::*;
 use crate::{store::ControlStore, test_support::*};
 use std::sync::Arc;
 
+fn test_scope_id() -> String {
+    json(&notarium_core::model::HistoryScope {
+        space_id: SpaceId::from_bytes([1; 16]),
+        incarnation: HistoryIncarnation::from_bytes([1; 16]),
+    })
+    .unwrap()
+}
+
 fn row(id: u8, tokens: i64) -> ProviderCallLogRow {
     ProviderCallLogRow {
         call_id: RequestId::from_bytes([id; 16]).to_string(),
         owner_id: PrincipalId::from_bytes([id; 16]).to_string(),
         principal: PrincipalId::from_bytes([id; 16]).to_string(),
         run_id: None,
-        scope_id: "account".into(),
+        scope_id: test_scope_id(),
         intent_key: CommandKey::from_bytes([id; 16]).to_string(),
         request_hash: vec![id; 32],
         resource_id: ProviderResourceId::from_bytes([1; 16]).to_string(),
@@ -127,7 +135,7 @@ async fn accounting(pg: bool) {
         existing(
             tx.inner_mut(),
             &PrincipalId::from_bytes([1; 16]).to_string(),
-            "account",
+            &test_scope_id(),
             &CommandKey::from_bytes([1; 16]),
             &[2; 32]
         )

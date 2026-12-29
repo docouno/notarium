@@ -979,16 +979,16 @@ async fn cleanup_operational_tables(pg: bool) {
                 policy_epochs: "[2,1,1,null,[],null]".into(),
                 participating_spaces: "[]".into(),
                 model_id: None,
-                reserved_tokens: 10,
+                reserved_tokens: 0,
                 bucket_keys: serde_json::json!([
                     { "kind": "resource", "owner": call_res, "start": win_start, "end": win_end }
                 ])
                 .to_string(),
                 delivery_state: "settled".into(),
                 outcome: Some("completed".into()),
-                usage_source: "exact".into(),
-                input_tokens: Some(5),
-                output_tokens: Some(5),
+                usage_source: "unknown".into(),
+                input_tokens: None,
+                output_tokens: None,
                 diagnostic: None,
                 dispatch_owner: None,
                 created_at: old,

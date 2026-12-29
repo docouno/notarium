@@ -9778,7 +9778,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         &local,
         1,
         ProviderAttachmentTarget::Space(personal.scope().space_id.clone()),
-        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
     )
     .await;
     approve_disclosure(
@@ -9790,7 +9790,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
             owner: actor.clone(),
             space: personal.scope().space_id.clone(),
         },
-        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
     )
     .await;
 
@@ -10566,7 +10566,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
                     body: ChatInputBody::Text("Seeded branch".into()),
                     tool_calls: Vec::new(),
                     compacts_through: None,
-                    egress_delta: Some(full_disclosed_scope),
+                    egress_delta: Some(full_disclosed_scope.clone()),
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -10636,37 +10636,36 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
     let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel::<()>();
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        let mut stream = tokio::select! {
-            _ = &mut done_rx => return,
-            (stream, _body) = read_request(&listener) => stream,
-        };
-        model_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = subscribed_rx.await;
-        send_ollama(
-            &mut stream,
-            json!({
-                "role": "assistant",
-                "tool_calls": [{
-                    "function": {
-                        "index": 0,
-                        "name": "edit_note",
-                        "arguments": tool_payload,
-                    }
-                }]
-            }),
-            "tool_calls",
-        )
-        .await;
-        drop(stream);
-        // Keep the mock provider listening until the chat run reaches its terminal
-        // event so any forbidden second completion request is deterministically caught.
-        tokio::select! {
-            _ = &mut done_rx => {}
-            (mut second_stream, _) = read_request(&listener) => {
-                model_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut subscribed_rx = Some(subscribed_rx);
+        loop {
+            let mut stream = tokio::select! {
+                _ = &mut done_rx => return,
+                (stream, _body) = read_request(&listener) => stream,
+            };
+            let call_num = model_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if let Some(rx) = subscribed_rx.take() {
+                let _ = rx.await;
+            }
+            if call_num == 1 {
                 send_ollama(
-                    &mut second_stream,
-                    json!({ "role": "assistant", "content": "FORBIDDEN_SECOND_TURN" }),
+                    &mut stream,
+                    json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "function": {
+                                "index": 0,
+                                "name": "edit_note",
+                                "arguments": tool_payload,
+                            }
+                        }]
+                    }),
+                    "tool_calls",
+                )
+                .await;
+            } else {
+                send_ollama(
+                    &mut stream,
+                    json!({ "role": "assistant", "content": "Prompt positive control OK." }),
                     "stop",
                 )
                 .await;
@@ -10724,8 +10723,6 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
     })
     .await
     .expect("chat run subscription must terminate");
-    let _ = done_tx.send(());
-    server.await.unwrap();
     let calls = model_calls.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         calls, 1,
@@ -10754,6 +10751,343 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         "pg={pg}: live turn overflowing 1024 disclosed_notes must leave target note completely unchanged"
     );
 
+    // 4. Pre-completion cumulative prompt+branch egress check:
+    //    On a branch already at 1024 disclosed_notes, starting a turn whose
+    //    prompt attaches a 1025th Skill role note must fail BEFORE calling
+    //    `complete_step` (0 new HTTP requests, 0 new provider_call_log rows).
+    //    Positive controls: 1023 + new role and 1024 + already-disclosed role
+    //    both dispatch and finish cleanly.
+    let role_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "role",
+                "scope": { "kind": "space", "space": personal_rec.slug },
+                "name": "overflow-role-1025",
+                "description": "Role note 1025 for pre-completion egress cap check",
+                "instructions": "Respond concisely.",
+            }),
+        )
+        .await
+        .expect("create_ability role must succeed");
+    let role_ref_str = role_created.structured_content["ref"]
+        .as_str()
+        .expect("role ref string")
+        .to_owned();
+    let role_note_ref = match notarium_core::ports::AbilityIdentity::parse_mute_key(&role_ref_str)
+        .expect("valid ability ref")
+    {
+        notarium_core::ports::AbilityIdentity::Note { note } => note,
+        other => panic!("expected Note ability ref, got {other:?}"),
+    };
+
+    let mut scope_1023 = full_disclosed_scope.clone();
+    scope_1023.disclosed_notes.pop_last();
+    assert_eq!(
+        scope_1023.disclosed_notes.len(),
+        BranchEgressScope::MAX_DISCLOSED_NOTES - 1
+    );
+    let mut scope_1024_with_role = scope_1023.clone();
+    scope_1024_with_role.insert_disclosed_note(role_note_ref);
+    assert_eq!(
+        scope_1024_with_role.disclosed_notes.len(),
+        BranchEgressScope::MAX_DISCLOSED_NOTES
+    );
+
+    let count_provider_calls = || async {
+        use sqlx::Connection;
+        match &fixture.canonical_config.sql {
+            SqlBackendConfig::Postgres { connect, .. } => {
+                let mut conn = sqlx::PgConnection::connect_with(
+                    &notarium_canonical::build_pg_connect_options(connect),
+                )
+                .await
+                .unwrap();
+                let count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM v1_control.provider_call_log")
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                conn.close().await.unwrap();
+                count
+            }
+            SqlBackendConfig::Sqlite { data_root, .. } => {
+                let ctrl_url = format!("sqlite:{}", data_root.control().display());
+                let mut conn = sqlx::SqliteConnection::connect(&ctrl_url).await.unwrap();
+                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM provider_call_log")
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+                conn.close().await.unwrap();
+                count
+            }
+        }
+    };
+
+    let cases = [
+        (0x10u8, full_disclosed_scope, false, "1024 + new role"),
+        (0x11u8, scope_1023, true, "1023 + new role"),
+        (
+            0x12u8,
+            scope_1024_with_role,
+            true,
+            "1024 + already-disclosed role",
+        ),
+    ];
+    for (tag, seed_scope, expect_finish, label) in cases {
+        let thread =
+            ChatThreadId::from_bytes([0xEF, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fixture
+            .canonical
+            .create_chat(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEF, tag, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([tag; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: actor.clone(),
+                        project_folder: None,
+                        title: format!("Prompt Cap {label}"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let seed_run =
+            AgentRunId::from_bytes([0xEF, tag, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let seed_auth = human
+            .auth()
+            .for_agent_run(
+                seed_run.clone(),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        let seed_ctx = SpaceContext::new(seed_auth, personal.scope().clone(), budget()).unwrap();
+        fixture
+            .canonical
+            .claim_active_run(
+                seed_ctx.clone(),
+                notarium_core::ports::ClaimChatRun {
+                    thread: thread.clone(),
+                    run: seed_run.clone(),
+                    expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap();
+        let seeded = fixture
+            .canonical
+            .append_chat(
+                seed_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEF, tag, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([tag.wrapping_add(1); 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: thread.clone(),
+                        parent: notarium_core::ids::ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text("Seeded branch".into()),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: Some(seed_scope),
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        tainted: false,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(
+            fixture
+                .canonical
+                .finish_run_if_queue_empty(
+                    seed_ctx,
+                    ChatRunRequest {
+                        thread: thread.clone(),
+                        expected_run: seed_run,
+                    },
+                )
+                .await
+                .unwrap()
+                .outcome,
+            FinishChatRunOutcome::Cleared
+        );
+        let prompt_entry = fixture
+            .canonical
+            .append_chat(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEF, tag, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([tag.wrapping_add(2); 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: thread.clone(),
+                        parent: seeded.seq,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text("Say hello".into()),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        tainted: false,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+
+        let http_before = model_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let log_before = count_provider_calls().await;
+        let run_owner = fresh_human(&fixture).await;
+        let sub_owner = fresh_human(&fixture).await;
+        let _ = supervisor
+            .start(
+                run_owner,
+                StartChatRun {
+                    scope: personal.scope().clone(),
+                    thread: thread.clone(),
+                    expected_leaf: prompt_entry.seq,
+                    options: ChatRunOptions {
+                        provider: Some(local.resource.id.clone()),
+                        model: Some(local.model.clone()),
+                        role: Some(role_ref_str.clone()),
+                        ..ChatRunOptions::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let terminal = if let Some(mut sub) = supervisor
+            .subscribe(sub_owner, personal.scope().clone(), thread.clone(), None)
+            .await
+            .unwrap()
+        {
+            let mut found = None;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match sub.next().await {
+                        StreamRead::Delta(_) => {}
+                        StreamRead::Snapshot(cut) => {
+                            if let Some(term) = cut.terminal {
+                                found = Some(term);
+                                break;
+                            }
+                        }
+                        StreamRead::Closed => break,
+                    }
+                }
+            })
+            .await
+            .expect("prompt egress cap test subscription must terminate");
+            found
+        } else {
+            None
+        };
+        let http_after = model_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let log_after = count_provider_calls().await;
+        let branch_after = fixture
+            .canonical
+            .read_chat(
+                personal.clone(),
+                ChatRead {
+                    thread: thread.clone(),
+                    leaf: ThreadEntrySeq::ZERO,
+                    before: None,
+                    after: None,
+                    max_entries: PageLimit::new(16).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        if expect_finish {
+            assert!(
+                matches!(terminal, Some(RunTerminal::Finished) | None),
+                "pg={pg} [{label}]: expected Finished, got {terminal:?}"
+            );
+            assert!(
+                branch_after.thread.head > prompt_entry.seq,
+                "pg={pg} [{label}]: positive control must commit the model reply (head={:?}, prompt={:?})",
+                branch_after.thread.head,
+                prompt_entry.seq
+            );
+            assert_eq!(
+                http_after,
+                http_before + 1,
+                "pg={pg} [{label}]: positive control must dispatch exactly 1 provider HTTP request"
+            );
+            assert_eq!(
+                log_after,
+                log_before + 1,
+                "pg={pg} [{label}]: positive control must create exactly 1 provider_call_log row"
+            );
+        } else {
+            assert!(
+                matches!(
+                    terminal,
+                    Some(RunTerminal::Failed {
+                        code: RunFailure::BudgetExceeded
+                    }) | None
+                ),
+                "pg={pg} [{label}]: expected BudgetExceeded failure, got {terminal:?}"
+            );
+            assert_eq!(
+                branch_after.thread.head, prompt_entry.seq,
+                "pg={pg} [{label}]: overflowing turn must not append a model entry"
+            );
+            assert_eq!(
+                http_after, http_before,
+                "pg={pg} [{label}]: overflowing prompt+branch egress must send 0 provider HTTP requests"
+            );
+            assert_eq!(
+                log_after, log_before,
+                "pg={pg} [{label}]: overflowing prompt+branch egress must reserve 0 provider_call_log rows"
+            );
+        }
+    }
+
+    let _ = done_tx.send(());
+    server.await.unwrap();
     supervisor.shutdown();
     fixture.close().await;
 }

@@ -182,8 +182,15 @@ fn scope(kind: &str, id: &str, space: &str, owner: &str) -> Result<(), PortError
 pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
     match record {
         TargetRecord::OauthClients { redirect_uris, .. } => {
-            let _: Vec<String> = serde_json::from_str(redirect_uris)
+            let uris: Vec<String> = serde_json::from_str(redirect_uris)
                 .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            if !(1..=10).contains(&uris.len()) {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            for uri in &uris {
+                crate::service::oauth::validation::redirect(uri)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            }
         }
         TargetRecord::Pats {
             scope,

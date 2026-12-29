@@ -626,7 +626,19 @@ impl ProviderService {
 
             // Union scopes and disclosed notes across all distinct chat branch
             // anchors so each unique entry is policy-checked once under the
-            // Control write lock.
+            // Control write lock, and enforce cumulative branch egress caps
+            // including prompt-attached documents before reserving budget.
+            let mut merged_chat_scope = BranchEgressScope::default();
+            for scope in &chat_scopes {
+                merged_chat_scope.merge_from(scope);
+            }
+            for part in parts {
+                if !matches!(part, ProviderMessage::Chat(_)) {
+                    merged_chat_scope.record_provider_message(part);
+                }
+            }
+            BranchEgressScope::validate_merged(Some(&merged_chat_scope), None)?;
+
             let mut any_system_ability = false;
             let mut union_class_scopes = BTreeSet::new();
             let mut union_folder_scopes = BTreeSet::new();

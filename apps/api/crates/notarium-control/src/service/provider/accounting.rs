@@ -457,12 +457,15 @@ pub(crate) fn validate_stored_call_log(row: &ProviderCallLogRow) -> Result<(), P
     } else if parsed.usage != ProviderUsage::Unknown || parsed.diagnostic.is_some() {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    if row.scope_id != "account" {
+    let parsed_scope = if row.scope_id == "account" {
+        None
+    } else {
         let parsed: notarium_core::model::HistoryScope = parse_closed(&row.scope_id)?;
         if serde_json::to_string(&parsed).ok().as_deref() != Some(row.scope_id.as_str()) {
             return Err(invalid(ValidationReason::InvalidState));
         }
-    }
+        Some(parsed)
+    };
     let spaces: Vec<SpaceId> = parse_closed(&row.participating_spaces)?;
     if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
         return Err(invalid(ValidationReason::InvalidState));
@@ -483,6 +486,27 @@ pub(crate) fn validate_stored_call_log(row: &ProviderCallLogRow) -> Result<(), P
         || classes.contains(&notarium_core::classes::DocClass::EncryptedNote)
     {
         return Err(invalid(ValidationReason::InvalidState));
+    }
+    match &parsed_scope {
+        None => {
+            // `scope_id == "account"` is reserved strictly for provider
+            // connection checks, which carry no run, model, token reservation,
+            // participating Spaces, disclosed classes, or project scope.
+            if row.run_id.is_some()
+                || row.model_id.is_some()
+                || row.reserved_tokens != 0
+                || !spaces.is_empty()
+                || !classes.is_empty()
+                || project_only.is_some()
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
+        Some(scope) => {
+            if row.model_id.is_none() || spaces.is_empty() || !spaces.contains(&scope.space_id) {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
     }
     let epochs_cred = match &cred {
         Some((cred_id, cred_consent, cred_runtime)) => {
