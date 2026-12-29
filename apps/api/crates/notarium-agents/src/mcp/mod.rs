@@ -2546,7 +2546,11 @@ impl<'a> ToolCallContext<'a> {
         else {
             return Ok(None);
         };
-        let entry = validate_mcp_journal_json(self.tool.name(), &hit.safe_result)?;
+        let entry = validate_mcp_journal_for_owner(
+            self.auth.principal().as_str(),
+            self.tool.name(),
+            &hit.safe_result,
+        )?;
         T::from_entry(entry).map(Some)
     }
 
@@ -2602,7 +2606,11 @@ impl<'a> ToolCallContext<'a> {
                 plans.push(dedup_key);
             }
         }
-        let entry = validate_mcp_journal_json(self.tool.name(), &hit.safe_result)?;
+        let entry = validate_mcp_journal_for_owner(
+            self.auth.principal().as_str(),
+            self.tool.name(),
+            &hit.safe_result,
+        )?;
         let parsed = T::from_entry(entry)?;
         Ok((parsed, hit.replayed))
     }

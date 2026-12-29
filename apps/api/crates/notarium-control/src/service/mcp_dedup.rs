@@ -201,7 +201,8 @@ impl ControlService {
         {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
-        notarium_core::ports::mcp_journal::validate_mcp_journal_json(
+        notarium_core::ports::mcp_journal::validate_mcp_journal_for_owner(
+            ctx.auth().principal().as_str(),
             &record.key.operation,
             &record.safe_result,
         )?;

@@ -147,6 +147,17 @@ impl Worker<'_> {
                         }
                     }
                 }
+                // An empty canonical folder whose name collided with a waiting
+                // local file (e.g. folder `manual.md` blocking file `manual.md`)
+                // yields zero child notes; release parked path waiters once on
+                // any physical folder change so blocked imports retry promptly.
+                if !self.waiting_for_path.is_empty() {
+                    let keys: Vec<String> = self.waiting_for_path.keys().cloned().collect();
+                    for key in keys {
+                        let notes = self.release_waiters(&key);
+                        self.deferred.extend(notes);
+                    }
+                }
             }
             self.advance(page.safe_ack_end).await?;
             if page.complete {

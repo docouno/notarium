@@ -461,6 +461,40 @@ fn validate_ability_ref(reference: &AbilityRef) -> Result<(), PortError> {
     reference.validate_structure().map_err(Into::into)
 }
 
+fn validate_resolved_skills(
+    skills: &[AbilityIdentity],
+    self_identity: &AbilityIdentity,
+) -> Result<(), PortError> {
+    if skills.len() > crate::ports::control::MAX_ATTACHED_SKILLS {
+        return Err(invalid_state());
+    }
+    for (idx, skill) in skills.iter().enumerate() {
+        validate_ability_identity(skill)?;
+        if skill == self_identity || skills[..idx].iter().any(|other| other == skill) {
+            return Err(invalid_state());
+        }
+    }
+    Ok(())
+}
+
+/// Validate one persisted `control.mcp_dedup.safe_result` JSON string against
+/// the closed-world v1 journal contract, its owning `operation` name, and the
+/// `control.mcp_dedup.owner` principal string.
+pub fn validate_mcp_journal_for_owner(
+    row_owner: &str,
+    operation: &str,
+    raw: &str,
+) -> Result<McpJournalEntry, PortError> {
+    let entry = validate_mcp_journal_json(operation, raw)?;
+    if let McpJournalEntry::MemoryRoute(plan) = &entry
+        && let MemoryTarget::User { owner } = &plan.target
+        && owner.as_str() != row_owner
+    {
+        return Err(invalid_state());
+    }
+    Ok(entry)
+}
+
 /// Validate one persisted `control.mcp_dedup.safe_result` JSON string against
 /// the closed-world v1 journal contract and its owning `operation` name.
 pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJournalEntry, PortError> {
@@ -543,14 +577,35 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
             _ => false,
         },
         McpJournalEntry::ViewSchema(_) => operation == "edit_note",
-        McpJournalEntry::DirectNoteRoute(plan) => matches!(
-            (operation, &plan.proof),
+        McpJournalEntry::DirectNoteRoute(plan) => match (operation, &plan.proof) {
             ("edit_note", DirectProofPlan::Edit(_))
-                | ("rename_note", DirectProofPlan::Rename { .. })
-                | ("move_note", DirectProofPlan::Move { .. })
-                | ("delete_note", DirectProofPlan::None)
-        ),
-        McpJournalEntry::LinkPlan(_) => matches!(operation, "link" | "link_many"),
+            | ("rename_note", DirectProofPlan::Rename { .. })
+            | ("delete_note", DirectProofPlan::None) => true,
+            (
+                "move_note",
+                DirectProofPlan::Move {
+                    base,
+                    stripped_segments,
+                    ..
+                },
+            ) => base.is_some() || *stripped_segments == 0,
+            _ => false,
+        },
+        McpJournalEntry::LinkPlan(plan) => {
+            if let JournaledLinkTarget::Stable {
+                alias_revision,
+                alias_title_digest,
+                ..
+            } = &plan.target
+                && alias_revision.is_some() != alias_title_digest.is_some()
+            {
+                return Err(invalid_state());
+            }
+            matches!(
+                (operation, &plan.expected_revision),
+                ("link", Some(_)) | ("link_many", _)
+            )
+        }
         McpJournalEntry::CreateProject(plan) => {
             matches!(operation, "create_note" | "create_notes")
                 && plan.reference.space_id == plan.scope.space_id
@@ -559,12 +614,27 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
             matches!(operation, "create_note" | "create_notes")
         }
         McpJournalEntry::CreateLinkBindings(_) => operation == "create_notes",
-        McpJournalEntry::FolderRoute(plan) => matches!(
-            (operation, &plan.operation),
-            ("move_folder", FolderOperationPlan::Move { .. })
-                | ("rename_folder", FolderOperationPlan::Rename)
-                | ("rename_project", FolderOperationPlan::RenameProject)
-        ),
+        McpJournalEntry::FolderRoute(plan) => {
+            if (plan.is_project && !plan.contains_project)
+                || (plan.addressed_project.is_some()
+                    && plan.planned_project != plan.addressed_project)
+            {
+                return Err(invalid_state());
+            }
+            if matches!(plan.operation, FolderOperationPlan::RenameProject)
+                && (!plan.is_project
+                    || !plan.contains_project
+                    || plan.addressed_project.as_ref() != Some(&plan.folder))
+            {
+                return Err(invalid_state());
+            }
+            matches!(
+                (operation, &plan.operation),
+                ("move_folder", FolderOperationPlan::Move { .. })
+                    | ("rename_folder", FolderOperationPlan::Rename)
+                    | ("rename_project", FolderOperationPlan::RenameProject)
+            )
+        }
         McpJournalEntry::CreateAbility(plan) => {
             let note_identity = AbilityIdentity::Note {
                 note: NoteRef {
@@ -573,9 +643,27 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
                 },
             };
             validate_ability_identity_scope(&note_identity, &plan.scope)?;
-            for skill in &plan.resolved_skills {
-                validate_ability_identity(skill)?;
+            let dest_matches = match (&plan.scope, &plan.destination) {
+                (
+                    AbilityScope::Project(folder),
+                    NoteDestination::EnsureSuffix {
+                        base: Some(base_id),
+                        suffix,
+                    },
+                ) => {
+                    base_id == &folder.folder_id
+                        && matches!(suffix.as_str(), ".abilities" | ".project-abilities")
+                }
+                (
+                    AbilityScope::Space(_) | AbilityScope::Instance,
+                    NoteDestination::EnsureSuffix { base: None, suffix },
+                ) => suffix == ".abilities",
+                _ => false,
+            };
+            if !dest_matches {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
             }
+            validate_resolved_skills(&plan.resolved_skills, &note_identity)?;
             operation == "create_ability"
         }
         McpJournalEntry::MuteAbility(plan) => {
@@ -606,9 +694,10 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
             }
             validate_ability_identity_scope(&plan.identity, &plan.version.scope)?;
             if let Some(skills) = &plan.resolved_skills {
-                for skill in skills {
-                    validate_ability_identity(skill)?;
+                if plan.kind == AbilityKind::Skill && !skills.is_empty() {
+                    return Err(invalid_state());
                 }
+                validate_resolved_skills(skills, &plan.identity)?;
             }
             operation == "edit_ability"
         }
@@ -849,15 +938,16 @@ mod tests {
         }
 
         let folder_json = |operation: FolderOperationPlan| {
+            let is_rename_proj = matches!(operation, FolderOperationPlan::RenameProject);
             serde_json::to_string(&McpJournalEntry::FolderRoute(FolderRoutePlan {
                 scope: scope(1),
                 folder: fld(1),
                 revision: rev(1),
                 mutation_class: DocClass::UserDoc,
-                is_project: false,
-                contains_project: false,
-                addressed_project: None,
-                planned_project: None,
+                is_project: is_rename_proj,
+                contains_project: is_rename_proj,
+                addressed_project: is_rename_proj.then(|| fld(1)),
+                planned_project: is_rename_proj.then(|| fld(1)),
                 space_metadata_probed: false,
                 operation,
                 ancestor_revisions: Vec::new(),
@@ -873,6 +963,110 @@ mod tests {
         assert!(validate_mcp_journal_json("rename_folder", &f_move).is_err());
         assert!(validate_mcp_journal_json("rename_project", &f_rename_proj).is_ok());
         assert!(validate_mcp_journal_json("rename_project", &f_rename).is_err());
+
+        // Contradictory FolderRoute, DirectNoteRoute::Move, LinkPlan, and MemoryRoute owner cases.
+        let bad_folder_planned =
+            serde_json::to_string(&McpJournalEntry::FolderRoute(FolderRoutePlan {
+                scope: scope(1),
+                folder: fld(1),
+                revision: rev(1),
+                mutation_class: DocClass::UserDoc,
+                is_project: false,
+                contains_project: false,
+                addressed_project: Some(fld(2)),
+                planned_project: Some(fld(3)),
+                space_metadata_probed: false,
+                operation: FolderOperationPlan::Rename,
+                ancestor_revisions: Vec::new(),
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("rename_folder", &bad_folder_planned).is_err());
+        let bad_rename_proj =
+            serde_json::to_string(&McpJournalEntry::FolderRoute(FolderRoutePlan {
+                scope: scope(1),
+                folder: fld(1),
+                revision: rev(1),
+                mutation_class: DocClass::UserDoc,
+                is_project: false,
+                contains_project: false,
+                addressed_project: None,
+                planned_project: None,
+                space_metadata_probed: false,
+                operation: FolderOperationPlan::RenameProject,
+                ancestor_revisions: Vec::new(),
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("rename_project", &bad_rename_proj).is_err());
+
+        let bad_move_stripped =
+            serde_json::to_string(&McpJournalEntry::DirectNoteRoute(DirectNoteRoutePlan {
+                route: NoteRoutePlan {
+                    scope: scope(1),
+                    note: nt(1),
+                    revision: rev(1),
+                    class: DocClass::UserDoc,
+                    project: None,
+                },
+                proof: DirectProofPlan::Move {
+                    slug_digest: ContentDigest::from_bytes([4; 32]),
+                    base: None,
+                    stripped_segments: 1,
+                    space_metadata_probed: false,
+                },
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("move_note", &bad_move_stripped).is_err());
+
+        let link_no_rev = serde_json::to_string(&McpJournalEntry::LinkPlan(JournaledLinkPlan {
+            scope: scope(1),
+            source: nt(1),
+            source_class: DocClass::UserDoc,
+            source_project: None,
+            expected_revision: None,
+            target: JournaledLinkTarget::Authored {
+                name_digest: ContentDigest::from_bytes([6; 32]),
+            },
+        }))
+        .unwrap();
+        assert!(validate_mcp_journal_json("link", &link_no_rev).is_err());
+        assert!(validate_mcp_journal_json("link_many", &link_no_rev).is_ok());
+
+        let link_half_alias =
+            serde_json::to_string(&McpJournalEntry::LinkPlan(JournaledLinkPlan {
+                scope: scope(1),
+                source: nt(1),
+                source_class: DocClass::UserDoc,
+                source_project: None,
+                expected_revision: Some(rev(1)),
+                target: JournaledLinkTarget::Stable {
+                    note: nt(2),
+                    project: None,
+                    class: DocClass::UserDoc,
+                    alias_revision: Some(rev(2)),
+                    alias_title_digest: None,
+                },
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("link", &link_half_alias).is_err());
+        assert!(validate_mcp_journal_json("link_many", &link_half_alias).is_err());
+
+        let owner_a = PrincipalId::from_bytes([1; 16]);
+        let owner_b = PrincipalId::from_bytes([2; 16]);
+        let user_mem = serde_json::to_string(&McpJournalEntry::MemoryRoute(MemoryRoutePlan {
+            scope: scope(1),
+            target: MemoryTarget::User {
+                owner: owner_a.clone(),
+            },
+        }))
+        .unwrap();
+        assert!(
+            validate_mcp_journal_for_owner(owner_a.as_str(), "remember_about_user", &user_mem)
+                .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_for_owner(owner_b.as_str(), "remember_about_user", &user_mem)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1258,7 +1452,7 @@ mod tests {
                 "use_role",
                 &bind_json(
                     true,
-                    proj_a2_role,
+                    proj_a2_role.clone(),
                     Some(proj_a1.clone()),
                     false,
                     ExpectedEpisodeProject::Any,
@@ -1297,7 +1491,7 @@ mod tests {
                 "use_role",
                 &bind_json(
                     false,
-                    proj_a1_role,
+                    proj_a1_role.clone(),
                     None,
                     false,
                     ExpectedEpisodeProject::Unscoped,
@@ -1340,7 +1534,7 @@ mod tests {
                     same_space_role.clone(),
                     None,
                     true,
-                    ExpectedEpisodeProject::Project(proj_a1),
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
                 ),
             )
             .is_err()
@@ -1363,7 +1557,7 @@ mod tests {
                 "use_role",
                 &bind_json(
                     false,
-                    same_space_role,
+                    same_space_role.clone(),
                     None,
                     false,
                     ExpectedEpisodeProject::Unavailable,
@@ -1414,6 +1608,167 @@ mod tests {
             }))
             .unwrap();
         assert!(validate_mcp_journal_json("delete_ability", &bad_delete).is_err());
+
+        // Extra episode matrix cases: explicit project vs conflicting expected hint,
+        // inherited Project(P) matching/mismatching roles, and clear_project_hint + Any.
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    Some(proj_a1.clone()),
+                    Some(same_space_role.clone()),
+                    ExpectedEpisodeProject::Project(proj_a2.clone()),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(proj_a1_role.clone()),
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "start_session",
+                &start_json(
+                    None,
+                    Some(proj_a2_role.clone()),
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    proj_a1_role.clone(),
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    proj_a2_role.clone(),
+                    None,
+                    false,
+                    ExpectedEpisodeProject::Project(proj_a1.clone()),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "use_role",
+                &bind_json(
+                    false,
+                    same_space_role.clone(),
+                    None,
+                    true,
+                    ExpectedEpisodeProject::Any,
+                ),
+            )
+            .is_err()
+        );
+
+        let bad_create_proj_dest =
+            serde_json::to_string(&McpJournalEntry::CreateAbility(CreateAbilityPlan {
+                history: scope(1),
+                scope: AbilityScope::Project(proj_a1.clone()),
+                destination: NoteDestination::EnsureSuffix {
+                    base: Some(fld(2)),
+                    suffix: ".abilities".into(),
+                },
+                note_id: nt(1),
+                resolved_skills: Vec::new(),
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("create_ability", &bad_create_proj_dest).is_err());
+
+        let bad_create_space_suffix =
+            serde_json::to_string(&McpJournalEntry::CreateAbility(CreateAbilityPlan {
+                history: scope(1),
+                scope: AbilityScope::Space(sp(1)),
+                destination: NoteDestination::EnsureSuffix {
+                    base: None,
+                    suffix: ".project-abilities".into(),
+                },
+                note_id: nt(1),
+                resolved_skills: Vec::new(),
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("create_ability", &bad_create_space_suffix).is_err());
+
+        let ok_create_root_proj =
+            serde_json::to_string(&McpJournalEntry::CreateAbility(CreateAbilityPlan {
+                history: scope(1),
+                scope: AbilityScope::Project(proj_a1.clone()),
+                destination: NoteDestination::EnsureSuffix {
+                    base: Some(proj_a1.folder_id.clone()),
+                    suffix: ".project-abilities".into(),
+                },
+                note_id: nt(1),
+                resolved_skills: vec![AbilityIdentity::System {
+                    name: "helper".into(),
+                }],
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("create_ability", &ok_create_root_proj).is_ok());
+
+        let bad_create_self_skill =
+            serde_json::to_string(&McpJournalEntry::CreateAbility(CreateAbilityPlan {
+                history: scope(1),
+                scope: AbilityScope::Space(sp(1)),
+                destination: NoteDestination::EnsureSuffix {
+                    base: None,
+                    suffix: ".abilities".into(),
+                },
+                note_id: nt(1),
+                resolved_skills: vec![AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: sp(1),
+                        note_id: nt(1),
+                    },
+                }],
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("create_ability", &bad_create_self_skill).is_err());
+
+        let bad_edit_skill_with_skills =
+            serde_json::to_string(&McpJournalEntry::EditAbility(EditAbilityPlan {
+                identity: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: sp(1),
+                        note_id: nt(1),
+                    },
+                },
+                history: scope(1),
+                kind: AbilityKind::Skill,
+                version: AbilityVersion {
+                    scope: AbilityScope::Space(sp(1)),
+                    revision: rev(1),
+                },
+                resolved_skills: Some(vec![AbilityIdentity::System {
+                    name: "helper".into(),
+                }]),
+                rename_file: false,
+                plan_digest: ContentDigest::from_bytes([5; 32]),
+            }))
+            .unwrap();
+        assert!(validate_mcp_journal_json("edit_ability", &bad_edit_skill_with_skills).is_err());
 
         let bad_create =
             serde_json::to_string(&McpJournalEntry::CreateAbility(CreateAbilityPlan {

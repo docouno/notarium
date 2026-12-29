@@ -7285,4 +7285,85 @@ mod tests {
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_canonical_folder_rename_releases_waiting_for_path() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let blocking_dir = FolderId::from_bytes([0xF5; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Local file `manual.md` hits PathConflict against empty canonical folder
+        // `manual.md` and parks in `waiting_for_path["manual.md"]`.
+        worker.watcher.take();
+        fs::write(env.root.join("manual.md"), "# Manual\n").unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.process_dirty(created).await.unwrap();
+        assert!(
+            worker
+                .waiting_for_path
+                .get("manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("manual.md"))),
+            "blocked manual.md import must park in waiting_for_path"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("manual.md")
+                .map(|c| c.reason),
+            Some(ConflictReason::NameCollision)
+        );
+
+        // Renaming the empty canonical folder `manual.md` -> `guide` emits a
+        // folder change with `physical_path_changed` and zero child notes.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 250),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: blocking_dir,
+                        name: "guide".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(worker.read_changes().await.unwrap());
+        assert!(
+            worker.retry_paths.contains(Path::new("manual.md")),
+            "physical_path_changed on empty folder must wake parked waiting_for_path arrivals"
+        );
+
+        // Processing with NO new disk watcher events imports `manual.md` and
+        // clears the stale NameCollision diagnostic.
+        worker.process_dirty(Dirty::default()).await.unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert!(worker.known.contains_key("manual.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
 }

@@ -758,6 +758,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             validate_stored_calendar(cron_expr, timezone, *next_slot_utc_ms)?;
         }
         TargetRecord::McpDedup {
+            owner,
             actor,
             request_key,
             request_hash,
@@ -792,7 +793,11 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 ("shared" | "committed", None) => {}
                 _ => return Err(invalid(ValidationReason::InvalidState)),
             }
-            notarium_core::ports::mcp_journal::validate_mcp_journal_json(operation, safe_result)?;
+            notarium_core::ports::mcp_journal::validate_mcp_journal_for_owner(
+                owner,
+                operation,
+                safe_result,
+            )?;
         }
         TargetRecord::AgentScheduleRuns {
             slot_utc_ms,

@@ -3406,12 +3406,7 @@ pub(super) async fn render_session_role(
         return Ok(None);
     };
     let project_ref = episode.project_hint.as_ref();
-    let in_scope = match &role.scope {
-        AbilityScope::System | AbilityScope::Instance => true,
-        AbilityScope::Space(owner_space) => project_ref.is_none_or(|p| &p.space_id == owner_space),
-        AbilityScope::Project(owner_project) => project_ref == Some(owner_project),
-    };
-    if !in_scope {
+    if !role.scope.matches_episode_project(project_ref) {
         return Ok(None);
     }
     let plan = RoleBindPlan {

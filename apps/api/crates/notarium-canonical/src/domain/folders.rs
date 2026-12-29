@@ -729,7 +729,10 @@ fn rename_project(row: &mut FolderHeadRow, request: RenameProject) -> Result<(),
     }
     if let Some(slug) = request.project_slug {
         let key = project_slug_key(&slug)?;
-        if !row.is_root && row.project_slug_fold.as_ref() == Some(&row.slug_fold) {
+        if !row.is_root
+            && row.project_slug_fold.as_ref() == Some(&row.slug_fold)
+            && row.project_slug.as_deref() != Some(slug.as_str())
+        {
             row.slug_fold = normalize_slug_key(&slug)?;
             row.slug = slug.clone();
         }

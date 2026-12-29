@@ -1652,6 +1652,93 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
             .unwrap_err(),
         PortError::Domain(DomainError::ResourceNotFound)
     );
+
+    // Repeating the current logical project slug on a non-root folder whose
+    // physical leaf differs only by spelling (`Docs` vs `docs`) must remain a
+    // receipt-only no-op without rewriting the physical folder leaf.
+    let mixed_docs = create(142, Some(&origin), "Docs", false).await;
+    let mixed_rev = get(store, ctx, &mixed_docs).await.revision;
+    let marked = store
+        .mark_project(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                mixed_rev,
+                MarkProject {
+                    folder: mixed_docs.clone(),
+                    project_slug: "docs".into(),
+                    display_name: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let seq_before_same_slug = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let same_slug_cmd = next_mutation_rev(
+        scope,
+        owner,
+        marked.value.revision.clone(),
+        RenameProject {
+            folder: mixed_docs.clone(),
+            project_slug: Some("docs".into()),
+            display_name: None,
+        },
+    );
+    let same_slug_res = store
+        .rename_project(ctx.clone(), same_slug_cmd.clone())
+        .await
+        .unwrap();
+    assert!(same_slug_res.is_unchanged());
+    assert!(!same_slug_res.replayed());
+    assert!(same_slug_res.receipt().is_none());
+    assert_eq!(same_slug_res.value().revision, marked.value.revision);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        seq_before_same_slug
+    );
+    assert_eq!(
+        get(store, ctx, &mixed_docs).await.path,
+        "collision-tests/origin/Docs",
+        "repeating current logical project slug must preserve physical leaf spelling"
+    );
+
+    let changed_slug_res = store
+        .rename_project(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                marked.value.revision.clone(),
+                RenameProject {
+                    folder: mixed_docs.clone(),
+                    project_slug: Some("docs-v2".into()),
+                    display_name: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!changed_slug_res.is_unchanged());
+    assert_eq!(
+        get(store, ctx, &mixed_docs).await.path,
+        "collision-tests/origin/docs-v2",
+        "changing logical project slug when leaf matched must physically rename folder"
+    );
+    // Replaying the earlier unchanged rename_project after a subsequent rename
+    // still returns the original unchanged outcome with 0 new SpaceSeq.
+    let seq_after_slug_change = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let same_slug_replay = store
+        .rename_project(ctx.clone(), same_slug_cmd)
+        .await
+        .unwrap();
+    assert!(same_slug_replay.is_unchanged());
+    assert!(same_slug_replay.replayed());
+    assert!(same_slug_replay.value().contains_project);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        seq_after_slug_change
+    );
 }
 
 async fn portable_physical_namespace(store: &CanonicalStore, ctx: &SpaceContext) {

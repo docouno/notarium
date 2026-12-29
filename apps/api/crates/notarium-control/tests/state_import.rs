@@ -854,6 +854,135 @@ async fn state_import(pg: bool) {
         "events": [],
     })
     .to_string();
+    let bad_create_ability_dest_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::CreateAbility(
+            notarium_core::ports::CreateAbilityPlan {
+                history: notarium_core::model::HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                },
+                scope: notarium_core::ports::AbilityScope::Project(project.clone()),
+                destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                    base: Some(other_proj.folder_id.clone()),
+                    suffix: ".abilities".into(),
+                },
+                note_id: notarium_core::ids::NoteId::from_bytes([170; 16]),
+                resolved_skills: Vec::new(),
+            },
+        ))
+        .unwrap();
+    let bad_move_stripped_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::DirectNoteRoute(
+            notarium_core::ports::DirectNoteRoutePlan {
+                route: notarium_core::ports::NoteRoutePlan {
+                    scope: notarium_core::model::HistoryScope {
+                        space_id: space.clone(),
+                        incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                    },
+                    note: notarium_core::ids::NoteId::from_bytes([171; 16]),
+                    revision: notarium_core::ids::RevisionId::from_bytes([171; 16]),
+                    class: notarium_core::classes::DocClass::UserDoc,
+                    project: None,
+                },
+                proof: notarium_core::ports::DirectProofPlan::Move {
+                    slug_digest: notarium_core::ids::ContentDigest::from_bytes([4; 32]),
+                    base: None,
+                    stripped_segments: 1,
+                    space_metadata_probed: false,
+                },
+            },
+        ))
+        .unwrap();
+    let link_no_rev_json = serde_json::to_string(&notarium_core::ports::McpJournalEntry::LinkPlan(
+        notarium_core::ports::JournaledLinkPlan {
+            scope: notarium_core::model::HistoryScope {
+                space_id: space.clone(),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+            },
+            source: notarium_core::ids::NoteId::from_bytes([172; 16]),
+            source_class: notarium_core::classes::DocClass::UserDoc,
+            source_project: None,
+            expected_revision: None,
+            target: notarium_core::ports::JournaledLinkTarget::Authored {
+                name_digest: notarium_core::ids::ContentDigest::from_bytes([6; 32]),
+            },
+        },
+    ))
+    .unwrap();
+    let bad_link_half_alias_json = serde_json::to_string(
+        &notarium_core::ports::McpJournalEntry::LinkPlan(notarium_core::ports::JournaledLinkPlan {
+            scope: notarium_core::model::HistoryScope {
+                space_id: space.clone(),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+            },
+            source: notarium_core::ids::NoteId::from_bytes([173; 16]),
+            source_class: notarium_core::classes::DocClass::UserDoc,
+            source_project: None,
+            expected_revision: Some(notarium_core::ids::RevisionId::from_bytes([173; 16])),
+            target: notarium_core::ports::JournaledLinkTarget::Stable {
+                note: notarium_core::ids::NoteId::from_bytes([174; 16]),
+                project: None,
+                class: notarium_core::classes::DocClass::UserDoc,
+                alias_revision: Some(notarium_core::ids::RevisionId::from_bytes([174; 16])),
+                alias_title_digest: None,
+            },
+        }),
+    )
+    .unwrap();
+    let bad_user_memory_owner_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::MemoryRoute(
+            notarium_core::ports::MemoryRoutePlan {
+                scope: notarium_core::model::HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                },
+                target: notarium_core::ports::MemoryTarget::User {
+                    owner: PrincipalId::from_bytes([0xee; 16]),
+                },
+            },
+        ))
+        .unwrap();
+    let bad_folder_route_planned_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::FolderRoute(
+            notarium_core::ports::FolderRoutePlan {
+                scope: notarium_core::model::HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                },
+                folder: project.folder_id.clone(),
+                revision: notarium_core::ids::RevisionId::from_bytes([175; 16]),
+                mutation_class: notarium_core::classes::DocClass::UserDoc,
+                is_project: false,
+                contains_project: false,
+                addressed_project: Some(project.folder_id.clone()),
+                planned_project: Some(other_proj.folder_id.clone()),
+                space_metadata_probed: false,
+                operation: notarium_core::ports::FolderOperationPlan::Rename,
+                ancestor_revisions: Vec::new(),
+            },
+        ))
+        .unwrap();
+    let bad_edit_skill_skills_json =
+        serde_json::to_string(&notarium_core::ports::McpJournalEntry::EditAbility(
+            notarium_core::ports::EditAbilityPlan {
+                identity: same_space_valid_role.identity.clone(),
+                history: notarium_core::model::HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                },
+                kind: notarium_core::classes::AbilityKind::Skill,
+                version: notarium_core::ports::AbilityVersion {
+                    scope: notarium_core::ports::AbilityScope::Space(space.clone()),
+                    revision: notarium_core::ids::RevisionId::from_bytes([176; 16]),
+                },
+                resolved_skills: Some(vec![notarium_core::ports::AbilityIdentity::System {
+                    name: "helper".into(),
+                }]),
+                rename_file: false,
+                plan_digest: notarium_core::ids::ContentDigest::from_bytes([7; 32]),
+            },
+        ))
+        .unwrap();
 
     // Positive boundary control: exactly 4,096 unique native v1 SpaceIds in
     // `selected_spaces`, valid typed `McpDedup` plans (including `plan`-first
@@ -919,6 +1048,18 @@ async fn state_import(pg: bool) {
                     request_hash: vec![1; 32],
                     operation: "use_role".into(),
                     safe_result: valid_bind_instance_json,
+                    effect: "write".into(),
+                    expires_at: 100,
+                    state: "committed".into(),
+                    owner_call: None,
+                },
+                TargetRecord::McpDedup {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    request_key: CommandKey::from_bytes([145; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    operation: "link_many".into(),
+                    safe_result: link_no_rev_json.clone(),
                     effect: "write".into(),
                     expires_at: 100,
                     state: "committed".into(),
@@ -1643,6 +1784,111 @@ async fn state_import(pg: bool) {
                 safe_result: Some(bad_mute_system_name_receipt_json),
                 operation_id: None,
                 expires_at: 100,
+            },
+        ),
+        (
+            "CreateAbility destination base mismatch vs Project scope in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([163; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "create_ability".into(),
+                safe_result: bad_create_ability_dest_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "DirectNoteRoute move_note with base=None and stripped_segments=1 in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([164; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "move_note".into(),
+                safe_result: bad_move_stripped_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "LinkPlan link with expected_revision=None in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([165; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "link".into(),
+                safe_result: link_no_rev_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "LinkPlan Stable half-populated alias witness in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([166; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "link_many".into(),
+                safe_result: bad_link_half_alias_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "MemoryRoute remember_about_user owner mismatch vs McpDedup.owner",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([167; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "remember_about_user".into(),
+                safe_result: bad_user_memory_owner_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "FolderRoute contradictory addressed_project vs planned_project in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([168; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "rename_folder".into(),
+                safe_result: bad_folder_route_planned_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "EditAbility Skill with non-empty resolved_skills in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([169; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "edit_ability".into(),
+                safe_result: bad_edit_skill_skills_json,
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
             },
         ),
         (
