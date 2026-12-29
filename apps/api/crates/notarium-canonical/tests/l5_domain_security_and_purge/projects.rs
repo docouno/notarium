@@ -1060,8 +1060,8 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                             folder_page: false,
                             note: probe_note,
                             destination: notarium_core::ports::NoteDestination::EnsureSuffix {
-                                base: Some(destination.clone()),
-                                suffix: String::new(),
+                                base: Some(project.clone()),
+                                suffix: "destination".into(),
                             },
                             slug: slug.into(),
                             class: DocClass::UserDoc,
@@ -1074,7 +1074,7 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
             assert_eq!(
                 err_ensure,
                 PortError::Domain(DomainError::ResourceNotFound),
-                "pinned EnsureSuffix create must return ResourceNotFound for slug={slug}"
+                "pinned non-empty EnsureSuffix create must return ResourceNotFound for slug={slug}"
             );
         }
 
@@ -1102,8 +1102,8 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
             PortError::Domain(DomainError::PathConflict { .. })
         ));
 
-        // 2. Existing vs EnsureSuffix order parity: visible existing NoteId
-        //    takes precedence over colliding visible sibling slug in BOTH modes.
+        // 2. Existing vs non-empty EnsureSuffix order parity: visible existing
+        //    NoteId takes precedence over colliding visible sibling slug in BOTH modes.
         let err_existing_id = store
             .create_note(
                 pin.clone(),
@@ -1139,8 +1139,8 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                         folder_page: false,
                         note: visible_existing.note.clone(),
                         destination: notarium_core::ports::NoteDestination::EnsureSuffix {
-                            base: Some(destination.clone()),
-                            suffix: String::new(),
+                            base: Some(project.clone()),
+                            suffix: "destination".into(),
                         },
                         slug: "visible-sibling-220".into(),
                         class: DocClass::UserDoc,
@@ -1155,8 +1155,310 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                 err_ensure_id,
                 PortError::Domain(DomainError::RevisionConflict { .. })
             ),
-            "EnsureSuffix create with visible occupied NoteId must return RevisionConflict: {err_ensure_id:?}"
+            "non-empty EnsureSuffix create with visible occupied NoteId must return RevisionConflict: {err_ensure_id:?}"
         );
+
+        // 2b. Non-empty missing EnsureSuffix colliding with a visible note via
+        //     portable `<slug>.md` folder name must return `PathConflict`
+        //     identically for fresh and hidden/purged (`DeferredUnavailable`)
+        //     NoteIds, while still returning `RevisionConflict` for a visible
+        //     occupied NoteId. Against a hidden Profile note `<hidden>.md`, a
+        //     project-pinned caller must observe `ResourceNotFound` while the
+        //     space-wide owner observes `PathConflict`.
+        let purged_note_id = sample_note_id(225);
+        let purged_created = store
+            .create_note(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: purged_note_id.clone(),
+                        parent: Some(destination.clone()),
+                        slug: "ephemeral-purged-225".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Ephemeral\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let trashed_ephemeral = store
+            .delete_note(
+                ctx.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    purged_created.revision.clone(),
+                    notarium_core::ports::DeleteNote {
+                        note: purged_note_id.clone(),
+                        disposition: notarium_core::ports::DeleteDisposition::Trash,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        store
+            .delete_note(
+                ctx.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    trashed_ephemeral.revision,
+                    notarium_core::ports::DeleteNote {
+                        note: purged_note_id.clone(),
+                        disposition: notarium_core::ports::DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+
+        for (label, probe_note) in [
+            ("fresh", sample_note_id(226)),
+            ("hidden-profile", hidden_profile_note.clone()),
+            ("purged", purged_note_id.clone()),
+        ] {
+            let err = store
+                .create_note_at(
+                    pin.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNoteAt {
+                            folder_page: false,
+                            note: probe_note,
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base: Some(destination.clone()),
+                                suffix: "visible-sibling-220.md".into(),
+                            },
+                            slug: "child-226".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "# Missing Suffix Portable Collision\n".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, PortError::Domain(DomainError::PathConflict { .. })),
+                "missing EnsureSuffix colliding with visible note must return PathConflict for {label} NoteId, got {err:?}"
+            );
+        }
+        let err_missing_visible_id = store
+            .create_note_at(
+                pin.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: visible_existing.note.clone(),
+                        destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                            base: Some(destination.clone()),
+                            suffix: "visible-sibling-220.md".into(),
+                        },
+                        slug: "child-226".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Missing Suffix Visible ID Precedence\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_missing_visible_id,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "visible NoteId must keep RevisionConflict precedence over missing EnsureSuffix collision: {err_missing_visible_id:?}"
+        );
+        for (label, probe_note) in [
+            ("fresh", sample_note_id(227)),
+            ("hidden-profile", hidden_profile_note.clone()),
+        ] {
+            let err = store
+                .create_note_at(
+                    pin.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNoteAt {
+                            folder_page: false,
+                            note: probe_note,
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base: Some(destination.clone()),
+                                suffix: format!("{hidden_slug}.md"),
+                            },
+                            slug: "child-227".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "# Hidden Missing Suffix\n".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                PortError::Domain(DomainError::ResourceNotFound),
+                "pinned missing EnsureSuffix colliding with hidden Profile note must return ResourceNotFound for {label} NoteId"
+            );
+        }
+        let owner_missing_hidden = store
+            .create_note_at(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: sample_note_id(228),
+                        destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                            base: Some(destination.clone()),
+                            suffix: format!("{hidden_slug}.md"),
+                        },
+                        slug: "child-228".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Owner Missing Suffix\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                owner_missing_hidden,
+                PortError::Domain(DomainError::PathConflict { .. })
+            ),
+            "space-wide owner must still observe PathConflict on visible Profile portable suffix: {owner_missing_hidden:?}"
+        );
+
+        // 2c. Archive import preflight (`inspect_import_paths`) must check note
+        //     visibility on both SQLite and PostgreSQL: a Space-wide DirectHuman
+        //     without Profile read access must observe `ResourceNotFound` rather
+        //     than `PathConflict` on colliding notes/folders, while a visible
+        //     collision later in the same batch takes precedence and a full owner
+        //     still sees `PathConflict`.
+        {
+            use notarium_canonical::peers::archive_import::{ImportParent, ImportPathCheck};
+            let root_id = store
+                .read_space(&scope.space_id)
+                .await
+                .unwrap()
+                .root_folder_id;
+            let dest_parent = ImportParent {
+                root: root_id,
+                ancestors: vec![
+                    ("collision-tests".into(), project.clone()),
+                    ("destination".into(), destination.clone()),
+                ],
+            };
+            let mut no_profile_grants = ctx.auth().spaces().clone();
+            let g = no_profile_grants.get_mut(&scope.space_id).unwrap();
+            g.read_classes.remove(&DocClass::Profile);
+            g.write_classes.remove(&DocClass::Profile);
+            let no_profile_human = EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([229; 16]),
+                no_profile_grants,
+                false,
+            ));
+            let no_profile_ctx =
+                SpaceContext::new(no_profile_human, scope.clone(), ctx.budget.clone()).unwrap();
+
+            let hidden_note_outcomes = store
+                .inspect_import_paths(
+                    &no_profile_ctx,
+                    &[ImportPathCheck {
+                        parent: dest_parent.clone(),
+                        slug: hidden_slug.into(),
+                        class: Some(DocClass::UserDoc),
+                    }],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hidden_note_outcomes,
+                vec![Err(PortError::Domain(DomainError::ResourceNotFound))],
+                "inspect_import_paths must return ResourceNotFound on hidden Profile note"
+            );
+
+            let hidden_folder_outcomes = store
+                .inspect_import_paths(
+                    &no_profile_ctx,
+                    &[ImportPathCheck {
+                        parent: dest_parent.clone(),
+                        slug: format!("{hidden_slug}.md"),
+                        class: None,
+                    }],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hidden_folder_outcomes,
+                vec![Err(PortError::Domain(DomainError::ResourceNotFound))],
+                "inspect_import_paths must return ResourceNotFound on hidden Profile portable folder"
+            );
+
+            let batch_precedence = store
+                .inspect_import_paths(
+                    &no_profile_ctx,
+                    &[
+                        ImportPathCheck {
+                            parent: dest_parent.clone(),
+                            slug: hidden_slug.into(),
+                            class: Some(DocClass::UserDoc),
+                        },
+                        ImportPathCheck {
+                            parent: dest_parent.clone(),
+                            slug: "visible-sibling-220".into(),
+                            class: Some(DocClass::UserDoc),
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(batch_precedence.len(), 2);
+            assert!(batch_precedence[0].is_ok());
+            assert!(matches!(
+                batch_precedence[1],
+                Err(PortError::Domain(DomainError::PathConflict { .. }))
+            ));
+
+            let owner_import_note = store
+                .inspect_import_paths(
+                    ctx,
+                    &[ImportPathCheck {
+                        parent: dest_parent.clone(),
+                        slug: hidden_slug.into(),
+                        class: Some(DocClass::UserDoc),
+                    }],
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                owner_import_note.as_slice(),
+                [Err(PortError::Domain(DomainError::PathConflict { .. }))]
+            ));
+            let owner_import_folder = store
+                .inspect_import_paths(
+                    ctx,
+                    &[ImportPathCheck {
+                        parent: dest_parent,
+                        slug: format!("{hidden_slug}.md"),
+                        class: None,
+                    }],
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                owner_import_folder.as_slice(),
+                [Err(PortError::Domain(DomainError::PathConflict { .. }))]
+            ));
+        }
 
         // 3. rename_note and move_note colliding with hidden Profile note return
         //    ResourceNotFound for project-pinned caller, PathConflict for owner.

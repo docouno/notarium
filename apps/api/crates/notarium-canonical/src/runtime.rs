@@ -2444,12 +2444,15 @@ impl CanonicalStore {
             required_semantic_cut: None,
             execute: Box::new(move |tx, item_ctx| {
                 Box::pin(async move {
-                    if let Some(guard) = import_guard {
+                    let import_auth = if let Some(guard) = import_guard {
                         guard.fence.scope.check(&spec.scope)?;
                         let record = load_space_record(tx, &spec.scope.space_id).await?;
                         let until = guard.check_tx(tx, &record).await?;
                         item_ctx.guard_archive_commit(Some(guard.authority), until);
-                    }
+                        Some(guard.auth)
+                    } else {
+                        None
+                    };
                     let parent_id = spec
                         .parent
                         .clone()
@@ -2523,7 +2526,7 @@ impl CanonicalStore {
                         tx,
                         &item_ctx.space,
                         &item_ctx.root_folder_id,
-                        None,
+                        import_auth.as_ref(),
                         &parent_id,
                         &spec.slug,
                         &slug_fold,

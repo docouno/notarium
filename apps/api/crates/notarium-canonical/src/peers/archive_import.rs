@@ -10,7 +10,7 @@ use notarium_core::{
     auth::BranchTaint,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{ArtifactId, ContentDigest, FolderId, InstallationId, JobId, LeaseEpoch},
+    ids::{ArtifactId, ContentDigest, FolderId, InstallationId, JobId, LeaseEpoch, NoteId},
     model::{HistoryScope, PathTarget},
     ports::{
         ArchiveRevocationLease, CallBudget, Committed, ContentJob, ContentJobKind, CreateNote,
@@ -23,14 +23,15 @@ use crate::{
     BlobBackendConfig, CanonicalStore, ClaimedContentJob,
     blobs::{BlobCodecTag, lock_and_check_space_tx},
     codec::{
-        MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack_bounded,
-        internal_not_committed, normalize_slug_key,
+        MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, doc_class_from_db,
+        encode_msgpack_bounded, internal_not_committed, normalize_slug_key,
     },
     domain::{
         common::{
-            CommandDeadline, CurrentSpaceSchema, StoredCommittedNoteRevV1, build_resource_facts_tx,
+            ActiveNoteSiblingInfo, CommandDeadline, CurrentSpaceSchema, FolderAncestryFacts,
+            StoredCommittedNoteRevV1, build_resource_facts_tx,
             check_folder_portable_note_collision_tx, check_note_portable_folder_collision_tx,
-            load_current_space_schema_tx,
+            decode_memory_slot, load_current_space_schema_tx,
         },
         notes::{
             analyze_and_prepare_carrier_async, build_create_note_intent, preflight_import_note,
@@ -355,7 +356,7 @@ impl ImportFolderCommit {
             tx,
             &space.space,
             &space.root_folder_id,
-            None,
+            Some(&self.auth),
             self.parent.folder(),
             &self.slug,
             &import_folder_key(&self.slug, self.parent.ancestors.is_empty())?,
@@ -774,6 +775,7 @@ impl CanonicalStore {
 
                 let mut validated_parents = HashSet::new();
                 let mut authorized_classes = HashSet::new();
+                let mut parent_ancestry: HashMap<FolderId, FolderAncestryFacts> = HashMap::new();
                 let mut note_queries: HashMap<FolderId, HashSet<String>> = HashMap::new();
                 let mut folder_queries: HashMap<FolderId, HashSet<String>> = HashMap::new();
 
@@ -794,7 +796,7 @@ impl CanonicalStore {
                     let auth_key = (parent.folder().clone(), effective_class);
                     if !authorized_classes.contains(&auth_key) {
                         let res = async {
-                            let (facts, _) = build_resource_facts_tx(
+                            let (facts, anc) = build_resource_facts_tx(
                                 tx,
                                 &live.space,
                                 parent.folder(),
@@ -805,15 +807,21 @@ impl CanonicalStore {
                             )
                             .await?;
                             auth.authorize_direct_write(&facts, &facts)?;
-                            Ok::<_, PortError>(())
+                            Ok::<_, PortError>(anc)
                         }
                         .await;
-                        if let Err(err) = res {
-                            let mut out = Vec::with_capacity(index + 1);
-                            out.resize_with(index, || Ok(None));
-                            out.push(Err(err));
-                            return Ok(out);
-                        }
+                        let anc = match res {
+                            Ok(anc) => anc,
+                            Err(err) => {
+                                let mut out = Vec::with_capacity(index + 1);
+                                out.resize_with(index, || Ok(None));
+                                out.push(Err(err));
+                                return Ok(out);
+                            }
+                        };
+                        parent_ancestry
+                            .entry(parent.folder().clone())
+                            .or_insert(anc);
                         authorized_classes.insert(auth_key);
                     }
                     let parent_id = parent.folder().clone();
@@ -831,7 +839,9 @@ impl CanonicalStore {
                             .entry(parent_id.clone())
                             .or_default()
                             .insert(fold.clone());
-                        if let Some(note_fold) = fold.strip_suffix(".md") {
+                        if let Some(note_fold) = fold.strip_suffix(".md")
+                            && !note_fold.is_empty()
+                        {
                             note_queries
                                 .entry(parent_id)
                                 .or_default()
@@ -840,15 +850,17 @@ impl CanonicalStore {
                     }
                 }
 
-                let mut active_notes: HashMap<FolderId, HashSet<String>> = HashMap::new();
+                let mut active_notes: HashMap<FolderId, HashMap<String, ActiveNoteSiblingInfo>> =
+                    HashMap::new();
                 for (parent_id, folds) in note_queries {
                     let folds: Vec<String> = folds.into_iter().collect();
                     let found =
-                        batch_active_note_slugs_tx(tx, &scope.space_id, &parent_id, &folds).await?;
+                        batch_active_note_siblings_tx(tx, &scope.space_id, &parent_id, &folds)
+                            .await?;
                     active_notes.insert(parent_id, found);
                 }
 
-                let mut active_folders: HashMap<FolderId, HashMap<String, FolderId>> =
+                let mut active_folders: HashMap<FolderId, HashMap<String, (FolderId, bool)>> =
                     HashMap::new();
                 for (parent_id, folds) in folder_queries {
                     let folds: Vec<String> = folds.into_iter().collect();
@@ -857,36 +869,75 @@ impl CanonicalStore {
                     active_folders.insert(parent_id, found);
                 }
 
+                let note_visible = |parent_id: &FolderId, sibling: &ActiveNoteSiblingInfo| {
+                    parent_ancestry.get(parent_id).is_some_and(|anc| {
+                        let (facts, _) = anc.clone().for_resource(
+                            &live.space,
+                            sibling.doc_class,
+                            sibling.memory_slot.as_ref(),
+                            Some(sibling.note_id.clone()),
+                        );
+                        auth.can_view_resource(&facts).is_ok()
+                    })
+                };
+                let folder_visible = |folder_id: &FolderId, is_project: bool| {
+                    !is_project || auth.can_view_folder(&live.space, Some(folder_id)).is_ok()
+                };
+
                 let mut outcomes = Vec::with_capacity(prepared.len());
-                for (parent, slug, class, fold) in &prepared {
+                let mut hidden_indices = Vec::new();
+                for (index, (parent, slug, class, fold)) in prepared.iter().enumerate() {
                     let parent_id = parent.folder();
                     if class.is_some() {
-                        let folder_conflict = active_folders
+                        let colliding_folder = active_folders
                             .get(parent_id)
-                            .is_some_and(|m| m.contains_key(&format!("{fold}.md")));
-                        let note_conflict = active_notes
+                            .and_then(|m| m.get(&format!("{fold}.md")));
+                        let colliding_note = active_notes
                             .get(parent_id)
-                            .is_some_and(|s| s.contains(fold.as_str()));
-                        if folder_conflict || note_conflict {
+                            .and_then(|m| m.get(fold.as_str()));
+                        let visible_folder = colliding_folder
+                            .is_some_and(|(fid, is_proj)| folder_visible(fid, *is_proj));
+                        let visible_note =
+                            colliding_note.is_some_and(|sib| note_visible(parent_id, sib));
+                        if visible_folder || visible_note {
                             outcomes.push(Err(path_conflict(&scope, parent_id, slug)));
                             return Ok(outcomes);
+                        }
+                        if colliding_folder.is_some() || colliding_note.is_some() {
+                            hidden_indices.push(index);
                         }
                         outcomes.push(Ok(None));
                     } else {
-                        let note_conflict = fold.strip_suffix(".md").is_some_and(|note_fold| {
-                            active_notes
-                                .get(parent_id)
-                                .is_some_and(|s| s.contains(note_fold))
-                        });
-                        if note_conflict {
-                            outcomes.push(Err(path_conflict(&scope, parent_id, slug)));
-                            return Ok(outcomes);
+                        let colliding_note = fold
+                            .strip_suffix(".md")
+                            .filter(|s| !s.is_empty())
+                            .and_then(|note_fold| {
+                                active_notes.get(parent_id).and_then(|m| m.get(note_fold))
+                            });
+                        if let Some(sibling) = colliding_note {
+                            if note_visible(parent_id, sibling) {
+                                outcomes.push(Err(path_conflict(&scope, parent_id, slug)));
+                                return Ok(outcomes);
+                            }
+                            hidden_indices.push(index);
+                            outcomes.push(Ok(None));
+                            continue;
                         }
-                        let existing = active_folders
+                        match active_folders
                             .get(parent_id)
-                            .and_then(|m| m.get(fold.as_str()).cloned());
-                        outcomes.push(Ok(existing));
+                            .and_then(|m| m.get(fold.as_str()))
+                        {
+                            Some((fid, is_proj)) if !folder_visible(fid, *is_proj) => {
+                                hidden_indices.push(index);
+                                outcomes.push(Ok(None));
+                            }
+                            Some((fid, _)) => outcomes.push(Ok(Some(fid.clone()))),
+                            None => outcomes.push(Ok(None)),
+                        }
                     }
+                }
+                for idx in hidden_indices {
+                    outcomes[idx] = Err(DomainError::ResourceNotFound.into());
                 }
                 Ok(outcomes)
             })
@@ -987,12 +1038,13 @@ impl CanonicalStore {
             } else {
                 deadline.prepare(&ctx.budget, || stage(None)).await?
             };
+            let auth = ctx.auth().clone();
             let slug = note.slug.clone();
             let mut intent = build_create_note_intent(
                 &space.scope,
                 space.active_epoch,
                 None,
-                ctx.auth().clone(),
+                auth.clone(),
                 note,
                 None,
                 slug_fold.clone(),
@@ -1011,7 +1063,7 @@ impl CanonicalStore {
                         tx,
                         &item.space,
                         &item.root_folder_id,
-                        None,
+                        Some(&auth),
                         parent.folder(),
                         &slug,
                         &slug_fold,
@@ -1148,19 +1200,29 @@ pub(crate) async fn validate_import_parent_tx(
 }
 
 // The active sibling index covers non-root folders only.
-async fn batch_active_note_slugs_tx(
+async fn batch_active_note_siblings_tx(
     tx: &mut BackendConn<'_>,
     space_id: &notarium_core::ids::SpaceId,
     parent: &FolderId,
     folds: &[String],
-) -> Result<HashSet<String>, PortError> {
+) -> Result<HashMap<String, ActiveNoteSiblingInfo>, PortError> {
     if folds.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
-    let rows: Vec<String> = match tx {
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = match tx {
         BackendConn::Sqlite(conn) => {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT slug_fold FROM note_heads WHERE space_id = ",
+                "SELECT slug_fold, note_id, doc_class, memory_slot_kind, \
+                 memory_slot_owner, memory_slot_category \
+                 FROM note_heads WHERE space_id = ",
             );
             qb.push_bind(space_id.as_str())
                 .push(" AND parent_folder_id = ")
@@ -1171,11 +1233,13 @@ async fn batch_active_note_slugs_tx(
                 sep.push_bind(fold.as_str());
             }
             qb.push(")");
-            qb.build_query_scalar().fetch_all(&mut **conn).await
+            qb.build_query_as().fetch_all(&mut **conn).await
         }
         BackendConn::Postgres(conn) => {
-            sqlx::query_scalar(
-                "SELECT slug_fold FROM note_heads \
+            sqlx::query_as(
+                "SELECT slug_fold, note_id, doc_class, memory_slot_kind, \
+                 memory_slot_owner, memory_slot_category \
+                 FROM note_heads \
                  WHERE space_id = $1 AND parent_folder_id = $2 \
                    AND lifecycle_state = 'active' AND slug_fold = ANY($3)",
             )
@@ -1186,8 +1250,23 @@ async fn batch_active_note_slugs_tx(
             .await
         }
     }
-    .map_err(|err| crate::runtime::pg_read_error("batch_active_note_slugs", err))?;
-    Ok(rows.into_iter().collect())
+    .map_err(|err| crate::runtime::pg_read_error("batch_active_note_siblings", err))?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for (slug_fold, note_id, doc_class, slot_kind, slot_owner, slot_category) in rows {
+        let note_id = NoteId::parse(&note_id)
+            .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
+        let doc_class = doc_class_from_db(&doc_class)?;
+        let memory_slot = decode_memory_slot(space_id, slot_kind, slot_owner, slot_category)?;
+        map.insert(
+            slug_fold,
+            ActiveNoteSiblingInfo {
+                note_id,
+                doc_class,
+                memory_slot,
+            },
+        );
+    }
+    Ok(map)
 }
 
 async fn batch_active_folders_tx(
@@ -1195,14 +1274,14 @@ async fn batch_active_folders_tx(
     space_id: &notarium_core::ids::SpaceId,
     parent: &FolderId,
     folds: &[String],
-) -> Result<HashMap<String, FolderId>, PortError> {
+) -> Result<HashMap<String, (FolderId, bool)>, PortError> {
     if folds.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, String)> = match tx {
+    let rows: Vec<(String, String, i32)> = match tx {
         BackendConn::Sqlite(conn) => {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT slug_fold, folder_id FROM folder_heads WHERE space_id = ",
+                "SELECT slug_fold, folder_id, is_project FROM folder_heads WHERE space_id = ",
             );
             qb.push_bind(space_id.as_str())
                 .push(" AND parent_folder_id = ")
@@ -1217,7 +1296,7 @@ async fn batch_active_folders_tx(
         }
         BackendConn::Postgres(conn) => {
             sqlx::query_as(
-                "SELECT slug_fold, folder_id FROM folder_heads \
+                "SELECT slug_fold, folder_id, is_project FROM folder_heads \
                  WHERE space_id = $1 AND parent_folder_id = $2 \
                    AND lifecycle_state = 'active' AND is_root = 0 AND slug_fold = ANY($3)",
             )
@@ -1230,8 +1309,8 @@ async fn batch_active_folders_tx(
     }
     .map_err(|err| crate::runtime::pg_read_error("batch_active_folders", err))?;
     let mut map = HashMap::with_capacity(rows.len());
-    for (slug_fold, folder_id) in rows {
-        map.insert(slug_fold, FolderId::parse(&folder_id)?);
+    for (slug_fold, folder_id, is_project) in rows {
+        map.insert(slug_fold, (FolderId::parse(&folder_id)?, is_project != 0));
     }
     Ok(map)
 }

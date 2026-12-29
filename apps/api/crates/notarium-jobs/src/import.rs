@@ -1794,6 +1794,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(claim_err, invalid(ValidationReason::InvalidAuthority));
 
+        // Hidden-occupant collisions must escape `ImportRejected` without
+        // exposing `ArchivePathConflict` or the colliding entry path.
+        let hidden_err = PreflightError::at(DomainError::ResourceNotFound.into(), "hidden.md")
+            .outcome()
+            .unwrap_err();
+        assert_eq!(hidden_err, PortError::Domain(DomainError::ResourceNotFound));
+
         for domain in [
             DomainError::SpaceReadOnly,
             DomainError::AccessDenied,

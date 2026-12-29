@@ -156,10 +156,10 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         Value::Object(merged)
     };
 
-    // First create a probe note so we measure the exact rendered byte offset of
-    // `[nota view] ` with this runtime's metadata/title/path, then build two
+    // First create a probe note so we measure the exact post-overhead `content`
+    // truncation cut independently for `concise` and `detailed`, then build
     // notes whose `[nota view]` respectively straddles and fits under 32 KiB.
-    let probe_prefix = 31_600usize;
+    let probe_prefix = 34_000usize;
     let make_view_body = |title: &str, prefix_len: usize| {
         format!(
             "# {title}\n\n{}\n\n```nota\nname: Boundary table\ntype: table\n```\n\n{}\n",
@@ -190,17 +190,47 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     )
     .await
     .unwrap();
-    let view_offset = probe_concise.content[0]
-        .text
-        .find("[nota view] ")
-        .expect("concise get_note display must embed [nota view] line");
-    // Reserve ~90 bytes inside the `[nota view] ` line before 32 KiB so even
-    // after adding `displayTruncated` (~28B) + `…[truncated]` (14B) + closing
-    // overhead (~8B), the raw byte cut lands strictly inside `viewRef`.
-    let straddle_prefix =
-        usize::try_from(probe_prefix as isize + (32 * 1024_isize - (view_offset as isize + 90)))
-            .expect("straddle prefix must stay positive");
-    let fit_prefix = straddle_prefix.saturating_sub(900);
+    let probe_detailed = call(
+        fixture,
+        account,
+        151,
+        "get_note",
+        json!({"ref": probe_note_id, "responseFormat": "detailed"}),
+    )
+    .await
+    .unwrap();
+    // Measure the exact post-overhead `content` cut offset independently for
+    // `concise` and `detailed` (`detailed` carries `outline`/`links`/`views`
+    // metadata that reduces `content`'s byte budget).
+    let truncated_suffix_len = "…[truncated]".len();
+    let measure_cut =
+        |label: &str, probe: &notarium_agents::mcp::McpToolResult| -> (usize, usize) {
+            let raw_parsed = check_bounded_json_and_views(label, &probe.content[0].text);
+            let raw_content = raw_parsed["content"].as_str().unwrap();
+            let raw_view_pos = raw_content
+                .find("[nota view] ")
+                .unwrap_or_else(|| panic!("{label} raw display must embed [nota view] line"));
+            let bounded = probe.bounded_display_for_test(32 * 1024, 16_384);
+            let bounded_parsed = check_bounded_json_and_views(label, &bounded);
+            assert_eq!(bounded_parsed["displayTruncated"], true);
+            let bounded_content = bounded_parsed["content"].as_str().unwrap();
+            assert!(bounded_content.ends_with("…[truncated]"));
+            let cut_pos = bounded_content.len() - truncated_suffix_len;
+            (raw_view_pos, cut_pos)
+        };
+    let (concise_raw_view_pos, concise_cut_pos) = measure_cut("concise", &probe_concise);
+    let (detailed_raw_view_pos, detailed_cut_pos) = measure_cut("detailed", &probe_detailed);
+    // Place `[nota view] ` so `cut_pos` lands ~55 bytes into the line —
+    // strictly inside `viewRef=vw_...` for both `concise` and `detailed`.
+    let straddle_prefix = usize::try_from(
+        probe_prefix as isize + (concise_cut_pos as isize - (concise_raw_view_pos as isize + 55)),
+    )
+    .expect("concise straddle prefix must stay positive");
+    let detailed_straddle_prefix = usize::try_from(
+        probe_prefix as isize + (detailed_cut_pos as isize - (detailed_raw_view_pos as isize + 55)),
+    )
+    .expect("detailed straddle prefix must stay positive");
+    let fit_prefix = detailed_straddle_prefix.saturating_sub(400);
 
     let straddle_created = call(
         fixture,
@@ -227,13 +257,17 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     )
     .await
     .unwrap();
-    let straddle_view_pos = concise_straddle.content[0]
-        .text
-        .find("[nota view] ")
-        .unwrap();
+    let concise_raw_straddle =
+        check_bounded_json_and_views("concise raw straddle", &concise_straddle.content[0].text);
+    let concise_raw_content = concise_raw_straddle["content"].as_str().unwrap();
+    let straddle_view_start = concise_raw_content.find("[nota view] ").unwrap();
+    let straddle_view_end = straddle_view_start
+        + concise_raw_content[straddle_view_start..]
+            .find('\n')
+            .unwrap();
     assert!(
-        straddle_view_pos + 60 < 32 * 1024 && straddle_view_pos + 130 > 32 * 1024,
-        "test fixture must place [nota view] strictly across the post-overhead 32 KiB cut (pos={straddle_view_pos})"
+        straddle_view_start + 30 < concise_cut_pos && concise_cut_pos + 10 < straddle_view_end,
+        "concise fixture must land cut strictly inside viewRef (start={straddle_view_start}, cut={concise_cut_pos}, end={straddle_view_end})"
     );
     let bounded_concise = concise_straddle.bounded_display_for_test(32 * 1024, 16_384);
     assert!(bounded_concise.len() <= 32 * 1024);
@@ -247,15 +281,43 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         "straddling [nota view] must be dropped atomically rather than severed"
     );
 
+    let detailed_straddle_created = call(
+        fixture,
+        account,
+        152,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Detal", detailed_straddle_prefix),
+        }),
+    )
+    .await
+    .unwrap();
+    let detailed_straddle_note_id = detailed_straddle_created.structured_content["noteId"]
+        .as_str()
+        .unwrap();
     let detailed_straddle = call(
         fixture,
         account,
         150,
         "get_note",
-        json!({"ref": straddle_note_id, "responseFormat": "detailed"}),
+        json!({"ref": detailed_straddle_note_id, "responseFormat": "detailed"}),
     )
     .await
     .unwrap();
+    let detailed_raw_straddle =
+        check_bounded_json_and_views("detailed raw straddle", &detailed_straddle.content[0].text);
+    let detailed_raw_content = detailed_raw_straddle["content"].as_str().unwrap();
+    let detailed_view_start = detailed_raw_content.find("[nota view] ").unwrap();
+    let detailed_view_end = detailed_view_start
+        + detailed_raw_content[detailed_view_start..]
+            .find('\n')
+            .unwrap();
+    assert!(
+        detailed_view_start + 30 < detailed_cut_pos && detailed_cut_pos + 10 < detailed_view_end,
+        "detailed fixture must land cut strictly inside viewRef (start={detailed_view_start}, cut={detailed_cut_pos}, end={detailed_view_end})"
+    );
     let bounded_detailed_straddle = detailed_straddle.bounded_display_for_test(32 * 1024, 16_384);
     assert!(bounded_detailed_straddle.len() <= 32 * 1024);
     let parsed_detailed_straddle =

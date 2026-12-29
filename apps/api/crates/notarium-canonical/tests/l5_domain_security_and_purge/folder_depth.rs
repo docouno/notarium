@@ -699,8 +699,8 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             let rb_coll_details = rb_coll_plan
                 .query_map(
                     rusqlite::params![
-                        scope.space_id.as_str(),
                         format!(r#"[["{}","ab-note-0001"]]"#, source.as_str()),
+                        scope.space_id.as_str(),
                     ],
                     |r| r.get::<_, String>(3),
                 )

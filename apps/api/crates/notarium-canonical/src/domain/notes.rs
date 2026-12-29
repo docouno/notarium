@@ -1033,6 +1033,30 @@ async fn prepare_create_note_tx(
             }
             Err(err) => return Err(err),
         }
+    } else if let Some((first_slug, first_folded)) = planned.missing.first() {
+        // When creating missing suffix folders, only the first missing
+        // component lands in an existing folder and can physically collide
+        // with an active note `<base>`. Check it BEFORE handling
+        // `DeferredUnavailable` so a hidden/purged `NoteId` fails with the
+        // exact same `PathConflict` as a fresh `NoteId` on visible collisions.
+        match super::common::check_folder_portable_note_collision_tx(
+            tx,
+            &space.space,
+            &space.root_folder_id,
+            Some(auth),
+            &planned.nearest_folder,
+            first_slug,
+            first_folded,
+            true,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                hidden_sibling_collision = true;
+            }
+            Err(err) => return Err(err),
+        }
     }
     if planned.missing.is_empty() {
         enforce_abilities_folder_note_cap_tx(tx, space, &anc, class, None).await?;

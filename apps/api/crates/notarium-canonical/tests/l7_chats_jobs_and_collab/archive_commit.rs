@@ -1517,6 +1517,149 @@ async fn pinned_import_heartbeat_preserves_monotonic_progress() {
             assert_eq!(after.total_units, Some(10));
         }
 
+        // Commit-time archive import paths (`apply_import_folder` and
+        // `apply_import_notes`) must enforce visibility on colliding notes:
+        // a Space-wide DirectHuman without Profile read access must observe
+        // `ResourceNotFound` (never `PathConflict`) while a full owner observes
+        // `PathConflict`.
+        {
+            use notarium_canonical::peers::archive_import::PlannedImportNote;
+            use notarium_core::{
+                auth::{EngineAuthContext, VerifiedHuman},
+                classes::DocClass,
+                ports::{CreateNote, NoteWritePort},
+            };
+
+            store
+                .create_note(
+                    ctx(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        CreateNote {
+                            folder_page: false,
+                            note: sample_note_id(244),
+                            parent: None,
+                            slug: "hidden-import-profile".into(),
+                            class: DocClass::Profile,
+                            carrier: "# Hidden Profile\n".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+
+            let mut no_profile_grants = ctx().auth().spaces().clone();
+            let g = no_profile_grants.get_mut(&scope.space_id).unwrap();
+            g.read_classes.remove(&DocClass::Profile);
+            g.write_classes.remove(&DocClass::Profile);
+            let no_profile_ctx = SpaceContext::new(
+                EngineAuthContext::for_human(VerifiedHuman::attest(
+                    owner.clone(),
+                    GrantId::from_bytes([244; 16]),
+                    no_profile_grants,
+                    false,
+                )),
+                scope.clone(),
+                make_budget(),
+            )
+            .unwrap();
+
+            let hidden_folder = PlannedImportFolder {
+                ordinal: 2,
+                parent: ImportParent {
+                    root: root_folder.clone(),
+                    ancestors: Vec::new(),
+                },
+                id: sample_folder_id(245),
+                slug: "hidden-import-profile.md".into(),
+                reuse: false,
+            };
+            let folder_err = store
+                .apply_import_folder(
+                    &no_profile_ctx,
+                    &claim,
+                    plan_digest,
+                    hidden_folder.clone(),
+                    ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                folder_err,
+                PortError::Domain(DomainError::ResourceNotFound),
+                "apply_import_folder must fail closed with ResourceNotFound on hidden Profile note"
+            );
+            let owner_folder_err = store
+                .apply_import_folder(
+                    &ctx(),
+                    &claim,
+                    plan_digest,
+                    hidden_folder,
+                    ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    owner_folder_err,
+                    PortError::Domain(DomainError::PathConflict { .. })
+                ),
+                "owner apply_import_folder must still observe PathConflict: {owner_folder_err:?}"
+            );
+
+            let make_note = || PlannedImportNote {
+                ordinal: 2,
+                parent: ImportParent {
+                    root: root_folder.clone(),
+                    ancestors: Vec::new(),
+                },
+                note: CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(246),
+                    parent: Some(root_folder.clone()),
+                    slug: "hidden-import-profile".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Colliding Import Note\n".into(),
+                },
+            };
+            let blocking = Arc::new(tokio::sync::Semaphore::new(2));
+            let note_outcomes = store
+                .apply_import_notes(
+                    no_profile_ctx,
+                    &claim,
+                    plan_digest,
+                    vec![make_note()],
+                    ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+                    blocking.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                note_outcomes,
+                vec![Err(PortError::Domain(DomainError::ResourceNotFound))],
+                "apply_import_notes must fail closed with ResourceNotFound on hidden Profile note"
+            );
+            let owner_note_outcomes = store
+                .apply_import_notes(
+                    ctx(),
+                    &claim,
+                    plan_digest,
+                    vec![make_note()],
+                    ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+                    blocking,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    owner_note_outcomes.as_slice(),
+                    [Err(PortError::Domain(DomainError::PathConflict { .. }))]
+                ),
+                "owner apply_import_notes must still observe PathConflict: {owner_note_outcomes:?}"
+            );
+        }
+
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;
