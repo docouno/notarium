@@ -199,10 +199,12 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     )
     .await
     .unwrap();
-    // Measure the exact post-overhead `content` cut offset independently for
-    // `concise` and `detailed` (`detailed` carries `outline`/`links`/`views`
-    // metadata that reduces `content`'s byte budget).
+    // Measure the exact post-overhead `content` cut offset and the serialized
+    // `"viewRef":"..."` value position independently for `concise` and
+    // `detailed` (`detailed` carries `outline`/`links`/`views` metadata and
+    // `"status":"incomplete"` inside the `[nota view]` JSON line).
     let truncated_suffix_len = "…[truncated]".len();
+    let view_ref_key = "\"viewRef\":\"";
     let measure_cut =
         |label: &str, probe: &notarium_agents::mcp::McpToolResult| -> (usize, usize) {
             let raw_parsed = check_bounded_json_and_views(label, &probe.content[0].text);
@@ -210,27 +212,44 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
             let raw_view_pos = raw_content
                 .find("[nota view] ")
                 .unwrap_or_else(|| panic!("{label} raw display must embed [nota view] line"));
+            let raw_view_ref_val_pos = raw_view_pos
+                + raw_content[raw_view_pos..]
+                    .find(view_ref_key)
+                    .unwrap_or_else(|| panic!("{label} [nota view] line must include viewRef"))
+                + view_ref_key.len();
             let bounded = probe.bounded_display_for_test(32 * 1024, 16_384);
             let bounded_parsed = check_bounded_json_and_views(label, &bounded);
             assert_eq!(bounded_parsed["displayTruncated"], true);
             let bounded_content = bounded_parsed["content"].as_str().unwrap();
             assert!(bounded_content.ends_with("…[truncated]"));
             let cut_pos = bounded_content.len() - truncated_suffix_len;
-            (raw_view_pos, cut_pos)
+            (raw_view_ref_val_pos, cut_pos)
         };
-    let (concise_raw_view_pos, concise_cut_pos) = measure_cut("concise", &probe_concise);
-    let (detailed_raw_view_pos, detailed_cut_pos) = measure_cut("detailed", &probe_detailed);
-    // Place `[nota view] ` so `cut_pos` lands ~55 bytes into the line —
-    // strictly inside `viewRef=vw_...` for both `concise` and `detailed`.
+    let (concise_raw_ref_pos, concise_cut_pos) = measure_cut("concise", &probe_concise);
+    let (detailed_raw_ref_pos, detailed_cut_pos) = measure_cut("detailed", &probe_detailed);
+    // Place `[nota view]` so `cut_pos` lands ~18 bytes inside the actual
+    // `viewRef` value (accounting for JSON quote escaping inside the line) for
+    // BOTH `concise` and `detailed`.
     let straddle_prefix = usize::try_from(
-        probe_prefix as isize + (concise_cut_pos as isize - (concise_raw_view_pos as isize + 55)),
+        probe_prefix as isize + (concise_cut_pos as isize - (concise_raw_ref_pos as isize + 18)),
     )
     .expect("concise straddle prefix must stay positive");
     let detailed_straddle_prefix = usize::try_from(
-        probe_prefix as isize + (detailed_cut_pos as isize - (detailed_raw_view_pos as isize + 55)),
+        probe_prefix as isize + (detailed_cut_pos as isize - (detailed_raw_ref_pos as isize + 18)),
     )
     .expect("detailed straddle prefix must stay positive");
     let fit_prefix = detailed_straddle_prefix.saturating_sub(400);
+
+    let assert_cut_inside_view_ref = |label: &str, raw_content: &str, cut_pos: usize| {
+        let view_start = raw_content.find("[nota view] ").unwrap();
+        let ref_val_start =
+            view_start + raw_content[view_start..].find(view_ref_key).unwrap() + view_ref_key.len();
+        let ref_val_end = ref_val_start + raw_content[ref_val_start..].find('"').unwrap();
+        assert!(
+            ref_val_start + 8 < cut_pos && cut_pos + 8 < ref_val_end,
+            "{label} fixture must land cut strictly inside viewRef value (ref={ref_val_start}..{ref_val_end}, cut={cut_pos})"
+        );
+    };
 
     let straddle_created = call(
         fixture,
@@ -259,15 +278,10 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     .unwrap();
     let concise_raw_straddle =
         check_bounded_json_and_views("concise raw straddle", &concise_straddle.content[0].text);
-    let concise_raw_content = concise_raw_straddle["content"].as_str().unwrap();
-    let straddle_view_start = concise_raw_content.find("[nota view] ").unwrap();
-    let straddle_view_end = straddle_view_start
-        + concise_raw_content[straddle_view_start..]
-            .find('\n')
-            .unwrap();
-    assert!(
-        straddle_view_start + 30 < concise_cut_pos && concise_cut_pos + 10 < straddle_view_end,
-        "concise fixture must land cut strictly inside viewRef (start={straddle_view_start}, cut={concise_cut_pos}, end={straddle_view_end})"
+    assert_cut_inside_view_ref(
+        "concise",
+        concise_raw_straddle["content"].as_str().unwrap(),
+        concise_cut_pos,
     );
     let bounded_concise = concise_straddle.bounded_display_for_test(32 * 1024, 16_384);
     assert!(bounded_concise.len() <= 32 * 1024);
@@ -308,15 +322,10 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     .unwrap();
     let detailed_raw_straddle =
         check_bounded_json_and_views("detailed raw straddle", &detailed_straddle.content[0].text);
-    let detailed_raw_content = detailed_raw_straddle["content"].as_str().unwrap();
-    let detailed_view_start = detailed_raw_content.find("[nota view] ").unwrap();
-    let detailed_view_end = detailed_view_start
-        + detailed_raw_content[detailed_view_start..]
-            .find('\n')
-            .unwrap();
-    assert!(
-        detailed_view_start + 30 < detailed_cut_pos && detailed_cut_pos + 10 < detailed_view_end,
-        "detailed fixture must land cut strictly inside viewRef (start={detailed_view_start}, cut={detailed_cut_pos}, end={detailed_view_end})"
+    assert_cut_inside_view_ref(
+        "detailed",
+        detailed_raw_straddle["content"].as_str().unwrap(),
+        detailed_cut_pos,
     );
     let bounded_detailed_straddle = detailed_straddle.bounded_display_for_test(32 * 1024, 16_384);
     assert!(bounded_detailed_straddle.len() <= 32 * 1024);

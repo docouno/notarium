@@ -1762,6 +1762,8 @@ async fn check_import_admission(
     // to a Space-wide DirectHuman who lacks Profile read access, while a visible
     // collision later in the archive still reports `ArchivePathConflict` and an
     // owner with Profile access still observes `ArchivePathConflict`.
+    // Use `a-secret-profile` so `ORDER BY key` places it strictly BEFORE `reuse`
+    // on page 1, proving cross-page deferral across folder binding into page 2.
     store
         .create_note(
             ctx.clone(),
@@ -1771,7 +1773,7 @@ async fn check_import_admission(
                     folder_page: false,
                     note: NoteId::from_bytes(codec::ordered_id_16().unwrap()),
                     parent: None,
-                    slug: "secret-profile".into(),
+                    slug: "a-secret-profile".into(),
                     class: notarium_core::classes::DocClass::Profile,
                     carrier: "# Secret Profile\n".into(),
                 },
@@ -1782,8 +1784,11 @@ async fn check_import_admission(
     let without_profile = without_class(ctx, notarium_core::classes::DocClass::Profile);
     let before_hidden = note_count(root, ctx.scope());
     for entries in [
-        vec![("secret-profile.md".into(), "# Probe\n".into())],
-        vec![("secret-profile.md/child.md".into(), "# Probe Dir\n".into())],
+        vec![("a-secret-profile.md".into(), "# Probe\n".into())],
+        vec![(
+            "a-secret-profile.md/child.md".into(),
+            "# Probe Dir\n".into(),
+        )],
     ] {
         let job = import(jobs, store, &without_profile, &zip(entries)).await;
         assert_eq!((job.state, job.completed_units), (JobState::Failed, 0));
@@ -1799,7 +1804,7 @@ async fn check_import_admission(
         store,
         &without_profile,
         &zip([
-            ("secret-profile.md".into(), "# Hidden Probe\n".into()),
+            ("a-secret-profile.md".into(), "# Hidden Probe\n".into()),
             ("reuse/Seed.md".into(), "# Visible Conflict\n".into()),
         ]),
     )
@@ -1815,12 +1820,15 @@ async fn check_import_admission(
 
     for (entries, expected_path) in [
         (
-            vec![("secret-profile.md".into(), "# Owner Probe\n".into())],
-            "secret-profile.md",
+            vec![("a-secret-profile.md".into(), "# Owner Probe\n".into())],
+            "a-secret-profile.md",
         ),
         (
-            vec![("secret-profile.md/child.md".into(), "# Owner Dir\n".into())],
-            "secret-profile.md",
+            vec![(
+                "a-secret-profile.md/child.md".into(),
+                "# Owner Dir\n".into(),
+            )],
+            "a-secret-profile.md",
         ),
     ] {
         let job = import(jobs, store, ctx, &zip(entries)).await;

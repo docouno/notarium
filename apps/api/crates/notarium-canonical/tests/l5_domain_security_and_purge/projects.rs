@@ -1279,6 +1279,7 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
         for (label, probe_note) in [
             ("fresh", sample_note_id(227)),
             ("hidden-profile", hidden_profile_note.clone()),
+            ("purged", purged_note_id.clone()),
         ] {
             let err = store
                 .create_note_at(
@@ -1307,6 +1308,34 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                 "pinned missing EnsureSuffix colliding with hidden Profile note must return ResourceNotFound for {label} NoteId"
             );
         }
+        let err_missing_hidden_visible_id = store
+            .create_note_at(
+                pin.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: visible_existing.note.clone(),
+                        destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                            base: Some(destination.clone()),
+                            suffix: format!("{hidden_slug}.md"),
+                        },
+                        slug: "child-227".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Hidden Missing Suffix Visible ID Precedence\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_missing_hidden_visible_id,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "visible NoteId must keep RevisionConflict precedence over hidden missing EnsureSuffix collision: {err_missing_hidden_visible_id:?}"
+        );
         let owner_missing_hidden = store
             .create_note_at(
                 ctx.clone(),

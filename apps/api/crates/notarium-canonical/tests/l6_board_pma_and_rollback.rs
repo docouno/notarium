@@ -1785,6 +1785,212 @@ async fn run_rollback_agent_run_suite(store: &CanonicalStore) {
         "aborted rollback must leave last_seq untouched"
     );
     check_rollback_destination_authority(store, &scope, &owner).await;
+    check_rollback_hidden_vs_visible_collision_precedence(store, &scope, &owner).await;
+}
+
+async fn check_rollback_hidden_vs_visible_collision_precedence(
+    store: &CanonicalStore,
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+) {
+    let human = owner_ctx(scope, owner.clone());
+    // Cover both NoteId orderings (`alpha_id < beta_id` and `alpha_id > beta_id`)
+    // and both hidden occupant kinds (Space-only Profile note and hidden nested
+    // project `<alpha>.md` folder) on SQLite and PostgreSQL.
+    for (case_idx, (alpha_less, hidden_nested_project)) in
+        [(true, false), (false, false), (true, true), (false, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let base = 210u8 + (case_idx as u8) * 10;
+        let project = sample_folder_id(base);
+        let project_slug = format!("rb-precedence-{case_idx}");
+        store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                folder_id: project.clone(),
+                parent: None,
+                slug: project_slug.clone(),
+                display_name: project_slug.clone(),
+                is_project: true,
+                project_slug: Some(project_slug),
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let (alpha_id, beta_id) = if alpha_less {
+            (sample_note_id(base + 1), sample_note_id(base + 2))
+        } else {
+            (sample_note_id(base + 2), sample_note_id(base + 1))
+        };
+        let alpha_slug = format!("alpha-{case_idx}");
+        let beta_slug = format!("beta-{case_idx}");
+        for (nid, slug) in [(&alpha_id, &alpha_slug), (&beta_id, &beta_slug)] {
+            store
+                .create_note(
+                    human.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNote {
+                            folder_page: false,
+                            note: nid.clone(),
+                            parent: Some(project.clone()),
+                            slug: slug.clone(),
+                            class: DocClass::UserDoc,
+                            carrier: format!("# {slug}\n"),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let run = sample_run_id(base);
+        let run_ctx = agent_run_ctx(&human, run.clone());
+        for (nid, slug) in [(&alpha_id, &alpha_slug), (&beta_id, &beta_slug)] {
+            store
+                .rename_note(
+                    run_ctx.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        RenameNote {
+                            note: nid.clone(),
+                            slug: format!("{slug}-away"),
+                            title: None,
+                            plan: None,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Occupy `alpha` with a resource hidden from a project-pinned caller.
+        if hidden_nested_project {
+            let nested_slug = format!("{alpha_slug}.md");
+            store
+                .create_folder(notarium_canonical::CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    folder_id: sample_folder_id(base + 3),
+                    parent: Some(project.clone()),
+                    slug: nested_slug.clone(),
+                    display_name: nested_slug,
+                    is_project: true,
+                    project_slug: Some(format!("hidden-nested-{case_idx}")),
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+        } else {
+            store
+                .create_note(
+                    human.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNote {
+                            folder_page: false,
+                            note: sample_note_id(base + 3),
+                            parent: Some(project.clone()),
+                            slug: alpha_slug.clone(),
+                            class: DocClass::Profile,
+                            carrier: "# Hidden Profile\n".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut grants = human.auth().spaces().clone();
+        grants.get_mut(&scope.space_id).unwrap().project_root = Some(project.clone());
+        let pinned = SpaceContext::new(
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([base; 16]),
+                grants,
+                true,
+            )),
+            scope.clone(),
+            make_budget(),
+        )
+        .unwrap();
+
+        // 1. With only the hidden occupant at `alpha`, project-pinned caller
+        //    must fail closed with ResourceNotFound while Space-wide owner
+        //    observes PathConflict on `alpha`.
+        let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        let pinned_hidden = store
+            .rollback_agent_run_by_id(pinned.clone(), next_mutation(scope, owner, run.clone()))
+            .await;
+        assert!(
+            matches!(
+                pinned_hidden,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "case={case_idx} hidden-only rollback must return ResourceNotFound for pinned caller, got {pinned_hidden:?}"
+        );
+        let owner_hidden = store
+            .rollback_agent_run_by_id(human.clone(), next_mutation(scope, owner, run.clone()))
+            .await;
+        assert!(
+            matches!(
+                &owner_hidden,
+                Err(PortError::Domain(DomainError::PathConflict { target }))
+                    if target.component == alpha_slug
+            ),
+            "case={case_idx} Space-wide owner must see PathConflict({alpha_slug}), got {owner_hidden:?}"
+        );
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            before
+        );
+
+        // 2. Once a visible UserDoc occupies `beta`, project-pinned caller MUST
+        //    observe PathConflict(`beta`) rather than ResourceNotFound under
+        //    both NoteId orderings and both hidden occupant kinds.
+        store
+            .create_note(
+                human.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(base + 4),
+                        parent: Some(project),
+                        slug: beta_slug.clone(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Visible Blocker\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let before_vis = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        let pinned_mixed = store
+            .rollback_agent_run_by_id(pinned, next_mutation(scope, owner, run))
+            .await;
+        assert!(
+            matches!(
+                &pinned_mixed,
+                Err(PortError::Domain(DomainError::PathConflict { target }))
+                    if target.component == beta_slug
+            ),
+            "case={case_idx} (alpha_less={alpha_less}, hidden_nested_project={hidden_nested_project}): visible PathConflict({beta_slug}) must win over hidden occupant, got {pinned_mixed:?}"
+        );
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            before_vis
+        );
+    }
 }
 
 #[tokio::test]

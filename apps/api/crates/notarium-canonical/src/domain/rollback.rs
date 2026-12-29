@@ -2485,6 +2485,7 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
         folder_occupants.insert((p_raw, sf), (fid, is_project));
     }
 
+    let mut hidden_collision = false;
     for (parent_id, slug_fold, slug, is_root_child) in checks {
         if let Some(occupant) =
             non_eligible_occupants.get(&(parent_id.as_str().to_owned(), slug_fold.clone()))
@@ -2500,40 +2501,45 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
             )
             .await?;
             if auth.can_view_resource(&facts).is_err() {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            return Err(DomainError::PathConflict {
-                target: PathTarget {
-                    space_id: space_id.clone(),
-                    parent: if *is_root_child {
-                        None
-                    } else {
-                        Some(parent_id.clone())
+                hidden_collision = true;
+            } else {
+                return Err(DomainError::PathConflict {
+                    target: PathTarget {
+                        space_id: space_id.clone(),
+                        parent: if *is_root_child {
+                            None
+                        } else {
+                            Some(parent_id.clone())
+                        },
+                        component: slug.clone(),
                     },
-                    component: slug.clone(),
-                },
+                }
+                .into());
             }
-            .into());
         }
         if let Some((sibling, is_project)) =
             folder_occupants.get(&(parent_id.as_str().to_owned(), format!("{slug_fold}.md")))
         {
             if *is_project && auth.can_view_folder(space, Some(sibling)).is_err() {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            return Err(DomainError::PathConflict {
-                target: PathTarget {
-                    space_id: space_id.clone(),
-                    parent: if *is_root_child {
-                        None
-                    } else {
-                        Some(parent_id.clone())
+                hidden_collision = true;
+            } else {
+                return Err(DomainError::PathConflict {
+                    target: PathTarget {
+                        space_id: space_id.clone(),
+                        parent: if *is_root_child {
+                            None
+                        } else {
+                            Some(parent_id.clone())
+                        },
+                        component: slug.clone(),
                     },
-                    component: slug.clone(),
-                },
+                }
+                .into());
             }
-            .into());
         }
+    }
+    if hidden_collision {
+        return Err(DomainError::ResourceNotFound.into());
     }
     Ok(())
 }
