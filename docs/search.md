@@ -133,8 +133,8 @@ dictionary assigns stable ordinals. Moving a folder or marking it as a
 project advances the lexical watermark without rewriting postings. A remote
 index worker rechecks vector membership in the background on
 `project_boundary_changed` events (cross-project folder moves, project marks,
-and project folder trash/restore) and on folder lifecycle trash/restore
-transitions (including during an active embedding batch). Intra-project folder
+and project folder trash/restore), on folder restores, and on folder lifecycle
+trash/restore transitions during an active background batch. Intra-project folder
 moves, renaming a project, changing its archive flag, or updating a cover
 (including a rollback) preserve the project boundary and skip this remote
 repair.

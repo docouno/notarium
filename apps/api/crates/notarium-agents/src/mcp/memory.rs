@@ -11,7 +11,7 @@ use notarium_core::{
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ToolCallContext, ToolName, corpus, decode, invalid, note_tools, session};
@@ -27,12 +27,7 @@ pub(super) struct MemoryArgs {
     version_token: Option<RevisionId>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct MemoryRoute {
-    scope: HistoryScope,
-    target: MemoryTarget,
-}
+use notarium_core::ports::mcp_journal::MemoryRoutePlan as MemoryRoute;
 
 pub(super) fn validate_category(category: &str) -> Result<(), PortError> {
     notarium_core::model::validate_memory_category(category)?;

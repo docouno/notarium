@@ -16,6 +16,7 @@ pub(super) fn scope(
     anchor: Option<i64>,
     consume: bool,
     human_origin: i64,
+    keeper: bool,
 ) -> Result<Option<BranchEgressScope>, PortError> {
     if json.is_some() != (anchor == Some(seq))
         || (consume && json.is_some())
@@ -28,6 +29,14 @@ pub(super) fn scope(
     };
     let space = SpaceId::parse(space).map_err(|_| bad_anchor())?;
     let parsed = verify_chat_egress_scope(&space, raw).map_err(|_| bad_anchor())?;
+    if keeper
+        && parsed
+            .class_scopes
+            .iter()
+            .any(|scope| scope.class == notarium_core::classes::DocClass::Skill)
+    {
+        return Err(bad_anchor());
+    }
     Ok(Some(parsed))
 }
 
@@ -162,12 +171,17 @@ mod tests {
             .unwrap();
             let parent =
                 (seq > 1).then(|| format!("rev_0000000000000000000000000000000{}", seq - 1));
+            let rev_run = match seq {
+                2 => Some("run_00000000000000000000000000000001"),
+                3..=7 => Some("run_00000000000000000000000000000002"),
+                _ => None,
+            };
             db.execute(
                 "INSERT INTO revisions
                    (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
-                    parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-                 VALUES ('sp_00000000000000000000000000000001',zeroblob(16),'rev_0000000000000000000000000000000'||?1,'thread','thr_00000000000000000000000000000001',?1,?1,?2,?3,'principal_00000000000000000000000000000001',0,0)",
-                params![seq, parent, metadata],
+                    parent_rev_id,metadata_msgpack,actor_id,agent_run_id,created_at_sec,created_at_nsec)
+                 VALUES ('sp_00000000000000000000000000000001',zeroblob(16),'rev_0000000000000000000000000000000'||?1,'thread','thr_00000000000000000000000000000001',?1,?1,?2,?3,'principal_00000000000000000000000000000001',?4,0,0)",
+                params![seq, parent, metadata, rev_run],
             ).unwrap();
         }
         db.execute_batch(
@@ -450,5 +464,134 @@ mod tests {
         )
         .unwrap();
         check(true, "monotonic extension of direct parent scope");
+    }
+
+    #[test]
+    fn sqlite_and_spool_reject_forged_keeper_run_reset_and_keeper_skill_scope() {
+        let db = chat_log(ChatThreadKind::KeeperLog);
+        let cancellation = Cancellation::default();
+        let check = |valid, case: &str| {
+            let local = revisions::sqlite(&db, &cancellation)
+                .and_then(|_| check_sqlite_chat_entries(&db, &cancellation));
+            assert_eq!(local.is_ok(), valid, "SQLite {case}: {local:?}");
+            let spool = check_chat_spool(&db, &cancellation);
+            assert_eq!(spool.is_ok(), valid, "PostgreSQL {case}: {spool:?}");
+        };
+        check(
+            true,
+            "baseline keeper log with legitimate run change at entry 2",
+        );
+
+        let stripped_json = serde_json::to_string(&BranchEgressScope::default()).unwrap();
+
+        // 1. Forging `chat_entries.agent_run_id = NULL` on entry 5 (whose parent 3
+        //    has run_...02 and whose thread revision keeps run_...02) to claim a
+        //    Keeper reset and strip parent disclosures must fail on both backends.
+        db.execute_batch("SAVEPOINT sp_null_run").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET agent_run_id=NULL, branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            [&stripped_json],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
+            [],
+        )
+        .unwrap();
+        check(
+            false,
+            "keeper entry agent_run_id=NULL mismatched with revision",
+        );
+        db.execute_batch("ROLLBACK TO sp_null_run; RELEASE sp_null_run")
+            .unwrap();
+
+        // 2. Forging a distinct `agent_run_id = R3` on entry 5 while the thread
+        //    revision still records `run_...02` must also fail on both backends.
+        db.execute_batch("SAVEPOINT sp_forged_run").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            [&stripped_json],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
+            [],
+        )
+        .unwrap();
+        check(
+            false,
+            "keeper entry forged agent_run_id mismatched with revision",
+        );
+        db.execute_batch("ROLLBACK TO sp_forged_run; RELEASE sp_forged_run")
+            .unwrap();
+
+        // 3. Clearing `agent_run_id = NULL` on BOTH `chat_entries` and `revisions`
+        //    for a direct Keeper append must still fail (Keeper appends require a run).
+        db.execute_batch("SAVEPOINT sp_both_null").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET agent_run_id=NULL, branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            [&stripped_json],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE revisions SET agent_run_id=NULL WHERE space_seq=6",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_entries SET egress_anchor_seq=5 WHERE entry_seq=6",
+            [],
+        )
+        .unwrap();
+        check(
+            false,
+            "direct keeper append with NULL run on both entry and revision",
+        );
+        db.execute_batch("ROLLBACK TO sp_both_null; RELEASE sp_both_null")
+            .unwrap();
+
+        // 4. Positive control: matching run change on BOTH `chat_entries` and
+        //    `revisions` legitimately resets Keeper scope (updating child entry 6
+        //    to the same new run so it inherits anchor 5).
+        db.execute_batch("SAVEPOINT sp_legit_reset").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', branch_egress_json=?1, egress_anchor_seq=5 WHERE entry_seq=5",
+            [&stripped_json],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE revisions SET agent_run_id='run_00000000000000000000000000000003' WHERE space_seq IN (6, 7)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000003', egress_anchor_seq=5 WHERE entry_seq=6",
+            [],
+        )
+        .unwrap();
+        check(
+            true,
+            "legitimate keeper run change matching thread revision",
+        );
+        db.execute_batch("ROLLBACK TO sp_legit_reset; RELEASE sp_legit_reset")
+            .unwrap();
+
+        // 5. Keeper thread carrying coarse `class_scopes(Skill)` must fail closed.
+        let mut skill_scope = BranchEgressScope::default();
+        skill_scope.insert_class_scope(ClassEgressScope {
+            space_id: SpaceId::parse("sp_00000000000000000000000000000001").unwrap(),
+            project: None,
+            class: notarium_core::classes::DocClass::Skill,
+        });
+        let skill_json = serde_json::to_string(&skill_scope).unwrap();
+        db.execute_batch("SAVEPOINT sp_keeper_skill").unwrap();
+        db.execute(
+            "UPDATE chat_entries SET branch_egress_json=?1 WHERE entry_seq=3",
+            [&skill_json],
+        )
+        .unwrap();
+        check(false, "keeper thread with coarse class_scopes(Skill)");
+        db.execute_batch("ROLLBACK TO sp_keeper_skill; RELEASE sp_keeper_skill")
+            .unwrap();
     }
 }

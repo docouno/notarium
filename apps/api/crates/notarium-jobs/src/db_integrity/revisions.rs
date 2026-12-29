@@ -1315,6 +1315,7 @@ struct ThreadChange {
     leaf: i64,
     keeper: bool,
     consume: bool,
+    run: Option<Key>,
     event: ChatEvent,
 }
 
@@ -1809,10 +1810,13 @@ impl Partition<'_> {
                     .thread_changes
                     .remove(&event)
                     .ok_or_else(invalid_history)?;
+                let entry_run = agent_run.map(|id| key(&[id]));
                 if !matches!(change.event, ChatEvent::LoggedThread(thread) if thread == id)
                     || change.leaf != seq
                     || change.revision == key(&[owner, rev])
                     || (change.consume && !handoff)
+                    || change.run != entry_run
+                    || (change.keeper && !change.consume && agent_run.is_none())
                 {
                     return Err(invalid_history());
                 }
@@ -2003,11 +2007,15 @@ impl Partition<'_> {
                 if let Some(sequence) = change
                     && let RevisionMetadataPayload::Thread(t) = &value
                 {
+                    let rev_run = r
+                        .opt_text(const { col("revisions", "agent_run_id") })?
+                        .map(|id| key(&[id]));
                     let change = ThreadChange {
                         revision: key(&[owner, rev]),
                         leaf: t.head_leaf_seq.get() as i64,
                         keeper: t.kind == ChatThreadKind::KeeperLog,
                         consume: false,
+                        run: rev_run,
                         event: ChatEvent::RevisionOnly,
                     };
                     if self
@@ -2683,6 +2691,7 @@ mod tests {
                 leaf: 1,
                 keeper: false,
                 consume: false,
+                run: None,
                 event,
             });
             let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {

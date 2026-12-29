@@ -236,7 +236,7 @@ async fn admit_proposal_targets(
             // Carry the exact FolderRef and provider-visible prefix into the
             // plan. A concurrent rename must not redirect a second lookup.
             return Ok(AdmittedProposalTarget::Project(
-                note_tools::ProjectRoute::new(&scope, project)?,
+                note_tools::new_project_route(&scope, project)?,
             ));
         }
         ToolName::LinkMany => organize::validate_link_proposal_input(call.tool, args)?,

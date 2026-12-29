@@ -201,6 +201,10 @@ impl ControlService {
         {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
+        notarium_core::ports::mcp_journal::validate_mcp_journal_json(
+            &record.key.operation,
+            &record.safe_result,
+        )?;
         let effect = match serde_json::to_value(record.effect)
             .map_err(|_| invalid(ValidationReason::InvalidState))?
         {

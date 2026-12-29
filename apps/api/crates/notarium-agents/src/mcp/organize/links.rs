@@ -92,36 +92,9 @@ struct TargetAlias {
 /// `link_many` retries. User strings (`relation`, target titles) stay out of
 /// the control journal and are re-bound via digests from the caller arguments
 /// and canonical metadata on execution/replay.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct JournaledLinkPlan {
-    scope: HistoryScope,
-    source: NoteId,
-    source_class: DocClass,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    source_project: Option<FolderId>,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    expected_revision: Option<RevisionId>,
-    target: JournaledTarget,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-enum JournaledTarget {
-    Stable {
-        note: NoteId,
-        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-        project: Option<FolderId>,
-        class: DocClass,
-        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-        alias_revision: Option<RevisionId>,
-        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-        alias_title_digest: Option<ContentDigest>,
-    },
-    Authored {
-        name_digest: ContentDigest,
-    },
-}
+use notarium_core::ports::mcp_journal::{
+    JournaledLinkPlan, JournaledLinkTarget as JournaledTarget,
+};
 
 fn title_digest(domain: &str, value: &str) -> ContentDigest {
     derive_digest(domain, &[value.as_bytes()])

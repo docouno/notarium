@@ -474,6 +474,126 @@ async fn state_import(pg: bool) {
     if let TargetRecord::ProviderCallLog { policy_epochs, .. } = &mut bad_policy_epochs {
         *policy_epochs = "{}".into();
     }
+    let mut non_canonical_scope_id = base_valid_call(106);
+    if let TargetRecord::ProviderCallLog { scope_id, .. } = &mut non_canonical_scope_id {
+        let scope = notarium_core::model::HistoryScope {
+            space_id: space.clone(),
+            incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([1; 16]),
+        };
+        *scope_id = format!("  {}  ", serde_json::to_string(&scope).unwrap());
+    }
+    let mut legacy_start_plan = serde_json::to_value(
+        notarium_core::ports::mcp_journal::McpJournalEntry::StartEpisode(
+            notarium_core::ports::mcp_journal::StartEpisodePlan {
+                expected: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                requested: EpisodeId::from_bytes([1; 16]),
+                project: Some(FolderRef {
+                    space_id: space.clone(),
+                    folder_id: FolderId::from_bytes([2; 16]),
+                }),
+                role: None,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ),
+    )
+    .unwrap();
+    legacy_start_plan["plan"]["requested"] = serde_json::json!("abcdefghijkl");
+    let legacy_start_plan_json = serde_json::to_string(&legacy_start_plan).unwrap();
+
+    let mut legacy_start_folder = serde_json::to_value(
+        notarium_core::ports::mcp_journal::McpJournalEntry::StartEpisode(
+            notarium_core::ports::mcp_journal::StartEpisodePlan {
+                expected: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                requested: EpisodeId::from_bytes([1; 16]),
+                project: Some(FolderRef {
+                    space_id: space.clone(),
+                    folder_id: FolderId::from_bytes([2; 16]),
+                }),
+                role: None,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ),
+    )
+    .unwrap();
+    legacy_start_folder["plan"]["project"]["space_id"] = serde_json::json!("abcdefghijkl");
+    let legacy_start_folder_json = serde_json::to_string(&legacy_start_folder).unwrap();
+
+    let valid_start_plan_json = serde_json::to_string(
+        &notarium_core::ports::mcp_journal::McpJournalEntry::StartEpisode(
+            notarium_core::ports::mcp_journal::StartEpisodePlan {
+                expected: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                requested: EpisodeId::from_bytes([1; 16]),
+                project: None,
+                role: None,
+                expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+            },
+        ),
+    )
+    .unwrap();
+
+    let spaces_4096: Vec<SpaceId> = (0u16..4096)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[0] = 0x77;
+            b[14..16].copy_from_slice(&i.to_be_bytes());
+            SpaceId::from_bytes(b)
+        })
+        .collect();
+    let spaces_4096_json = serde_json::to_string(&spaces_4096).unwrap();
+    let mut spaces_4097 = spaces_4096;
+    spaces_4097.push(SpaceId::from_bytes([0x88; 16]));
+    let spaces_4097_json = serde_json::to_string(&spaces_4097).unwrap();
+
+    let valid_system_role_json = serde_json::to_string(&notarium_core::ports::AbilityRef {
+        identity: notarium_core::ports::AbilityIdentity::System {
+            name: "default".into(),
+        },
+        scope: notarium_core::ports::AbilityScope::System,
+        revision: notarium_core::ids::RevisionId::from_bytes([9; 16]),
+    })
+    .unwrap();
+    let valid_budgets_json =
+        serde_json::to_string(&notarium_core::ports::RunLimits::HARD_CEILING).unwrap();
+
+    // Positive boundary control: exactly 4,096 unique native v1 SpaceIds in
+    // `selected_spaces` and a valid typed `McpDedup` `StartEpisode` plan must
+    // import cleanly on both SQLite and PostgreSQL.
+    {
+        let mut boundary_import = f.store.begin_target_import(restore()).await.unwrap();
+        boundary_import
+            .append(&[
+                TargetRecord::Pats {
+                    token_id: "0123456789aa".into(),
+                    secret_hash: vec![9; 32],
+                    user_id: owner.clone(),
+                    name: "max-4096-spaces-pat".into(),
+                    scope: "read".into(),
+                    selected_spaces: Some(spaces_4096_json),
+                    expires_at: None,
+                    revoked_at: None,
+                    last_used_at: None,
+                    created_at: 1,
+                    ability_write: 0,
+                },
+                TargetRecord::McpDedup {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    request_key: CommandKey::from_bytes([115; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    operation: "start_session".into(),
+                    safe_result: valid_start_plan_json.clone(),
+                    effect: "none".into(),
+                    expires_at: 100,
+                    state: "committed".into(),
+                    owner_call: None,
+                },
+            ])
+            .await
+            .expect("4096 selected_spaces and valid StartEpisode plan must pass validation");
+        // Discard without committing so the main restore state below stays pristine.
+        drop(boundary_import);
+    }
+
     // Legacy non-v1 identifiers and recovery-stalling payloads across TargetRecord
     // variants must be rejected at import time on both SQLite and PostgreSQL.
     for (label, bad_record) in [
@@ -548,6 +668,10 @@ async fn state_import(pg: bool) {
             "negative provider_call_log.created_at",
             bad_negative_created_at,
         ),
+        (
+            "non-canonical provider_call_log.scope_id",
+            non_canonical_scope_id,
+        ),
         ("legacy provider_call_log.scope_id", bad_scope_id),
         (
             "malformed provider_call_log.policy_epochs",
@@ -610,12 +734,112 @@ async fn state_import(pg: bool) {
                 refresh_id: None,
                 resource_uri: "https://resource.example/".into(),
                 scope: "read".into(),
+                selected_spaces: Some("[\"abcdefghijkl\"]".into()),
+                issued_at: 1,
+                expires_at: 2,
+                revoked_at: None,
+                last_used_at: None,
+                ability_write: 0,
+            },
+        ),
+        (
+            "malformed oauth_access_tokens.selected_spaces",
+            TargetRecord::OauthAccessTokens {
+                token_id: "0123456789ae".into(),
+                token_hash: vec![1; 32],
+                grant_id: OAuthGrantId::from_bytes([108; 16]).to_string(),
+                family_id: None,
+                refresh_id: None,
+                resource_uri: "https://resource.example/".into(),
+                scope: "read".into(),
                 selected_spaces: Some("not-json".into()),
                 issued_at: 1,
                 expires_at: 2,
                 revoked_at: None,
                 last_used_at: None,
                 ability_write: 0,
+            },
+        ),
+        (
+            "4097 pats.selected_spaces exceeds cap",
+            TargetRecord::Pats {
+                token_id: "0123456789af".into(),
+                secret_hash: vec![1; 32],
+                user_id: owner.clone(),
+                name: "too-many-spaces-pat".into(),
+                scope: "read".into(),
+                selected_spaces: Some(spaces_4097_json),
+                expires_at: None,
+                revoked_at: None,
+                last_used_at: None,
+                created_at: 1,
+                ability_write: 0,
+            },
+        ),
+        (
+            "non-hex12 oauth_refresh_tokens.rotated_to",
+            TargetRecord::OauthRefreshTokens {
+                token_id: "0123456789a0".into(),
+                token_hash: vec![1; 32],
+                family_id: OAuthFamilyId::from_bytes([108; 16]).to_string(),
+                client_id: "client".into(),
+                issued_at: 1,
+                expires_at: 2,
+                used_at: Some(1),
+                revoked_at: None,
+                rotated_to: Some("Az09_-bcDE12".into()),
+            },
+        ),
+        (
+            "non-hex12 oauth_access_tokens.refresh_id",
+            TargetRecord::OauthAccessTokens {
+                token_id: "0123456789a1".into(),
+                token_hash: vec![1; 32],
+                grant_id: OAuthGrantId::from_bytes([108; 16]).to_string(),
+                family_id: None,
+                refresh_id: Some("Az09_-bcDE12".into()),
+                resource_uri: "https://resource.example/".into(),
+                scope: "read".into(),
+                selected_spaces: None,
+                issued_at: 1,
+                expires_at: 2,
+                revoked_at: None,
+                last_used_at: None,
+                ability_write: 0,
+            },
+        ),
+        (
+            "malformed oauth_clients.redirect_uris",
+            TargetRecord::OauthClients {
+                client_id: "bad-client".into(),
+                kind: "public".into(),
+                redirect_uris: "not-a-json-array".into(),
+                client_name: "Bad Client".into(),
+                metadata_uri: None,
+                metadata_digest: None,
+                cache_expires_at: Some(100),
+                activated_at: None,
+                created_at: 1,
+                last_seen_at: Some(1),
+            },
+        ),
+        (
+            "legacy oidc_transactions.bound_user",
+            TargetRecord::OidcTransactions {
+                transaction_id: RequestId::from_bytes([109; 16]).to_string(),
+                state_hash: vec![1; 32],
+                nonce_hash: vec![1; 32],
+                flow_context_hash: vec![1; 32],
+                key_id: KeyId::from_derived([1; 12]).to_string(),
+                issuer: "https://idp.example/".into(),
+                client_id: "client".into(),
+                redirect_uri: "https://app.example/cb".into(),
+                purpose: "link".into(),
+                bound_user: Some("abcdefghijkl".into()),
+                browser_binding_hash: vec![1; 32],
+                expires_at: 2,
+                consumed_at: None,
+                created_at: 1,
             },
         ),
         (
@@ -674,8 +898,68 @@ async fn state_import(pg: bool) {
                 request_key: CommandKey::from_bytes([110; 16]).to_string(),
                 request_hash: vec![1; 32],
                 operation: "get_note".into(),
-                safe_result: "{}".into(),
+                safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                 effect: "read".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "malformed mcp_dedup.safe_result",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([111; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "start_session".into(),
+                safe_result: "not-json".into(),
+                effect: "none".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "legacy EpisodeId inside mcp_dedup.safe_result StartEpisode",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([112; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "start_session".into(),
+                safe_result: legacy_start_plan_json,
+                effect: "none".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "legacy FolderRef inside mcp_dedup.safe_result StartEpisode",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([113; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "start_session".into(),
+                safe_result: legacy_start_folder_json,
+                effect: "none".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "mismatched operation for mcp_dedup.safe_result StartEpisode",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([114; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "create_note".into(),
+                safe_result: valid_start_plan_json,
+                effect: "none".into(),
                 expires_at: 100,
                 state: "committed".into(),
                 owner_call: None,
@@ -685,9 +969,9 @@ async fn state_import(pg: bool) {
             "legacy provider_preferences.model_id",
             TargetRecord::ProviderPreferences {
                 owner_id: owner.clone(),
-                scope_kind: "account".into(),
+                scope_kind: "personal".into(),
                 scope_id: owner.clone(),
-                model_kind: "chat".into(),
+                model_kind: "completion".into(),
                 resource_id: res_id.clone(),
                 model_id: "abcdefghijkl".into(),
                 revision: 1,
@@ -705,11 +989,11 @@ async fn state_import(pg: bool) {
                 config_revision: 1,
                 cron_expr: "0 * * * *".into(),
                 timezone: "UTC".into(),
-                approved_role: "{}".into(),
+                approved_role: valid_system_role_json,
                 approved_skills: "[]".into(),
                 paused_reason: None,
                 write_class_mask: 0,
-                budgets: "{}".into(),
+                budgets: valid_budgets_json,
                 misfire_policy: "skip".into(),
                 next_slot_utc_ms: Some(1_000),
                 deleted_at: None,

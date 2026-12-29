@@ -2983,16 +2983,7 @@ fn role_scope_matches_project(scope: &AbilityScope, project: Option<&FolderRef>)
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RoleBindPlan {
-    already_active: bool,
-    role: AbilityRef,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    project_hint: Option<FolderRef>,
-    clear_project_hint: bool,
-    expected_project_hint: ExpectedEpisodeProject,
-}
+use notarium_core::ports::mcp_journal::BindEpisodeRolePlan as RoleBindPlan;
 
 async fn replay_bind_episode_role(
     call: &ToolCallContext<'_>,

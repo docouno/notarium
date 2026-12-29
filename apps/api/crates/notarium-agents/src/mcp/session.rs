@@ -18,15 +18,15 @@ use notarium_core::{
     ids::{ControlRevision, EpisodeId},
     model::{FolderRef, NoteRef},
     ports::{
-        AbilityRef, AccountMutation, AgentEpisode, BearerScope, CatalogDisclosure,
-        ControlPageRequest, EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult,
-        ExpectedEpisodeProject, GetNote, MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot,
-        NoteSnapshot, PageLimit, ProjectBootstrapSnapshot, ProviderErrorCode, SpaceContext,
-        StartEpisode, format_project_handle,
+        AccountMutation, AgentEpisode, BearerScope, CatalogDisclosure, ControlPageRequest,
+        EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult, ExpectedEpisodeProject, GetNote,
+        MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot, NoteSnapshot, PageLimit,
+        ProjectBootstrapSnapshot, ProviderErrorCode, SpaceContext, StartEpisode,
+        format_project_handle,
     },
     receipt::{AwaitWatermarks, CausalBasis},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
@@ -62,17 +62,7 @@ struct SessionLocator {
     name: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StartPlan {
-    expected: ControlRevision,
-    requested: EpisodeId,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    project: Option<FolderRef>,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    role: Option<AbilityRef>,
-    expected_project_hint: ExpectedEpisodeProject,
-}
+use notarium_core::ports::mcp_journal::StartEpisodePlan as StartPlan;
 
 pub(super) async fn handle(
     call: &mut ToolCallContext<'_>,

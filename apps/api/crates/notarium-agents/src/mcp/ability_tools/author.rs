@@ -402,15 +402,11 @@ async fn verify_ability_replay_write(
     Ok(true)
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateAbilityPlan {
-    history: HistoryScope,
-    scope: AbilityScope,
-    destination: NoteDestination,
-    note_id: NoteId,
-    resolved_skills: Vec<AbilityIdentity>,
-}
+use notarium_core::ports::mcp_journal::{
+    CreateAbilityPlan, DeleteAbilityPlan, EditAbilityPlan as EditContentPlan,
+    MuteAbilityMode as MutePlanMode, MuteAbilityPlan, MuteAbilityTarget as MuteTarget,
+    NoteSpaceAnchorPlan as NoteSpaceAnchor,
+};
 
 pub(super) async fn create(
     call: &mut ToolCallContext<'_>,
@@ -634,61 +630,6 @@ fn build_edit_plan(
         changes.push((CarrierEditOrigin::Body, carrier.body, body));
     }
     Ok(patch::plan(source, carrier.body, changes)?)
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoteSpaceAnchor {
-    note: NoteRef,
-    history: HistoryScope,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-enum MuteTarget {
-    System { name: String },
-    Note(NoteSpaceAnchor),
-}
-
-impl MuteTarget {
-    fn identity(&self) -> AbilityIdentity {
-        match self {
-            Self::System { name } => AbilityIdentity::System { name: name.clone() },
-            Self::Note(anchor) => AbilityIdentity::Note {
-                note: anchor.note.clone(),
-            },
-        }
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-enum MutePlanMode {
-    Live {
-        kind: AbilityKind,
-        version: AbilityVersion,
-    },
-    MissingUnmute,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MuteAbilityPlan {
-    target: MuteTarget,
-    mode: MutePlanMode,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditContentPlan {
-    identity: AbilityIdentity,
-    history: HistoryScope,
-    kind: AbilityKind,
-    version: AbilityVersion,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    resolved_skills: Option<Vec<AbilityIdentity>>,
-    rename_file: bool,
-    plan_digest: ContentDigest,
 }
 
 fn version_preconditions(version: &AbilityVersion) -> Preconditions {
@@ -1335,14 +1276,6 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
         "muted": muted,
         "skills": final_skills,
     }))
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeleteAbilityPlan {
-    history: HistoryScope,
-    note_id: NoteId,
-    version: AbilityVersion,
 }
 
 pub(super) async fn delete(

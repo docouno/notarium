@@ -877,7 +877,7 @@ target_tables! {
             client_id: String => text,
             redirect_uri: String => text,
             purpose: String => text,
-            bound_user: Option<String> => opt_text,
+            bound_user: Option<String> => opt_id(PrincipalId),
             browser_binding_hash: Vec<u8> => blob,
             expires_at: i64 => num,
             consumed_at: Option<i64> => num,

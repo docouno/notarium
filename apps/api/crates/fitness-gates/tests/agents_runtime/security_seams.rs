@@ -1828,7 +1828,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                         operation: "invocation".into(),
                         caller: None,
                     },
-                    safe_result: "true".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: AgentEffect::Write,
                     ttl_ms: 60_000,
                     tentative: false,

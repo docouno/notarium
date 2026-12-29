@@ -12542,7 +12542,7 @@ async fn authority_narrowing_chat_and_replay_seams(
             owner.clone(),
             McpDedupRecord {
                 key: owner_dedup_key.clone(),
-                safe_result: "{\"ok\":true}".into(),
+                safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                 effect: AgentEffect::Write,
                 ttl_ms: 60_000,
                 tentative: false,
@@ -12577,7 +12577,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                     foreign_caller.clone(),
                     McpDedupRecord {
                         key: owner_dedup_key.clone(),
-                        safe_result: "{\"forged\":true}".into(),
+                        safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                         effect: AgentEffect::None,
                         ttl_ms: 60_000,
                         tentative: false,
@@ -12602,7 +12602,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                         operation: "create_note".into(),
                         caller: None,
                     },
-                    safe_result: "{\"ok\":true}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: AgentEffect::Write,
                     ttl_ms: 60_000,
                     tentative: false,

@@ -709,6 +709,8 @@ fn check_sqlite_chat_entries(
                 WHERE q.space_id=e.space_id AND q.thread_id=e.thread_id
                   AND q.consumed_entry_seq=e.entry_seq AND q.status='consumed')
               AND e.parent_seq IS p.entry_seq
+              AND e.agent_run_id IS r.agent_run_id
+              AND (t.kind<>'keeper_log' OR c.command_kind='consume_chat_input' OR e.agent_run_id IS NOT NULL)
               AND e.revision_id<>r.rev_id AND e.created_space_seq>t.created_seq
               AND e.created_space_seq<=t.updated_seq AND (e.redacted_at_seq IS NULL OR
                 (typeof(e.redacted_at_seq)='integer' AND e.redacted_at_seq>e.created_space_seq
@@ -716,7 +718,8 @@ fn check_sqlite_chat_entries(
             e.kind,e.body_format,p.branch_depth,e.parent_seq,e.anc_16_seq,e.anc_256_seq,e.compacts_through,
             e.branch_egress_json,e.egress_anchor_seq,p.egress_anchor_seq,e.human_origin,
             c.command_kind='consume_chat_input',
-            t.kind='keeper_log' AND e.agent_run_id IS NOT p.agent_run_id
+            t.kind='keeper_log' AND e.agent_run_id IS NOT p.agent_run_id,
+            t.kind='keeper_log'
          FROM chat_entries e
          LEFT JOIN chat_entries p ON p.space_id=e.space_id AND p.thread_id=e.thread_id
            AND p.entry_seq=e.parent_seq
@@ -804,9 +807,16 @@ fn check_sqlite_chat_entries(
         let human_origin: i64 = entry.get(25).map_err(sql_error)?;
         let consume: bool = entry.get(26).map_err(sql_error)?;
         let reset = !consume && entry.get::<_, bool>(27).map_err(sql_error)?;
-        if let Some(child_scope) =
-            egress::scope(space, entry_seq, json, anchor, consume, human_origin)?
-        {
+        let keeper: bool = entry.get(28).map_err(sql_error)?;
+        if let Some(child_scope) = egress::scope(
+            space,
+            entry_seq,
+            json,
+            anchor,
+            consume,
+            human_origin,
+            keeper,
+        )? {
             if !reset && let Some(parent_anchor_seq) = parent_anchor {
                 let parent_raw: Option<String> = anchor_lookup
                     .query_row(params![space, thread, parent_anchor_seq], |row| {
@@ -2598,10 +2608,10 @@ mod tests {
         db.execute(
             "INSERT INTO revisions
                (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
-                parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-             VALUES ('s',zeroblob(16),'rev_00000000000000000000000000000001','thread','thr_00000000000000000000000000000001',1,1,NULL,?1,'principal_00000000000000000000000000000001',0,0),
-                    ('s',zeroblob(16),'rev_00000000000000000000000000000002','thread','thr_00000000000000000000000000000001',2,2,'rev_00000000000000000000000000000001',?2,'principal_00000000000000000000000000000001',0,0),
-                    ('s',zeroblob(16),'rev_00000000000000000000000000000003','thread','thr_00000000000000000000000000000001',3,3,'rev_00000000000000000000000000000002',?3,'principal_00000000000000000000000000000001',0,0)",
+                parent_rev_id,metadata_msgpack,actor_id,agent_run_id,created_at_sec,created_at_nsec)
+             VALUES ('s',zeroblob(16),'rev_00000000000000000000000000000001','thread','thr_00000000000000000000000000000001',1,1,NULL,?1,'principal_00000000000000000000000000000001',NULL,0,0),
+                    ('s',zeroblob(16),'rev_00000000000000000000000000000002','thread','thr_00000000000000000000000000000001',2,2,'rev_00000000000000000000000000000001',?2,'principal_00000000000000000000000000000001','run_00000000000000000000000000000002',0,0),
+                    ('s',zeroblob(16),'rev_00000000000000000000000000000003','thread','thr_00000000000000000000000000000001',3,3,'rev_00000000000000000000000000000002',?3,'principal_00000000000000000000000000000001',NULL,0,0)",
             [metadata(0), metadata(1), metadata(2)],
         ).unwrap();
         // A full queue from a previous run can coexist with a dismissal
@@ -2649,7 +2659,7 @@ mod tests {
             ("UPDATE chat_threads SET active_run_id=''", false),
             (
                 "UPDATE chat_entries SET agent_run_id='run_00000000000000000000000000000002' WHERE entry_seq=2",
-                true,
+                false,
             ),
             (
                 "UPDATE chat_entries SET human_origin=0 WHERE entry_seq=2",

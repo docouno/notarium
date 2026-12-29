@@ -396,7 +396,7 @@ pub(super) async fn settle(
     row.delivery_state = "settled".into();
     if !late {
         row.outcome = Some(outcome(result).into());
-        row.settled_at = Some(now);
+        row.settled_at = Some(now.max(row.created_at));
     }
     if error.is_some() || !late {
         row.diagnostic = error.map(|value| diagnostic(value).into());
@@ -458,7 +458,10 @@ pub(crate) fn validate_stored_call_log(row: &ProviderCallLogRow) -> Result<(), P
         return Err(invalid(ValidationReason::InvalidState));
     }
     if row.scope_id != "account" {
-        let _: notarium_core::model::HistoryScope = parse_closed(&row.scope_id)?;
+        let parsed: notarium_core::model::HistoryScope = parse_closed(&row.scope_id)?;
+        if serde_json::to_string(&parsed).ok().as_deref() != Some(row.scope_id.as_str()) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
     }
     let spaces: Vec<SpaceId> = parse_closed(&row.participating_spaces)?;
     if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {

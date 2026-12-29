@@ -190,9 +190,15 @@ impl Branches {
         let &(links, child) = self.recent.front().ok_or_else(bad_branch)?;
         let thread = self.thread.ok_or_else(bad_branch)?;
         let keeper_append = keeper && !consume;
-        if let Some(child_scope) =
-            egress::scope(space, self.seq, json, child.seq, consume, human_origin)?
-        {
+        if let Some(child_scope) = egress::scope(
+            space,
+            self.seq,
+            json,
+            child.seq,
+            consume,
+            human_origin,
+            keeper,
+        )? {
             let child_arc = Arc::new(child_scope);
             self.cache_scope(
                 thread,

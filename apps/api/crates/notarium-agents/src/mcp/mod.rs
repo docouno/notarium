@@ -435,13 +435,26 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 
 fn truncate_free_text(text: &str, max_bytes: usize) -> String {
     const ELLIPSIS: &str = "…[truncated]";
+    const VIEW_PREFIX: &str = "[nota view] ";
     if text.len() <= max_bytes {
         return text.to_owned();
     }
     if max_bytes <= ELLIPSIS.len() {
         return String::new();
     }
-    let cut = floor_char_boundary(text, max_bytes - ELLIPSIS.len());
+    let mut cut = floor_char_boundary(text, max_bytes - ELLIPSIS.len());
+    // Keep generated `[nota view] {...}\n` lines atomic so truncation never
+    // severs a serialized `viewRef` or inline view JSON block mid-token.
+    let line_start = text[..cut].rfind('\n').map_or(0, |idx| idx + 1);
+    let rest_of_line = &text[line_start..];
+    if rest_of_line.starts_with(VIEW_PREFIX) {
+        let line_end = rest_of_line
+            .find('\n')
+            .map_or(text.len(), |rel| line_start + rel);
+        if cut <= line_end {
+            cut = line_start.saturating_sub(1);
+        }
+    }
     let mut out = String::with_capacity(cut + ELLIPSIS.len());
     out.push_str(&text[..cut]);
     out.push_str(ELLIPSIS);
@@ -512,13 +525,13 @@ fn cap_free_text_in_value(value: &mut Value, max_str_bytes: usize) {
             for (k, v) in map.iter_mut() {
                 if k == "frontmatter" {
                     cap_all_strings_in_value(v, max_str_bytes);
-                } else if FREE_TEXT_FIELDS.contains(&k.as_str()) {
+                } else if FREE_TEXT_FIELDS.contains(&k.as_str()) && v.is_string() {
                     if let Value::String(s) = v
                         && s.len() > max_str_bytes
                     {
                         *s = truncate_free_text(s, max_str_bytes);
                     }
-                } else if FREE_TEXT_ARRAY_FIELDS.contains(&k.as_str()) {
+                } else if FREE_TEXT_ARRAY_FIELDS.contains(&k.as_str()) && v.is_array() {
                     if let Value::Array(arr) = v {
                         for item in arr.iter_mut() {
                             if let Value::String(s) = item
@@ -716,7 +729,58 @@ fn bounded_rendered_value(
         return parts.full;
     }
     let Some(fields) = display.as_object() else {
-        return crate::completion::bounded_tool_text_within(&parts.full, byte_cap, max_tokens);
+        match display {
+            Value::Array(items) => {
+                let mut lo = 0usize;
+                let mut hi = items.len();
+                let mut best: Option<String> = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if let Ok(rendered) =
+                        render_tool_display(tool, &Value::Array(items[..mid].to_vec()))
+                        && fits(&rendered)
+                    {
+                        best = Some(rendered);
+                        lo = mid + 1;
+                    } else if mid == 0 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if let Some(rendered) = best {
+                    return rendered;
+                }
+            }
+            Value::String(s) => {
+                let mut lo = 0usize;
+                let mut hi = s.len();
+                let mut best: Option<String> = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let candidate = Value::String(truncate_free_text(s, mid));
+                    if let Ok(rendered) = render_tool_display(tool, &candidate)
+                        && fits(&rendered)
+                    {
+                        best = Some(rendered);
+                        lo = mid + 1;
+                    } else if mid == 0 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if let Some(rendered) = best {
+                    return rendered;
+                }
+            }
+            _ => {}
+        }
+        return crate::completion::bounded_tool_text_within(
+            &format!("## {}", tool.name()),
+            byte_cap,
+            max_tokens,
+        );
     };
 
     // 1. Try truncating ONLY free-text string fields inside the structured JSON
@@ -2434,7 +2498,7 @@ impl<'a> ToolCallContext<'a> {
         Ok(())
     }
 
-    pub(super) async fn lookup_journal<T: DeserializeOwned>(
+    pub(super) async fn lookup_journal<T: McpJournalPayload>(
         &self,
         label: &str,
     ) -> Result<Option<T>, PortError> {
@@ -2442,7 +2506,7 @@ impl<'a> ToolCallContext<'a> {
             .await
     }
 
-    async fn lookup_journal_with_key<T: DeserializeOwned>(
+    async fn lookup_journal_with_key<T: McpJournalPayload>(
         &self,
         label: &str,
         request_key: &CommandKey,
@@ -2463,12 +2527,11 @@ impl<'a> ToolCallContext<'a> {
         else {
             return Ok(None);
         };
-        serde_json::from_str(&hit.safe_result)
-            .map(Some)
-            .map_err(|_| invalid(ValidationReason::InvalidState))
+        let entry = validate_mcp_journal_json(self.tool.name(), &hit.safe_result)?;
+        T::from_entry(entry).map(Some)
     }
 
-    async fn record_journal_with_key<T: Serialize + DeserializeOwned>(
+    async fn record_journal_with_key<T: McpJournalPayload>(
         &self,
         label: &str,
         request_key: &CommandKey,
@@ -2479,7 +2542,7 @@ impl<'a> ToolCallContext<'a> {
             .await
     }
 
-    async fn record_journal_entry<T: Serialize + DeserializeOwned>(
+    async fn record_journal_entry<T: McpJournalPayload>(
         &self,
         label: &str,
         request_key: &CommandKey,
@@ -2495,8 +2558,8 @@ impl<'a> ToolCallContext<'a> {
             operation: self.tool.name().to_owned(),
             caller: Some(self.call_id.clone()),
         };
-        let safe_result =
-            serde_json::to_string(plan).map_err(|_| invalid(ValidationReason::InvalidState))?;
+        let safe_result = serde_json::to_string(&plan.to_entry())
+            .map_err(|_| invalid(ValidationReason::InvalidState))?;
         let hit = self
             .registry
             .control
@@ -2520,8 +2583,8 @@ impl<'a> ToolCallContext<'a> {
                 plans.push(dedup_key);
             }
         }
-        let parsed = serde_json::from_str(&hit.safe_result)
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        let entry = validate_mcp_journal_json(self.tool.name(), &hit.safe_result)?;
+        let parsed = T::from_entry(entry)?;
         Ok((parsed, hit.replayed))
     }
 
@@ -2608,10 +2671,7 @@ impl<'a> ToolCallContext<'a> {
         false
     }
 
-    async fn journal_plan<
-        T: Serialize + DeserializeOwned,
-        F: Future<Output = Result<T, PortError>>,
-    >(
+    async fn journal_plan<T: McpJournalPayload, F: Future<Output = Result<T, PortError>>>(
         &self,
         label: &str,
         build: impl FnOnce() -> F,
@@ -2621,7 +2681,7 @@ impl<'a> ToolCallContext<'a> {
     }
 
     async fn journal_plan_with_key<
-        T: Serialize + DeserializeOwned,
+        T: McpJournalPayload,
         F: Future<Output = Result<T, PortError>>,
     >(
         &self,
@@ -3668,7 +3728,7 @@ mod tests {
                     {
                         "ref": "note:sp_0123456789abcdef0123456789abcdef:nt_11111111111111111111111111111111",
                         "versionToken": skill_token,
-                        "instructions": "caf\u{00e9} \u{2014} \u{1f9ed} text. ".repeat(1_200),
+                        "instructions": "caf\u{00e9} \u{2014} \u{1f9ed} text. ".repeat(1_800),
                     },
                     {
                         "ref": "note:sp_0123456789abcdef0123456789abcdef:nt_22222222222222222222222222222222",
@@ -3686,6 +3746,9 @@ mod tests {
         assert!(bounded_use_role.len() <= 32 * 1024);
         assert!(bounded_use_role.contains(role_token));
         assert!(bounded_use_role.contains(skill_token));
+        assert!(bounded_use_role.contains("\"displayTruncated\": true"));
+        assert!(bounded_use_role.contains("…[truncated]"));
+        assert!(bounded_use_role.contains("caf\u{00e9}"));
         assert_all_json_blocks_valid("use_role nested skills", &bounded_use_role);
         let bounded_use_role_tight = use_role_result.bounded_display(600, 300);
         assert!(bounded_use_role_tight.len() <= 600);
@@ -3775,6 +3838,53 @@ mod tests {
         assert!(bounded_fm.contains("Short body."));
         assert!(bounded_fm.contains("\"displayTruncated\": true"));
         assert_all_json_blocks_valid("get_note huge frontmatter", &bounded_fm);
+
+        // 8. `get_note` concise display containing an embedded `[nota view] {...}`
+        //    line straddling the 32 KiB cut must never sever `viewRef` or inline
+        //    view JSON mid-token: when the cut lands inside `[nota view]` it is
+        //    dropped atomically, and when the full line fits it stays intact.
+        let view_ref = "nt_11111111111111111111111111111111:vk_22222222222222222222222222222222";
+        let view_line = format!(
+            "[nota view] {{\"block\":1,\"viewRef\":\"{view_ref}\",\"status\":\"ready\",\"rows\":[]}}"
+        );
+        for (prefix_len, expect_view_present) in [(32_350usize, false), (32_152usize, true)] {
+            let view_content = format!(
+                "{}\n{view_line}\n{}",
+                "A".repeat(prefix_len),
+                "B".repeat(256)
+            );
+            let concise_view_note = McpToolResult::new(
+                ToolName::GetNote,
+                json!({
+                    "noteId": "nt_11111111111111111111111111111111",
+                    "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                    "versionToken": "rev_fedcba9876543210fedcba9876543210",
+                    "class": "user-doc",
+                    "path": "a.md",
+                    "title": "A",
+                    "content": view_content,
+                }),
+                None,
+                BranchEgressScope::default(),
+            )
+            .unwrap();
+            let bounded_view = concise_view_note.bounded_display(32 * 1024, 16_384);
+            assert!(bounded_view.len() <= 32 * 1024);
+            assert!(bounded_view.contains("\"displayTruncated\": true"));
+            assert_all_json_blocks_valid("get_note concise embedded nota view", &bounded_view);
+            if expect_view_present {
+                assert!(
+                    bounded_view.contains(view_ref),
+                    "complete [nota view] line fitting within budget must preserve intact viewRef"
+                );
+            } else {
+                assert!(
+                    !bounded_view.contains("[nota view]"),
+                    "atomic [nota view] boundary must drop rather than sever viewRef: {bounded_view}"
+                );
+                assert!(!bounded_view.contains("vk_2222"));
+            }
+        }
     }
 
     #[test]

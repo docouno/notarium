@@ -106,6 +106,108 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     assert_eq!(payload["viewRowsTruncated"], true);
     assert_eq!(payload["links"]["edges"][0]["from"], note);
 
+    // Real `get_note` path (concise and detailed) with a valid `nota` view
+    // straddling the 32 KiB display cap must never sever `[nota view]` JSON
+    // or `viewRef` mid-token.
+    let boundary_body = format!(
+        "# Boundary View\n\n{}\n\n```nota\nname: Boundary table\ntype: table\n```\n\n{}\n",
+        "A".repeat(32_152),
+        "B".repeat(256),
+    );
+    let boundary_created = call(
+        fixture,
+        account,
+        143,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": boundary_body,
+        }),
+    )
+    .await
+    .unwrap();
+    let boundary_note_id = boundary_created.structured_content["noteId"]
+        .as_str()
+        .unwrap();
+    let check_bounded_json_and_views = |label: &str, text: &str| -> Value {
+        let mut rest = text;
+        let mut merged = serde_json::Map::new();
+        let mut blocks = 0usize;
+        while let Some(start) = rest.find("```json\n") {
+            let after = &rest[start + "```json\n".len()..];
+            let end = after
+                .find("\n```")
+                .unwrap_or_else(|| panic!("{label}: unterminated json fence: {text}"));
+            let parsed: Value = serde_json::from_str(&after[..end])
+                .unwrap_or_else(|e| panic!("{label}: invalid json block ({e}): {}", &after[..end]));
+            if let Some(obj) = parsed.as_object() {
+                for (k, v) in obj {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            blocks += 1;
+            rest = &after[end + "\n```".len()..];
+        }
+        assert!(
+            blocks > 0,
+            "{label}: expected at least one valid json block"
+        );
+        if let Some(content) = merged.get("content").and_then(Value::as_str) {
+            for line in content.lines() {
+                if let Some(raw_view) = line.strip_prefix("[nota view] ") {
+                    let parsed: Value = serde_json::from_str(raw_view).unwrap_or_else(|e| {
+                        panic!("{label}: severed [nota view] line ({e}): {line}")
+                    });
+                    assert!(
+                        parsed.get("viewRef").and_then(Value::as_str).is_some(),
+                        "{label}: missing intact viewRef in {line}"
+                    );
+                } else {
+                    assert!(
+                        !line.contains("[nota view]"),
+                        "{label}: partial [nota view] prefix survived truncation: {line}"
+                    );
+                }
+            }
+        }
+        Value::Object(merged)
+    };
+    let concise_view = call(
+        fixture,
+        account,
+        144,
+        "get_note",
+        json!({"ref": boundary_note_id, "responseFormat": "concise"}),
+    )
+    .await
+    .unwrap();
+    let bounded_concise = concise_view.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_concise.len() <= 32 * 1024);
+    let parsed_concise = check_bounded_json_and_views("get_note concise", &bounded_concise);
+    assert_eq!(parsed_concise["displayTruncated"], true);
+
+    let detailed_view = call(
+        fixture,
+        account,
+        145,
+        "get_note",
+        json!({"ref": boundary_note_id, "responseFormat": "detailed"}),
+    )
+    .await
+    .unwrap();
+    let expected_view_ref = detailed_view.structured_content["views"][0]["viewRef"]
+        .as_str()
+        .unwrap();
+    let bounded_detailed = detailed_view.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_detailed.len() <= 32 * 1024);
+    let parsed_detailed = check_bounded_json_and_views("get_note detailed", &bounded_detailed);
+    assert_eq!(parsed_detailed["displayTruncated"], true);
+    assert!(
+        bounded_detailed.contains(expected_view_ref),
+        "detailed get_note must retain intact viewRef inside views: {bounded_detailed}"
+    );
+
     let found = call(
         fixture,
         account,

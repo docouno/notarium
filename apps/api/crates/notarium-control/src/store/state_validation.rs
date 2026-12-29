@@ -200,6 +200,10 @@ fn scope(kind: &str, id: &str, space: &str, owner: &str) -> Result<(), PortError
 }
 pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
     match record {
+        TargetRecord::OauthClients { redirect_uris, .. } => {
+            let _: Vec<String> = serde_json::from_str(redirect_uris)
+                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        }
         TargetRecord::Pats {
             scope,
             selected_spaces,
@@ -782,6 +786,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 ("shared" | "committed", None) => {}
                 _ => return Err(invalid(ValidationReason::InvalidState)),
             }
+            notarium_core::ports::mcp_journal::validate_mcp_journal_json(operation, safe_result)?;
         }
         TargetRecord::AgentScheduleRuns {
             slot_utc_ms,

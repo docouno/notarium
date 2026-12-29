@@ -436,12 +436,7 @@ fn nota_fences(
         .collect()
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct JournaledViewSchema {
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    revision: Option<RevisionId>,
-}
+use notarium_core::ports::mcp_journal::ViewSchemaPlan as JournaledViewSchema;
 
 enum SchemaJournalError {
     Engine(PortError),

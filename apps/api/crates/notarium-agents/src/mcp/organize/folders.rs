@@ -3,7 +3,7 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{EpisodeId, FolderId, RevisionId},
-    model::{FolderRef, HistoryScope},
+    model::FolderRef,
     ports::{
         ClassEgressScope, FolderEgressScope, FolderSnapshot, FolderWriteOutcome, MoveFolder,
         Mutation, Preconditions, RenameFolder, RenameProject, SpaceContext, TrashedFolderAncestry,
@@ -11,7 +11,7 @@ use notarium_core::{
 };
 use notarium_syntax::ability::project_slug_key;
 use notarium_syntax::unicode::PortableFilename;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::{
@@ -45,31 +45,9 @@ struct RenameProjectArgs {
     display_name: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct FolderRoute {
-    scope: HistoryScope,
-    folder: FolderId,
-    revision: RevisionId,
-    mutation_class: DocClass,
-    is_project: bool,
-    contains_project: bool,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    addressed_project: Option<FolderId>,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    planned_project: Option<FolderId>,
-    space_metadata_probed: bool,
-    operation: FolderOperation,
-    ancestor_revisions: Vec<(FolderId, RevisionId)>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-enum FolderOperation {
-    Move { parent: FolderId },
-    Rename,
-    RenameProject,
-}
+use notarium_core::ports::mcp_journal::{
+    FolderOperationPlan as FolderOperation, FolderRoutePlan as FolderRoute,
+};
 
 enum ParsedFolderArgs {
     Move(MoveArgs),
@@ -106,7 +84,26 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
     }
 }
 
-impl FolderRoute {
+trait FolderRouteExt: Sized {
+    fn requires_space_wide_post_write(&self, name: ToolName) -> bool;
+    async fn confine_post_write(
+        &self,
+        call: &ToolCallContext<'_>,
+        post_scope: SpaceContext,
+        name: ToolName,
+    ) -> Result<SpaceContext, PortError>;
+    fn new(
+        source: FolderSnapshot,
+        mutation_class: DocClass,
+        operation: FolderOperation,
+        destination: Option<&FolderSnapshot>,
+        addressed_project: Option<FolderId>,
+        space_metadata_probed: bool,
+        contains_project: bool,
+    ) -> Result<Self, PortError>;
+}
+
+impl FolderRouteExt for FolderRoute {
     fn requires_space_wide_post_write(&self, name: ToolName) -> bool {
         self.addressed_project.is_none()
             || self.space_metadata_probed
@@ -828,6 +825,7 @@ async fn folder_receipt(
 
 #[cfg(test)]
 mod tests {
+    use super::FolderRouteExt;
     use super::corpus::strip_folder_prefix;
 
     #[test]

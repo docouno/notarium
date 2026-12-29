@@ -302,6 +302,30 @@ async fn accounting(pg: bool) {
         admit(&fixture.store, 62, 1, future + 3).await,
         Err(PortError::Domain(DomainError::RateLimited { .. }))
     ));
+    // A backward host clock step between reserve and settle must clamp
+    // `settled_at >= created_at` so backup/fsck/restore validation succeeds.
+    let clock_window = window(future).unwrap().1 + 60_000;
+    let created_at = clock_window + 10_000;
+    admit(&fixture.store, 63, 10, created_at).await.unwrap();
+    finish(
+        &fixture.store,
+        63,
+        exact(5, 5),
+        ProviderOutcome::Completed,
+        clock_window + 5_000,
+    )
+    .await;
+    let mut tx = fixture
+        .store
+        .write(OperationBudget::new(budget()))
+        .await
+        .unwrap();
+    let clamped = call(tx.inner_mut(), &RequestId::from_bytes([63; 16]))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(clamped.settled_at, Some(created_at));
+    validate_stored_call_log(&clamped).expect("clamped backward-clock row must validate cleanly");
     fixture.close().await;
 }
 #[tokio::test]

@@ -12,7 +12,7 @@ use notarium_core::{
     },
     receipt::{CausalBasis, ReceiptSet},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{EgressTarget, ToolCallContext, ToolName, corpus, decode, invalid, session};
@@ -29,65 +29,26 @@ pub(super) use proposal::{
 
 /// Resolve a project once under the grant that supplied the path. Store only
 /// the stable reference, history, prefix digest and Space probe requirement.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ProjectRoute {
-    pub(super) reference: FolderRef,
-    pub(super) scope: HistoryScope,
-    pub(super) project_prefix_digest: (u16, notarium_core::ids::ContentDigest),
-    pub(super) leaf_prefix_digest: notarium_core::ids::ContentDigest,
-    pub(super) space_metadata_probed: bool,
-}
+pub(in crate::mcp) use notarium_core::ports::mcp_journal::NoteRoutePlan as NoteRoute;
+pub(super) use notarium_core::ports::mcp_journal::ProjectRoutePlan as ProjectRoute;
+use notarium_core::ports::mcp_journal::{
+    DirectNoteRoutePlan as DirectNoteRoute, DirectProofPlan as DirectProof,
+};
 
-impl ProjectRoute {
-    pub(super) fn new(scope: &SpaceContext, project: ProjectInfo) -> Result<Self, PortError> {
-        if project.folder.space_id != scope.scope().space_id {
-            return Err(invalid(ValidationReason::ScopeMismatch));
-        }
-        Ok(Self {
-            reference: project.folder,
-            scope: scope.scope().clone(),
-            project_prefix_digest: corpus::project_prefix_digest(&project.path)?,
-            leaf_prefix_digest: corpus::project_leaf_prefix_digest(&project.path),
-            space_metadata_probed: false,
-        })
+pub(super) fn new_project_route(
+    scope: &SpaceContext,
+    project: ProjectInfo,
+) -> Result<ProjectRoute, PortError> {
+    if project.folder.space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::ScopeMismatch));
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::mcp) struct NoteRoute {
-    pub(super) scope: HistoryScope,
-    pub(super) note: NoteId,
-    pub(super) revision: RevisionId,
-    pub(super) class: DocClass,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    pub(super) project: Option<FolderId>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct DirectNoteRoute {
-    route: NoteRoute,
-    // Rooted in the first admitted revision. No user text in the journal.
-    proof: DirectProof,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-enum DirectProof {
-    None,
-    Edit(ContentDigest),
-    Rename {
-        folder_page: bool,
-    },
-    Move {
-        slug_digest: ContentDigest,
-        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-        base: Option<FolderId>,
-        stripped_segments: u16,
-        space_metadata_probed: bool,
-    },
+    Ok(ProjectRoute {
+        reference: project.folder,
+        scope: scope.scope().clone(),
+        project_prefix_digest: corpus::project_prefix_digest(&project.path)?,
+        leaf_prefix_digest: corpus::project_leaf_prefix_digest(&project.path),
+        space_metadata_probed: false,
+    })
 }
 
 pub(super) async fn has_journaled_direct_note_for_space(

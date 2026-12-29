@@ -22,7 +22,7 @@ use notarium_syntax::{
     markdown, patch,
     unicode::{PortableFilename, lookup_key},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::{command_actor, corpus, derive_digest, derive_key, organize};
@@ -94,7 +94,7 @@ async fn observe_project(
         session::DirectWriteKind::Class(DocClass::UserDoc),
     )
     .await?;
-    ProjectRoute::new(&scope, project)
+    super::new_project_route(&scope, project)
 }
 
 struct CreatePrecheck<'a> {
@@ -607,12 +607,10 @@ fn carrier_with_links(
     Ok((carrier, Some(block)))
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct JournaledCreateLinkTargets {
-    targets: Vec<(NoteId, Option<FolderId>, DocClass)>,
-    space_metadata_probed: bool,
-}
+use notarium_core::ports::mcp_journal::{
+    CreateLinkTargetsPlan as JournaledCreateLinkTargets,
+    CreatePathSuffixPlan as JournaledCreatePath,
+};
 
 // A per-item key can outlive the request's project route. A new pin
 // may hide the ancestors used in the original prefix comparison.
@@ -805,14 +803,6 @@ async fn prepare_links_journaled(
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     Ok(links)
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct JournaledCreatePath {
-    stripped_segments: u16,
-    space_metadata_probed: bool,
-    raw_path_digest: ContentDigest,
 }
 
 async fn execute(

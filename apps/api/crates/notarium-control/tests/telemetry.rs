@@ -942,7 +942,7 @@ async fn cleanup_operational_tables(pg: bool) {
                     request_key: CommandKey::from_bytes([72; 16]).to_string(),
                     request_hash: vec![72; 32],
                     operation: "search".into(),
-                    safe_result: "{}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: "read".into(),
                     expires_at: old + 1000,
                     state: "committed".into(),

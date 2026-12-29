@@ -8195,6 +8195,11 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
     //    NOT be invalidated when redacting `seqs[1]`.
     let mut tip = first.value.seq;
     let mut seqs = vec![tip];
+    let mut expected_leaf_egress = notarium_core::ports::BranchEgressScope::default();
+    expected_leaf_egress.insert_folder_scope(notarium_core::ports::FolderEgressScope {
+        space_id: scope.space_id.clone(),
+        project: None,
+    });
     for step in 2..=530usize {
         let is_cp = step == 10 || step == 265 || step == 525;
         let req = next_mutation(
@@ -8213,7 +8218,7 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
                 referenced_notes: Vec::new(),
                 compacts_through: is_cp.then_some(tip),
                 tool_calls: Vec::new(),
-                egress_delta: None,
+                egress_delta: (step == 525).then(|| expected_leaf_egress.clone()),
                 interruption: None,
                 proposed_diff: None,
                 proposed_effect: None,
@@ -8468,8 +8473,14 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
     assert!(prefix_after.branch.entries.iter().all(|e| e.seq > floor));
     assert!(prefix_after.has_tail);
     assert_eq!(
-        prefix_after.branch.leaf_egress, context_after.leaf_egress,
-        "read_chat_compaction_prefix must populate branch.leaf_egress identically to read_chat_context"
+        context_after.leaf_egress.as_ref(),
+        Some(&expected_leaf_egress),
+        "read_chat_context must return the non-empty inherited leaf_egress"
+    );
+    assert_eq!(
+        prefix_after.branch.leaf_egress.as_ref(),
+        Some(&expected_leaf_egress),
+        "read_chat_compaction_prefix must populate the same non-empty branch.leaf_egress"
     );
 
     // 3. Redact entry #2 (`seqs[1]`) -> must stale all 3 on-branch compactions

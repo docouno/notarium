@@ -14516,20 +14516,21 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // Pre-journal mute-scope authorization in `edit_ability(muted: true)`: a space-narrowed
     // PAT with `ability_write: true` must fail with `AbilityWriteForbidden` (not
     // `RevisionConflict` on stale `versionToken`) and must NOT journal `EditAbilityPlan`
-    // into `mcp_dedup` (only the pre-handler `"invocation"` digest row `safe_result = 'true'`
+    // into `mcp_dedup` (only the pre-handler `"invocation"` digest row
+    // `safe_result = '{"kind":"invocation","plan":true}'`
     // may be recorded).
     let edit_inv_before = fixture
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let edit_plan_before = fixture
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let mute_reject_key =
@@ -14562,7 +14563,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         edit_inv_before + 1,
         "pg={pg}: write tool invocation reservation row must be visible to the mcp_dedup query"
@@ -14571,7 +14572,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         edit_plan_before,
         "pg={pg}: rejected edit_ability mute must NOT journal EditAbilityPlan into mcp_dedup"
@@ -14603,7 +14604,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         edit_plan_before + 1,
         "pg={pg}: authorized edit_ability must journal exactly 1 EditAbilityPlan row"
@@ -14625,12 +14626,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let create_inv_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let create_plan_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let pinned_create_key =
         CommandKey::from_bytes([0xEC, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -14664,7 +14665,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_inv_before + 1,
         "pg={pg}: write tool invocation reservation row must be visible for create_ability"
@@ -14673,7 +14674,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_plan_before,
         "pg={pg}: rejected project-pinned create_ability(scope: space) must NOT journal CreateAbilityPlan into mcp_dedup"
@@ -14703,7 +14704,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_plan_before + 1,
         "pg={pg}: unpinned create_ability must journal exactly 1 CreateAbilityPlan row"
@@ -14929,7 +14930,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let locked_edit_err = local
@@ -14962,7 +14963,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         locked_edit_plans_before,
         "pg={pg}: write-locked edit_ability must NOT journal EditAbilityPlan"
@@ -14970,7 +14971,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let locked_create_ab_plans_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let locked_create_ab_err = local
         .registry
@@ -15003,7 +15004,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         locked_create_ab_plans_before,
         "pg={pg}: write-locked create_ability must NOT journal CreateAbilityPlan"
@@ -15063,7 +15064,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let rename_f_plans_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let rename_f_err = local
         .registry
@@ -15095,7 +15096,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         rename_f_plans_before,
         "pg={pg}: rejected rename_folder with locked subtree must NOT journal folder-route"
@@ -15104,7 +15105,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let create_locked_err = local
@@ -15138,7 +15139,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_n_plans_before,
         "pg={pg}: rejected create_note under write-locked subfolder must NOT journal create_project"
@@ -15169,7 +15170,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let move_n_plans_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let move_locked_err = local
         .registry
@@ -15201,7 +15202,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             .storage
             .observer
             .count(
-                "SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'true'"
+                "SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'"
             )
             .await,
         move_n_plans_before,
@@ -16561,7 +16562,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let move_f_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let cycle_key =
             CommandKey::from_bytes([0xEC, 36, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -16621,7 +16622,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             move_f_plans_before,
             "pg={pg}: rejected cycle/self move_folder calls must NOT journal folder-route"
@@ -18203,7 +18204,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let cn_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         tentative_writes.store(0, std::sync::atomic::Ordering::SeqCst);
         let dup_cover_err = counting_dedup_reg
@@ -18271,7 +18272,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             cn_plans_before,
             "pg={pg}: rejected folderPage conflict and missing links.to must not journal create_project"
@@ -18584,7 +18585,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let edit_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let bad_edit_key =
             CommandKey::from_bytes([0xEC, 47, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -18617,7 +18618,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             edit_plans_before,
             "pg={pg}: deterministic pre-commit edit_note failure must leave zero tentative plan rows"
@@ -18670,7 +18671,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                             operation: "tentative_lifecycle".into(),
                             caller: Some(call_a.clone()),
                         },
-                        safe_result: "{\"ok\":true}".into(),
+                        safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                         effect: notarium_core::ports::AgentEffect::None,
                         ttl_ms: 60_000,
                         tentative: true,
@@ -18795,7 +18796,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                         operation: "tentative_lifecycle".into(),
                         caller: Some(call_c.clone()),
                     },
-                    safe_result: "{\"ok\":true}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: notarium_core::ports::AgentEffect::None,
                     ttl_ms: 60_000,
                     tentative: true,
@@ -18814,7 +18815,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                         operation: "tentative_lifecycle".into(),
                         caller: Some(call_c.clone()),
                     },
-                    safe_result: "{\"ok\":true}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: notarium_core::ports::AgentEffect::None,
                     ttl_ms: 60_000,
                     tentative: false,
@@ -18856,7 +18857,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let cn_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let cn_fail_res = local
             .registry
@@ -18886,7 +18887,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             cn_plans_before,
             "pg={pg}: all-failed create_notes batch must abort create_project and item create_link_targets"
@@ -18922,7 +18923,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let lm_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let locked_lm_dir =
             FolderId::from_bytes([0xEC, 47, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -19056,7 +19057,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             lm_plans_before + 1,
             "pg={pg}: link_many must retain committed item 0 plan while deleting aborted item 1 plan"
