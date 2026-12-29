@@ -131,11 +131,13 @@ The DataRoot holds `v1/search/<space>/tantivy/` and `vector/`. Tantivy stores
 terms and fast fields without stored note or chat text. A durable folder
 dictionary assigns stable ordinals. Moving a folder or marking it as a
 project advances the lexical watermark without rewriting postings. A remote
-index worker rechecks vector membership in the background only on cross-project
-folder moves, project marks (`project_boundary_changed`), and folder restores.
-Intra-project folder moves, renaming a project, changing its archive flag, or
-updating a cover (including a rollback) preserve the project boundary and skip
-this remote repair.
+index worker rechecks vector membership in the background on
+`project_boundary_changed` events (cross-project folder moves, project marks,
+and project folder trash/restore) and on folder lifecycle trash/restore
+transitions (including during an active embedding batch). Intra-project folder
+moves, renaming a project, changing its archive flag, or updating a cover
+(including a rollback) preserve the project boundary and skip this remote
+repair.
 
 A manifest identifies the active lexical generation and the vector
 checkpoint. After an edit the worker masks old vector slots before

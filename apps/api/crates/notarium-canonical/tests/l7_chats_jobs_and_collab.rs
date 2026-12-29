@@ -8467,6 +8467,10 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
     assert_eq!(prefix_after.branch.entries.len(), 2);
     assert!(prefix_after.branch.entries.iter().all(|e| e.seq > floor));
     assert!(prefix_after.has_tail);
+    assert_eq!(
+        prefix_after.branch.leaf_egress, context_after.leaf_egress,
+        "read_chat_compaction_prefix must populate branch.leaf_egress identically to read_chat_context"
+    );
 
     // 3. Redact entry #2 (`seqs[1]`) -> must stale all 3 on-branch compactions
     //    (depths 10, 265, 525 via multi-hop Align-then-Spine) and MUST NOT stale `sib_cp`.

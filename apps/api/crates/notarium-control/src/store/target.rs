@@ -117,6 +117,9 @@ macro_rules! check_col {
     (hex12, $val:expr) => {
         hex12($val)
     };
+    (opt_hex12, $val:expr) => {
+        $val.as_deref().map_or(Ok(0), hex12)
+    };
     (key_hash, $val:expr) => {
         key_hash($val)
     };
@@ -585,7 +588,7 @@ target_tables! {
             password_hash: Option<String> => opt_text,
             is_admin: i64 => num,
             disabled_at: Option<i64> => num,
-            personal_space_id: Option<String> => opt_text,
+            personal_space_id: Option<String> => opt_id(SpaceId),
             revision: i64 => num,
             metadata_revision: i64 => num,
             auth_version: i64 => num,
@@ -807,7 +810,7 @@ target_tables! {
             expires_at: i64 => num,
             used_at: Option<i64> => num,
             revoked_at: Option<i64> => num,
-            rotated_to: Option<String> => opt_text,
+            rotated_to: Option<String> => opt_hex12,
         ]
         pk(sqlite_order: "token_id", pg_order: "token_id COLLATE \"C\"", sqlite_gt: "token_id > $1", pg_gt: "token_id COLLATE \"C\" > $1", limit_param: "$2"): [
             token_id: String,
@@ -825,7 +828,7 @@ target_tables! {
             token_hash: Vec<u8> => blob,
             grant_id: String => id(OAuthGrantId),
             family_id: Option<String> => opt_id(OAuthFamilyId),
-            refresh_id: Option<String> => opt_text,
+            refresh_id: Option<String> => opt_hex12,
             resource_uri: String => text,
             scope: String => text,
             selected_spaces: Option<String> => opt_text,
@@ -865,7 +868,7 @@ target_tables! {
     },
     OidcTransactions (OidcTransactionsRow, "oidc_transactions") {
         cols("transaction_id,state_hash,nonce_hash,flow_context_hash,key_id,issuer,client_id,redirect_uri,purpose,bound_user,browser_binding_hash,expires_at,consumed_at,created_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14"): [
-            transaction_id: String => text,
+            transaction_id: String => id(RequestId),
             state_hash: Vec<u8> => blob,
             nonce_hash: Vec<u8> => blob,
             flow_context_hash: Vec<u8> => blob,

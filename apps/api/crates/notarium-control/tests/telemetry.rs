@@ -938,7 +938,7 @@ async fn cleanup_operational_tables(pg: bool) {
                 },
                 TargetRecord::McpDedup {
                     owner: owner.to_string(),
-                    actor: "gc-actor".into(),
+                    actor: owner.to_string(),
                     request_key: CommandKey::from_bytes([72; 16]).to_string(),
                     request_hash: vec![72; 32],
                     operation: "search".into(),
@@ -962,22 +962,28 @@ async fn cleanup_operational_tables(pg: bool) {
         .await
         .unwrap();
     let terminal_rows = |settled_at, finished_at| {
+        let call_res = ProviderResourceId::from_bytes([73; 16]).to_string();
+        let win_start = old - (old % 60_000);
+        let win_end = win_start + 60_000;
         [
             TargetRecord::ProviderCallLog {
                 call_id: RequestId::from_bytes([73; 16]).to_string(),
                 owner_id: owner.to_string(),
                 principal: owner.to_string(),
                 run_id: None,
-                scope_id: format!("space:{personal_id}"),
+                scope_id: "account".into(),
                 intent_key: CommandKey::from_bytes([73; 16]).to_string(),
                 request_hash: vec![73; 32],
-                resource_id: ProviderResourceId::from_bytes([73; 16]).to_string(),
+                resource_id: call_res.clone(),
                 credential_id: None,
-                policy_epochs: "{}".into(),
+                policy_epochs: "[2,1,1,null,[],null]".into(),
                 participating_spaces: "[]".into(),
                 model_id: None,
                 reserved_tokens: 10,
-                bucket_keys: "[]".into(),
+                bucket_keys: serde_json::json!([
+                    { "kind": "resource", "owner": call_res, "start": win_start, "end": win_end }
+                ])
+                .to_string(),
                 delivery_state: "settled".into(),
                 outcome: Some("completed".into()),
                 usage_source: "exact".into(),

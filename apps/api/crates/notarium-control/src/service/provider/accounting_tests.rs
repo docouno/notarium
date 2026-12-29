@@ -8,12 +8,20 @@ fn row(id: u8, tokens: i64) -> ProviderCallLogRow {
         owner_id: PrincipalId::from_bytes([id; 16]).to_string(),
         principal: PrincipalId::from_bytes([id; 16]).to_string(),
         run_id: None,
-        scope_id: "scope".into(),
+        scope_id: "account".into(),
         intent_key: CommandKey::from_bytes([id; 16]).to_string(),
         request_hash: vec![id; 32],
         resource_id: ProviderResourceId::from_bytes([1; 16]).to_string(),
         credential_id: Some(CredentialId::from_bytes([1; 16]).to_string()),
-        policy_epochs: "{}".into(),
+        policy_epochs: json(&(
+            2_u8,
+            1_i64,
+            1_i64,
+            Some((CredentialId::from_bytes([1; 16]), 1_i64, 1_i64)),
+            std::collections::BTreeSet::<notarium_core::classes::DocClass>::new(),
+            Option::<notarium_core::model::FolderRef>::None,
+        ))
+        .unwrap(),
         participating_spaces: json(&vec![SpaceId::from_bytes([1; 16])]).unwrap(),
         model_id: Some(ModelProfileId::from_bytes([1; 16]).to_string()),
         reserved_tokens: tokens,
@@ -119,7 +127,7 @@ async fn accounting(pg: bool) {
         existing(
             tx.inner_mut(),
             &PrincipalId::from_bytes([1; 16]).to_string(),
-            "scope",
+            "account",
             &CommandKey::from_bytes([1; 16]),
             &[2; 32]
         )

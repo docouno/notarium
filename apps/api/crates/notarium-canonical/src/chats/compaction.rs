@@ -1159,6 +1159,13 @@ async fn oldest_prefix(
                             uses_s3,
                         )
                         .await?;
+                        let leaf_egress = super::read::load_leaf_egress_tx(
+                            tx,
+                            &scope.space_id,
+                            &request.thread,
+                            request.leaf,
+                        )
+                        .await?;
                         Ok((
                             space,
                             th,
@@ -1166,7 +1173,7 @@ async fn oldest_prefix(
                                 thread,
                                 entries,
                                 next_ancestor: None,
-                                leaf_egress: None,
+                                leaf_egress,
                             },
                             payloads,
                             egress_scopes,

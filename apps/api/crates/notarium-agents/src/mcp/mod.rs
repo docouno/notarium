@@ -93,13 +93,73 @@ const TAIL_BODY_KEYS: &[&str] = &[
     "notes",
     "abilities",
     "results",
-    "sources",
+    "projects",
+    "skills",
     "views",
     "outline",
     "links",
 ];
 
-const PAGINATED_LIST_KEYS: &[&str] = &["items", "notes", "abilities"];
+// Collections whose elements carry atomic identifiers/tokens (`noteId`,
+// `versionToken`, `projectId`, `folderId`, `ref`) and therefore must shrink
+// whole elements rather than ever being raw-byte-sliced mid-token.
+const STRUCTURED_LIST_KEYS: &[&str] = &[
+    "items",
+    "notes",
+    "abilities",
+    "results",
+    "projects",
+    "sources",
+    "skills",
+    "folders",
+];
+
+// Secondary nested/body array keys shrunk whole-element when a payload still
+// exceeds budget after truncating free-text fields.
+const SECONDARY_ARRAY_KEYS: &[&str] = &[
+    "folders",
+    "links",
+    "views",
+    "outline",
+    "omittedSkills",
+    "skills",
+    "chunks",
+    "spaces",
+    "alwaysLoad",
+    "recent",
+    "rows",
+    "groups",
+    "warnings",
+];
+
+// Free-text string fields that may safely be UTF-8 prefix-truncated inside
+// structured JSON without severing any atomic identifier or token.
+const FREE_TEXT_FIELDS: &[&str] = &[
+    "content",
+    "context",
+    "unifiedPreview",
+    "instructions",
+    "title",
+    "description",
+    "snippet",
+    "text",
+    "excerpt",
+    "body",
+    "path",
+    "folderPath",
+    "degraded",
+    "nextAction",
+    "message",
+    "summary",
+    "query",
+    "observation",
+    "destination",
+    "fileName",
+    "filePath",
+    "displayName",
+];
+
+const FREE_TEXT_ARRAY_FIELDS: &[&str] = &["chunks", "warnings", "degraded"];
 
 // Nested objects that pair fixed-size atomic identifiers/tokens with large
 // variable-length fields (`title`, `instructions`, `createWith`). Their atomic
@@ -232,7 +292,6 @@ pub struct ToolText {
 struct RenderedDisplayParts {
     header_fields: Map<String, Value>,
     header_prefix: String,
-    body: String,
     full: String,
 }
 
@@ -262,7 +321,6 @@ fn render_tool_display_parts(
         return Ok(RenderedDisplayParts {
             header_fields: Map::new(),
             header_prefix: format!("## {}\n\n", tool.name()),
-            body: full.clone(),
             full,
         });
     };
@@ -359,7 +417,6 @@ fn render_tool_display_parts(
     Ok(RenderedDisplayParts {
         header_fields: header,
         header_prefix,
-        body,
         full,
     })
 }
@@ -376,21 +433,209 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
+fn truncate_free_text(text: &str, max_bytes: usize) -> String {
+    const ELLIPSIS: &str = "…[truncated]";
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
-    index
+    if max_bytes <= ELLIPSIS.len() {
+        return String::new();
+    }
+    let cut = floor_char_boundary(text, max_bytes - ELLIPSIS.len());
+    let mut out = String::with_capacity(cut + ELLIPSIS.len());
+    out.push_str(&text[..cut]);
+    out.push_str(ELLIPSIS);
+    out
 }
 
-fn bounded_rendered_value(
+fn max_all_strings_len(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(arr) => arr.iter().map(max_all_strings_len).max().unwrap_or(0),
+        Value::Object(map) => map.values().map(max_all_strings_len).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn cap_all_strings_in_value(value: &mut Value, max_str_bytes: usize) {
+    match value {
+        Value::String(s) if s.len() > max_str_bytes => {
+            *s = truncate_free_text(s, max_str_bytes);
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                cap_all_strings_in_value(item, max_str_bytes);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                cap_all_strings_in_value(v, max_str_bytes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn max_free_text_len(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            let mut max_len = 0usize;
+            for (k, v) in map {
+                if k == "frontmatter" {
+                    max_len = max_len.max(max_all_strings_len(v));
+                } else if FREE_TEXT_FIELDS.contains(&k.as_str())
+                    && let Some(s) = v.as_str()
+                {
+                    max_len = max_len.max(s.len());
+                } else if FREE_TEXT_ARRAY_FIELDS.contains(&k.as_str())
+                    && let Some(arr) = v.as_array()
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            max_len = max_len.max(s.len());
+                        }
+                    }
+                } else {
+                    max_len = max_len.max(max_free_text_len(v));
+                }
+            }
+            max_len
+        }
+        Value::Array(arr) => arr.iter().map(max_free_text_len).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn cap_free_text_in_value(value: &mut Value, max_str_bytes: usize) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "frontmatter" {
+                    cap_all_strings_in_value(v, max_str_bytes);
+                } else if FREE_TEXT_FIELDS.contains(&k.as_str()) {
+                    if let Value::String(s) = v
+                        && s.len() > max_str_bytes
+                    {
+                        *s = truncate_free_text(s, max_str_bytes);
+                    }
+                } else if FREE_TEXT_ARRAY_FIELDS.contains(&k.as_str()) {
+                    if let Value::Array(arr) = v {
+                        for item in arr.iter_mut() {
+                            if let Value::String(s) = item
+                                && s.len() > max_str_bytes
+                            {
+                                *s = truncate_free_text(s, max_str_bytes);
+                            }
+                        }
+                    }
+                } else {
+                    cap_free_text_in_value(v, max_str_bytes);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                cap_free_text_in_value(item, max_str_bytes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn budget_free_text_value(
     tool: ToolName,
-    display: &Value,
+    base: &Value,
+    byte_cap: usize,
+    max_tokens: u64,
+) -> Option<String> {
+    let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
+    let max_len = max_free_text_len(base);
+    if max_len == 0 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = max_len;
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut candidate = base.clone();
+        if mid < max_len
+            && let Some(obj) = candidate.as_object_mut()
+        {
+            obj.insert("displayTruncated".into(), Value::Bool(true));
+        }
+        cap_free_text_in_value(&mut candidate, mid);
+        if let Ok(rendered) = render_tool_display(tool, &candidate)
+            && fits(&rendered)
+        {
+            best = Some(rendered);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn shrink_array_key_to_fit(
+    tool: ToolName,
+    fields: &mut Map<String, Value>,
+    key: &str,
+    update_omitted: bool,
+    byte_cap: usize,
+    max_tokens: u64,
+) -> Option<String> {
+    let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
+    let orig = fields.get(key)?.as_array()?.clone();
+    let total = orig.len();
+    let build = |keep: usize| -> Value {
+        let mut candidate = fields.clone();
+        candidate.insert("displayTruncated".into(), Value::Bool(true));
+        if update_omitted {
+            candidate.insert(
+                "omittedItems".into(),
+                Value::from(total.saturating_sub(keep)),
+            );
+        }
+        candidate.insert(key.into(), Value::Array(orig[..keep].to_vec()));
+        Value::Object(candidate)
+    };
+    let mut lo = 0usize;
+    let mut hi = total;
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Ok(rendered) = render_tool_display(tool, &build(mid))
+            && fits(&rendered)
+        {
+            best = Some(rendered);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    fields.insert("displayTruncated".into(), Value::Bool(true));
+    if update_omitted {
+        fields.insert("omittedItems".into(), Value::from(total));
+    }
+    fields.insert(key.into(), Value::Array(Vec::new()));
+    None
+}
+
+fn bounded_header_only(
+    tool: ToolName,
+    header_fields: Map<String, Value>,
+    header_prefix: String,
     byte_cap: usize,
     max_tokens: u64,
 ) -> String {
-    const SUFFIX: &str = "\n…[truncated]";
     // Highest-priority atomic tokens are kept last if an extreme micro-budget
     // cannot even fit the entire header block.
     const HEADER_PRIORITY: &[&str] = &[
@@ -421,55 +666,11 @@ fn bounded_rendered_value(
         "unifiedPreviewTruncated",
         "previewTruncated",
     ];
-    if max_tokens == 0 || byte_cap == 0 {
-        return String::new();
-    }
     let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
-    let Ok(parts) = render_tool_display_parts(tool, display) else {
-        return String::new();
-    };
-    if fits(&parts.full) {
-        return parts.full;
+    if fits(&header_prefix) {
+        return header_prefix;
     }
-    if parts.header_fields.is_empty() {
-        return crate::completion::bounded_tool_text_within(&parts.full, byte_cap, max_tokens);
-    }
-    let mut header_with_suffix = String::with_capacity(parts.header_prefix.len() + SUFFIX.len());
-    header_with_suffix.push_str(&parts.header_prefix);
-    header_with_suffix.push_str(SUFFIX);
-    if fits(&header_with_suffix) {
-        let max_body_bytes = byte_cap.saturating_sub(parts.header_prefix.len() + SUFFIX.len());
-        let mut lo = 0usize;
-        let mut hi = floor_char_boundary(&parts.body, max_body_bytes);
-        let mut candidate = String::with_capacity(byte_cap.min(parts.full.len() + SUFFIX.len()));
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            let mut cut = floor_char_boundary(&parts.body, mid);
-            if cut == lo {
-                cut = ceil_char_boundary(&parts.body, lo + 1);
-            }
-            candidate.clear();
-            candidate.push_str(&parts.header_prefix);
-            candidate.push_str(&parts.body[..cut]);
-            candidate.push_str(SUFFIX);
-            if fits(&candidate) {
-                lo = cut;
-            } else {
-                hi = floor_char_boundary(&parts.body, cut.saturating_sub(1));
-            }
-        }
-        let mut out = String::with_capacity(parts.header_prefix.len() + lo + SUFFIX.len());
-        out.push_str(&parts.header_prefix);
-        out.push_str(&parts.body[..lo]);
-        out.push_str(SUFFIX);
-        return out;
-    }
-    if fits(&parts.header_prefix) {
-        return parts.header_prefix;
-    }
-    // Budget is smaller than the full atomic header: drop whole lower-priority
-    // fields rather than slicing mid-token (e.g. half a `versionToken`).
-    let mut subset = parts.header_fields;
+    let mut subset = header_fields;
     let mut drop_order: Vec<String> = subset
         .keys()
         .filter(|key| !HEADER_PRIORITY.contains(&key.as_str()))
@@ -493,6 +694,155 @@ fn bounded_rendered_value(
     }
     crate::completion::bounded_tool_text_within(
         &format!("## {}", tool.name()),
+        byte_cap,
+        max_tokens,
+    )
+}
+
+fn bounded_rendered_value(
+    tool: ToolName,
+    display: &Value,
+    byte_cap: usize,
+    max_tokens: u64,
+) -> String {
+    if max_tokens == 0 || byte_cap == 0 {
+        return String::new();
+    }
+    let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
+    let Ok(parts) = render_tool_display_parts(tool, display) else {
+        return String::new();
+    };
+    if fits(&parts.full) {
+        return parts.full;
+    }
+    let Some(fields) = display.as_object() else {
+        return crate::completion::bounded_tool_text_within(&parts.full, byte_cap, max_tokens);
+    };
+
+    // 1. Try truncating ONLY free-text string fields inside the structured JSON
+    //    so all atomic identifiers/tokens and array items stay intact.
+    if let Some(rendered) = budget_free_text_value(tool, display, byte_cap, max_tokens) {
+        return rendered;
+    }
+
+    // 2. Shrink secondary and primary collections whole-element (never raw-slicing
+    //    serialized JSON mid-token), re-attempting free-text budgeting after each drop.
+    let mut work = fields.clone();
+    let cursor_key = ["nextCursor", "abilitiesNextCursor"]
+        .into_iter()
+        .find(|key| work.get(*key).is_some_and(|value| !value.is_null()));
+    if let Some(ck) = cursor_key {
+        work.remove(ck);
+    }
+    let primary_list_key = STRUCTURED_LIST_KEYS
+        .iter()
+        .copied()
+        .find(|key| work.get(*key).and_then(Value::as_array).is_some());
+
+    // First shrink secondary arrays (e.g. `folders`, `links`, `views`, `skills`)
+    // before dropping primary items.
+    for sec_key in SECONDARY_ARRAY_KEYS {
+        if Some(*sec_key) == primary_list_key {
+            continue;
+        }
+        if work
+            .get(*sec_key)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            if let Some(rendered) =
+                shrink_array_key_to_fit(tool, &mut work, sec_key, false, byte_cap, max_tokens)
+            {
+                return rendered;
+            }
+            if let Some(rendered) =
+                budget_free_text_value(tool, &Value::Object(work.clone()), byte_cap, max_tokens)
+            {
+                return rendered;
+            }
+        }
+    }
+
+    // Shrink the primary structured list whole-element. When leading items carry
+    // oversized free text (e.g. a 32 KiB hit title inside a 150-hit result list),
+    // cap free text first so we retain as many whole items as fit instead of
+    // dropping the entire list to zero.
+    if let Some(list_key) = primary_list_key
+        && work
+            .get(list_key)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty() || cursor_key.is_some())
+    {
+        if max_free_text_len(&Value::Object(work.clone())) > 256 {
+            let mut capped_val = Value::Object(work.clone());
+            cap_free_text_in_value(&mut capped_val, 256);
+            if let Value::Object(mut capped_fields) = capped_val
+                && let Some(rendered) = shrink_array_key_to_fit(
+                    tool,
+                    &mut capped_fields,
+                    list_key,
+                    true,
+                    byte_cap,
+                    max_tokens,
+                )
+            {
+                return rendered;
+            }
+        }
+        if let Some(rendered) =
+            shrink_array_key_to_fit(tool, &mut work, list_key, true, byte_cap, max_tokens)
+        {
+            return rendered;
+        }
+        if let Some(rendered) =
+            budget_free_text_value(tool, &Value::Object(work.clone()), byte_cap, max_tokens)
+        {
+            return rendered;
+        }
+    }
+
+    // Also shrink any remaining nested arrays inside object fields (e.g.
+    // `activeRole.skills`, `profile.alwaysLoad`) whole-element.
+    let obj_keys: Vec<String> = work
+        .iter()
+        .filter(|(k, v)| !HEADER_KEYS.contains(&k.as_str()) && v.is_object())
+        .map(|(k, _)| k.clone())
+        .collect();
+    for ok in obj_keys {
+        let nested_array_keys: Vec<String> = work
+            .get(&ok)
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for nak in nested_array_keys {
+            if let Some(sub) = work.get_mut(&ok).and_then(Value::as_object_mut) {
+                sub.insert(nak, Value::Array(Vec::new()));
+            }
+            work.insert("displayTruncated".into(), Value::Bool(true));
+            let val = Value::Object(work.clone());
+            if let Ok(rendered) = render_tool_display(tool, &val)
+                && fits(&rendered)
+            {
+                return rendered;
+            }
+            if let Some(rendered) = budget_free_text_value(tool, &val, byte_cap, max_tokens) {
+                return rendered;
+            }
+        }
+    }
+
+    // 3. Budget is too tight for any non-header body: fall back to the atomic
+    //    header block (dropping whole lower-priority header keys only if < H).
+    let header_parts = render_tool_display_parts(tool, &Value::Object(work)).unwrap_or(parts);
+    bounded_header_only(
+        tool,
+        header_parts.header_fields,
+        header_parts.header_prefix,
         byte_cap,
         max_tokens,
     )
@@ -590,7 +940,7 @@ impl McpToolResult {
             let cursor_key = ["nextCursor", "abilitiesNextCursor"]
                 .into_iter()
                 .find(|key| fields.get(*key).is_some_and(|value| !value.is_null()));
-            let list_key = PAGINATED_LIST_KEYS
+            let list_key = STRUCTURED_LIST_KEYS
                 .iter()
                 .copied()
                 .find(|key| fields.get(*key).and_then(Value::as_array).is_some());
@@ -610,28 +960,41 @@ impl McpToolResult {
                         candidate.insert(list_key.into(), Value::Array(items[..keep].to_vec()));
                         Value::Object(candidate)
                     };
-                    let mut lo = 0usize;
-                    let mut hi = items.len();
-                    let mut best: Option<String> = None;
-                    while lo <= hi {
-                        let mid = lo + (hi - lo) / 2;
-                        if let Ok(rendered) = render_tool_display(self.tool, &candidate_value(mid))
-                            && fits(&rendered)
-                        {
-                            best = Some(rendered);
-                            lo = mid + 1;
-                        } else if mid == 0 {
-                            break;
-                        } else {
-                            hi = mid - 1;
+                    // Prefer dropping whole trailing items when at least one
+                    // unmodified item fits (e.g. `get_my_projects`, `list_notes`).
+                    if !items.is_empty() {
+                        let mut lo = 1usize;
+                        let mut hi = items.len();
+                        let mut best: Option<String> = None;
+                        while lo <= hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if let Ok(rendered) =
+                                render_tool_display(self.tool, &candidate_value(mid))
+                                && fits(&rendered)
+                            {
+                                best = Some(rendered);
+                                lo = mid + 1;
+                            } else {
+                                hi = mid - 1;
+                            }
+                        }
+                        if let Some(rendered) = best {
+                            return rendered;
                         }
                     }
-                    if let Some(rendered) = best {
-                        return rendered;
+                    // When even 1 unmodified item does not fit (e.g. a 32 KiB
+                    // `folderPage.title`, 32 KiB `search` hit title, 40 KiB
+                    // `recall` `context`, or 36 KiB `activeRole.instructions`),
+                    // strip any pagination cursor and run structured budgeting
+                    // so free-text fields truncate before dropping items.
+                    let mut staged = fields.clone();
+                    if let Some(cursor_key) = cursor_key {
+                        staged.remove(cursor_key);
                     }
+                    staged.insert("displayTruncated".into(), Value::Bool(true));
                     return bounded_rendered_value(
                         self.tool,
-                        &candidate_value(0),
+                        &Value::Object(staged),
                         byte_cap,
                         max_tokens,
                     );
@@ -3188,6 +3551,230 @@ mod tests {
             "start_session truncation must preserve intact activeRole.versionToken: {}",
             &bounded_role[..bounded_role.len().min(800)]
         );
+
+        // Helper verifying every ```json ... ``` fenced block in bounded display
+        // parses as strictly valid JSON (zero mid-token/mid-object raw slicing).
+        let assert_all_json_blocks_valid = |label: &str, text: &str| {
+            let mut rest = text;
+            let mut count = 0usize;
+            while let Some(start) = rest.find("```json\n") {
+                let after = &rest[start + "```json\n".len()..];
+                let end = after
+                    .find("\n```")
+                    .unwrap_or_else(|| panic!("{label}: unterminated json fence: {text}"));
+                let json_slice = &after[..end];
+                let _: Value = serde_json::from_str(json_slice)
+                    .unwrap_or_else(|e| panic!("{label}: invalid json block ({e}): {json_slice}"));
+                count += 1;
+                rest = &after[end + "\n```".len()..];
+            }
+            assert!(count > 0, "{label}: expected at least one valid json block");
+        };
+
+        // 1. `search` with a single 32,436-byte title-only hit must truncate only
+        //    the free-text `title` and preserve the intact 36-byte `versionToken` & `noteId`.
+        let search_token = "rev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let search_note = "nt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let search_hit = McpToolResult::new(
+            ToolName::Search,
+            json!({
+                "results": [{
+                    "noteId": search_note,
+                    "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                    "versionToken": search_token,
+                    "title": "A".repeat(32_436),
+                    "path": "a.md",
+                    "class": "user-doc",
+                    "snippet": Value::Null,
+                }],
+                "degraded": [],
+            }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_search = search_hit.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_search.len() <= 32 * 1024);
+        assert!(bounded_search.contains(search_token));
+        assert!(bounded_search.contains(search_note));
+        assert_all_json_blocks_valid("search title-only hit", &bounded_search);
+
+        // 2. `get_my_projects` with 180 projects must shrink whole elements so
+        //    zero `projectId` values are severed mid-token.
+        let projects: Vec<Value> = (0..180u16)
+            .map(|i| {
+                json!({
+                    "handle": format!("team/p{i:03}"),
+                    "name": format!("Project #{i:03}"),
+                    "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                    "projectId": format!("fld_{i:032x}"),
+                    "role": "owner",
+                })
+            })
+            .collect();
+        let projects_result = McpToolResult::new(
+            ToolName::GetMyProjects,
+            json!({ "projects": projects }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_projects = projects_result.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_projects.len() <= 32 * 1024);
+        assert!(bounded_projects.contains("\"displayTruncated\": true"));
+        assert!(bounded_projects.contains("\"omittedItems\""));
+        assert_all_json_blocks_valid("get_my_projects 180 projects", &bounded_projects);
+
+        // 3. `recall` with `sources` + 40 KiB `context` must render `sources`
+        //    with intact `versionToken` & `noteId` and truncate only `context`.
+        let recall_token = "rev_cccccccccccccccccccccccccccccccc";
+        let recall_note = "nt_dddddddddddddddddddddddddddddddd";
+        let recall_result = McpToolResult::new(
+            ToolName::Recall,
+            json!({
+                "sources": [{
+                    "noteId": recall_note,
+                    "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                    "versionToken": recall_token,
+                    "title": "Source Note",
+                    "path": "notes/source.md",
+                    "class": "user-doc",
+                }],
+                "context": "Context body text. ".repeat(2_500),
+                "tokens": 8_000,
+                "degraded": [],
+            }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_recall = recall_result.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_recall.len() <= 32 * 1024);
+        assert!(bounded_recall.contains(recall_token));
+        assert!(bounded_recall.contains(recall_note));
+        assert_all_json_blocks_valid("recall sources + 40 KiB context", &bounded_recall);
+
+        // 4. `use_role` with nested `skills` carrying 36 KiB `instructions` +
+        //    tight budget must keep valid JSON and never sever any `versionToken`.
+        let skill_token = "rev_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let use_role_result = McpToolResult::new(
+            ToolName::UseRole,
+            json!({
+                "ref": "system:architect",
+                "versionToken": role_token,
+                "kind": "role",
+                "instructions": "Role instructions.",
+                "skills": [
+                    {
+                        "ref": "note:sp_0123456789abcdef0123456789abcdef:nt_11111111111111111111111111111111",
+                        "versionToken": skill_token,
+                        "instructions": "caf\u{00e9} \u{2014} \u{1f9ed} text. ".repeat(1_200),
+                    },
+                    {
+                        "ref": "note:sp_0123456789abcdef0123456789abcdef:nt_22222222222222222222222222222222",
+                        "versionToken": "rev_ffffffffffffffffffffffffffffffff",
+                        "instructions": "Second skill.",
+                    },
+                ],
+                "usedTokens": 500,
+            }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_use_role = use_role_result.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_use_role.len() <= 32 * 1024);
+        assert!(bounded_use_role.contains(role_token));
+        assert!(bounded_use_role.contains(skill_token));
+        assert_all_json_blocks_valid("use_role nested skills", &bounded_use_role);
+        let bounded_use_role_tight = use_role_result.bounded_display(600, 300);
+        assert!(bounded_use_role_tight.len() <= 600);
+        assert!(bounded_use_role_tight.contains(role_token));
+        assert_all_json_blocks_valid("use_role tight budget", &bounded_use_role_tight);
+
+        // 5. `create_notes` batch `results` with 200 entries must drop whole items
+        //    without slicing any `noteId` or `versionToken`.
+        let batch_results: Vec<Value> = (0..200u16)
+            .map(|i| {
+                json!({
+                    "index": i,
+                    "ok": true,
+                    "noteId": format!("nt_{i:032x}"),
+                    "versionToken": format!("rev_{i:032x}"),
+                    "path": format!("notes/n{i:03}.md"),
+                })
+            })
+            .collect();
+        let create_batch_result = McpToolResult::new(
+            ToolName::CreateNotes,
+            json!({ "results": batch_results }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_batch = create_batch_result.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_batch.len() <= 32 * 1024);
+        assert!(bounded_batch.contains("\"displayTruncated\": true"));
+        assert_all_json_blocks_valid("create_notes 200 results", &bounded_batch);
+
+        // 6. `search` with 150 hits where hit #0 has a 32 KiB `title` must cap
+        //    free text and keep leading hits with intact `noteId`/`versionToken`.
+        let mut mixed_hits: Vec<Value> = vec![json!({
+            "noteId": search_note,
+            "spaceId": "sp_0123456789abcdef0123456789abcdef",
+            "versionToken": search_token,
+            "title": "A".repeat(32_436),
+            "path": "a.md",
+            "class": "user-doc",
+            "snippet": Value::Null,
+        })];
+        for i in 1..150u16 {
+            mixed_hits.push(json!({
+                "noteId": format!("nt_{i:032x}"),
+                "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                "versionToken": format!("rev_{i:032x}"),
+                "title": format!("Hit {i:03}"),
+                "path": format!("h/{i:03}.md"),
+                "class": "user-doc",
+                "snippet": "short",
+            }));
+        }
+        let mixed_search = McpToolResult::new(
+            ToolName::Search,
+            json!({ "results": mixed_hits, "degraded": [] }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_mixed = mixed_search.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_mixed.len() <= 32 * 1024);
+        assert!(bounded_mixed.contains(search_token));
+        assert!(bounded_mixed.contains(search_note));
+        assert!(bounded_mixed.contains("\"displayTruncated\": true"));
+        assert_all_json_blocks_valid("search 150 hits + huge title", &bounded_mixed);
+
+        // 7. `get_note` with a 32 KiB custom `frontmatter` string must truncate
+        //    only the free-text frontmatter string and keep valid JSON + intact tokens.
+        let fm_note = McpToolResult::new(
+            ToolName::GetNote,
+            json!({
+                "noteId": "nt_0123456789abcdef0123456789abcdef",
+                "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                "versionToken": "rev_fedcba9876543210fedcba9876543210",
+                "class": "user-doc",
+                "frontmatter": { "author_bio": "B".repeat(32 * 1024) },
+                "content": "Short body.",
+            }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_fm = fm_note.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_fm.len() <= 32 * 1024);
+        assert!(bounded_fm.contains("rev_fedcba9876543210fedcba9876543210"));
+        assert!(bounded_fm.contains("Short body."));
+        assert!(bounded_fm.contains("\"displayTruncated\": true"));
+        assert_all_json_blocks_valid("get_note huge frontmatter", &bounded_fm);
     }
 
     #[test]

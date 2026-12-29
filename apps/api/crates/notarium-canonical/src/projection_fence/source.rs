@@ -24,7 +24,8 @@ pub(super) struct DeltaNoteRow {
     pub note: NoteRow,
     /// True when the note existed before this write or was purged, so a prior
     /// projected cut may hold a superseded revision for it. Pure brand-new
-    /// creates (`created_seq == updated_seq`) cannot appear in any earlier cut.
+    /// creates (sole `op_kind = 'create'` note event) cannot appear in any
+    /// earlier cut.
     pub supersedes_prior: bool,
 }
 

@@ -417,6 +417,9 @@ fn expected_buckets(
     row: &ProviderCallLogRow,
 ) -> Result<std::collections::BTreeSet<(String, String)>, PortError> {
     let spaces: Vec<SpaceId> = parse_closed(&row.participating_spaces)?;
+    if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     let mut expected =
         std::collections::BTreeSet::from([("resource".to_owned(), row.resource_id.clone())]);
     if let Some(credential) = &row.credential_id {
@@ -428,6 +431,92 @@ fn expected_buckets(
         }
     }
     Ok(expected)
+}
+
+/// Pure offline and import validator matching `accounting::settle`, `status`,
+/// `window`, `expected_buckets`, and `admission::parse_logged_disclosure_row`.
+pub(crate) fn validate_stored_call_log(row: &ProviderCallLogRow) -> Result<(), PortError> {
+    if row.request_hash.len() != 32 || row.reserved_tokens < 0 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let original = window(row.created_at)?;
+    let parsed = status(row)?;
+    let is_settled = parsed.state == ProviderDeliveryState::Settled;
+    if is_settled != row.settled_at.is_some() || is_settled != parsed.outcome.is_some() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    if is_settled {
+        if row.settled_at.unwrap_or(-1) < row.created_at {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        if parsed.outcome == Some(ProviderOutcome::NotSent)
+            && parsed.usage != ProviderUsage::Unknown
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+    } else if parsed.usage != ProviderUsage::Unknown || parsed.diagnostic.is_some() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    if row.scope_id != "account" {
+        let _: notarium_core::model::HistoryScope = parse_closed(&row.scope_id)?;
+    }
+    let spaces: Vec<SpaceId> = parse_closed(&row.participating_spaces)?;
+    if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    type StoredPolicyEpochs = (
+        u8,
+        i64,
+        i64,
+        Option<(CredentialId, i64, i64)>,
+        std::collections::BTreeSet<notarium_core::classes::DocClass>,
+        Option<notarium_core::model::FolderRef>,
+    );
+    let (version, res_consent, res_runtime, cred, classes, project_only): StoredPolicyEpochs =
+        parse_closed(&row.policy_epochs)?;
+    if version != 2
+        || res_consent <= 0
+        || res_runtime <= 0
+        || classes.contains(&notarium_core::classes::DocClass::EncryptedNote)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let epochs_cred = match &cred {
+        Some((cred_id, cred_consent, cred_runtime)) => {
+            if *cred_consent <= 0 || *cred_runtime <= 0 {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            Some(cred_id.as_str())
+        }
+        None => None,
+    };
+    if epochs_cred != row.credential_id.as_deref() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    if row.run_id.is_some() && (classes.is_empty() || spaces.is_empty()) {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    if let Some(folder) = &project_only
+        && (spaces.len() != 1 || spaces[0] != folder.space_id)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let expected = expected_buckets(row)?;
+    let keys: Vec<BucketKey> = parse_closed(&row.bucket_keys)?;
+    if keys.is_empty() || keys.len() > 66 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let observed: std::collections::BTreeSet<_> = keys
+        .iter()
+        .map(|key| (key.kind.clone(), key.owner.clone()))
+        .collect();
+    if expected != observed
+        || observed.len() != keys.len()
+        || keys.iter().any(|key| (key.start, key.end) != original)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
 }
 impl ProviderService {
     /// The network/registry/metadata leases must have been released first. This

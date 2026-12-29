@@ -1402,9 +1402,18 @@ async fn verify_chat_branch_egress_scopes_tx(
     let mut class_scopes = BTreeSet::<&ClassEgressScope>::new();
     let mut folder_scopes = BTreeSet::<&FolderEgressScope>::new();
     let mut disclosed_notes = BTreeSet::<&NoteRef>::new();
+    let mut chat_projects = BTreeSet::<(&SpaceId, &FolderId)>::new();
     let mut any_system_ability = false;
 
     for item in current {
+        if let ProviderCurrentContent::Chat {
+            space,
+            project: Some(project_folder),
+            ..
+        } = item
+        {
+            chat_projects.insert((&space.id, project_folder));
+        }
         let Some(scope_arc) = item.egress_scope_arc() else {
             continue;
         };
@@ -1434,8 +1443,15 @@ async fn verify_chat_branch_egress_scopes_tx(
         return Err(DomainError::ResourceNotFound.into());
     }
 
-    // Batch-preload live project folders referenced by `class_scopes` and `folder_scopes`.
+    // Batch-preload live project folders referenced by `class_scopes`,
+    // `folder_scopes`, and each canonical chat thread's own `project_folder`.
     let mut scope_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
+    for (space_id, project_folder) in &chat_projects {
+        scope_folders_by_space
+            .entry(*space_id)
+            .or_default()
+            .push((*project_folder).clone());
+    }
     for scope in &class_scopes {
         if let Some(project) = &scope.project {
             scope_folders_by_space
@@ -1456,6 +1472,18 @@ async fn verify_chat_branch_egress_scopes_tx(
         live_ancestry
             .preload_batch_tx(tx, space_id, &folder_ids)
             .await?;
+    }
+
+    // Verify every chat thread's own owning project folder remains Active
+    // (archived projects remain lifecycle-active and permitted; trashed
+    // projects or trashed ancestors fail closed even under Space-wide dispatch).
+    for (space_id, project_folder) in chat_projects {
+        let ancestry = live_ancestry
+            .load_ancestry_tx(tx, space_id, project_folder, true)
+            .await?;
+        if ancestry.project.as_ref() != Some(project_folder) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
     }
 
     for scope in class_scopes {

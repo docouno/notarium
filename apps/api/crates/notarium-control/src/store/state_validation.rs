@@ -202,16 +202,19 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
     match record {
         TargetRecord::Pats {
             scope,
+            selected_spaces,
             ability_write,
             ..
         }
         | TargetRecord::OauthGrants {
             scope,
+            selected_spaces,
             ability_write,
             ..
         }
         | TargetRecord::OauthAccessTokens {
             scope,
+            selected_spaces,
             ability_write,
             ..
         } => {
@@ -220,6 +223,25 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 || (*ability_write == 1 && scope != "write")
             {
                 return Err(invalid(ValidationReason::InvalidAuthority));
+            }
+            if let Some(raw) = selected_spaces {
+                // Up to 4,096 native v1 `SpaceId`s can occupy ~156 KiB of JSON
+                // (larger than `closed_json`'s 64 KiB cap), so enforce a bounded
+                // byte cap and strict unique `Vec<SpaceId>` decoding directly.
+                if raw.len() > 4096 * 48 + 2 {
+                    return Err(invalid(ValidationReason::InvalidAuthority));
+                }
+                let spaces: Vec<SpaceId> = serde_json::from_str(raw)
+                    .map_err(|_| invalid(ValidationReason::InvalidAuthority))?;
+                if spaces.len() > 4096 {
+                    return Err(invalid(ValidationReason::InvalidAuthority));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for space in spaces {
+                    if !seen.insert(space) {
+                        return Err(invalid(ValidationReason::InvalidAuthority));
+                    }
+                }
             }
         }
         TargetRecord::Credentials {
@@ -352,25 +374,89 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 },
             )?;
         }
-        TargetRecord::ProviderCallLog {
-            participating_spaces,
-            delivery_state,
-            settled_at,
-            ..
+        TargetRecord::ProviderBudgetBuckets {
+            budget_kind,
+            budget_owner,
+            window_start_ms,
+            window_end_ms,
+            rpm_used,
+            tpm_reserved,
+            tpm_exact,
         } => {
-            if (delivery_state == "settled") != settled_at.is_some() {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            let spaces: Vec<SpaceId> = parse(participating_spaces)?;
-            if spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for space in spaces {
-                if !seen.insert(space) {
-                    return Err(invalid(ValidationReason::InvalidState));
+            match budget_kind.as_str() {
+                "resource" => {
+                    ProviderResourceId::parse(budget_owner)?;
                 }
+                "credential" => {
+                    CredentialId::parse(budget_owner)?;
+                }
+                "space" => {
+                    SpaceId::parse(budget_owner)?;
+                }
+                _ => return Err(invalid(ValidationReason::InvalidState)),
             }
+            if *window_start_ms < 0
+                || *window_start_ms % 60_000 != 0
+                || window_start_ms.checked_add(60_000) != Some(*window_end_ms)
+                || *rpm_used < 0
+                || *tpm_reserved < 0
+                || *tpm_exact < 0
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
+        TargetRecord::ProviderCallLog {
+            call_id,
+            owner_id,
+            principal,
+            run_id,
+            scope_id,
+            intent_key,
+            request_hash,
+            resource_id,
+            credential_id,
+            policy_epochs,
+            participating_spaces,
+            model_id,
+            reserved_tokens,
+            bucket_keys,
+            delivery_state,
+            outcome,
+            usage_source,
+            input_tokens,
+            output_tokens,
+            diagnostic,
+            dispatch_owner,
+            created_at,
+            settled_at,
+        } => {
+            crate::service::provider::accounting::validate_stored_call_log(
+                &super::target::ProviderCallLogRow {
+                    call_id: call_id.clone(),
+                    owner_id: owner_id.clone(),
+                    principal: principal.clone(),
+                    run_id: run_id.clone(),
+                    scope_id: scope_id.clone(),
+                    intent_key: intent_key.clone(),
+                    request_hash: request_hash.clone(),
+                    resource_id: resource_id.clone(),
+                    credential_id: credential_id.clone(),
+                    policy_epochs: policy_epochs.clone(),
+                    participating_spaces: participating_spaces.clone(),
+                    model_id: model_id.clone(),
+                    reserved_tokens: *reserved_tokens,
+                    bucket_keys: bucket_keys.clone(),
+                    delivery_state: delivery_state.clone(),
+                    outcome: outcome.clone(),
+                    usage_source: usage_source.clone(),
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    diagnostic: diagnostic.clone(),
+                    dispatch_owner: dispatch_owner.clone(),
+                    created_at: *created_at,
+                    settled_at: *settled_at,
+                },
+            )?;
         }
         TargetRecord::ProviderPreferences {
             owner_id,
@@ -673,8 +759,10 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             ..
         } => {
             notarium_core::ids::CommandKey::parse(request_key)?;
-            if actor.is_empty()
-                || actor.len() > 512
+            let valid_actor = PrincipalId::parse(actor).is_ok()
+                || GrantId::parse(actor).is_ok()
+                || AgentRunId::parse(actor).is_ok();
+            if !valid_actor
                 || operation.is_empty()
                 || operation.len() > 128
                 || request_hash.len() != 32

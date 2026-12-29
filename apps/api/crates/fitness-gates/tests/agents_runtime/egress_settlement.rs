@@ -1925,7 +1925,7 @@ async fn exercise(pg: bool) {
 
     // =========================================================================
     // Scenario 9: CanonicalEffect::ChatInput vs ChatInputWithSpaces isolation
-    //             including live Space B revocation against simultaneous guards.
+    //             including live Space C revocation against simultaneous guards.
     // =========================================================================
     let ungranted_space = SpaceId::from_bytes([0xE5, 9, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let human_auth = fixture.human.auth().clone();
@@ -2597,24 +2597,28 @@ async fn exercise(pg: bool) {
         "pg={pg}: get_note miss in consented foreign Space must record foreign folder_scopes, got {foreign_miss_egress:?}"
     );
 
-    // Strict v1-only ID rejection across MCP (`get_note` with legacy non-v1 ID).
-    let legacy_id_err = local
-        .registry
-        .call_tool(
-            in_app_ctx(&local, make_run(12, 6), 12, 6, None),
-            "get_note",
-            json!({ "ref": "nt_legacy_abc123" }),
-        )
-        .await
-        .err()
-        .expect("legacy non-v1 note ID must fail validation");
-    assert!(
-        matches!(
-            legacy_id_err,
-            PortError::Domain(DomainError::ValidationFailed { .. } | DomainError::ResourceNotFound)
-        ),
-        "pg={pg}: legacy ID must be rejected, got {legacy_id_err:?}"
-    );
+    // Strict v1-only ID rejection across MCP (`get_note` with former legacy
+    // 12-char URL-safe and 16-char hex ID formats must fail specifically with InvalidId).
+    for (idx, legacy_id) in ["Az09_-bcDE12", "0123456789abcdef"].into_iter().enumerate() {
+        let legacy_id_err = local
+            .registry
+            .call_tool(
+                in_app_ctx(&local, make_run(12, 6 + idx as u8), 12, 6 + idx as u8, None),
+                "get_note",
+                json!({ "ref": legacy_id }),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("legacy ID {legacy_id} must fail validation"));
+        assert!(
+            matches!(
+                legacy_id_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidId
+            ),
+            "pg={pg}: legacy ID {legacy_id} must fail with ValidationReason::InvalidId, got {legacy_id_err:?}"
+        );
+    }
 
     fixture.close().await;
 }

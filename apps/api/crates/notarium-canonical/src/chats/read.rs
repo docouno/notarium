@@ -257,7 +257,7 @@ fn finalize_branch(
     }
 }
 
-async fn load_leaf_egress_tx(
+pub(super) async fn load_leaf_egress_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_id: &ChatThreadId,

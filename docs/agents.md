@@ -294,8 +294,10 @@ text is rendered header-first (`noteId`, `spaceId`, `folderId`, `projectId`,
 `versionToken`, `nextCursor`, `abilitiesNextCursor`, `truncated`, plus fixed-size
 atomic identifiers/tokens of nested `folderPage` and `activeRole`) before
 variable-length metadata (`path`, `title`, `degraded`, `nextAction`), content,
-or item tails so display truncation never severs atomic tokens or skips unseen
-paginated items.
+or item tails; display budgeting truncates only free-text string fields and
+shrinks structured collections (`items`, `abilities`, `results`, `projects`,
+`sources`, `skills`, `folders`) by whole elements so truncation never severs
+atomic tokens or skips unseen paginated items.
 `DomainError::AuthenticationFailed` is excluded from
 `PendingTaint::commits_on_error`, and both `AgentRunSupervisor` and
 `KeeperTurn` abort immediately instead of returning a tool error reply to the

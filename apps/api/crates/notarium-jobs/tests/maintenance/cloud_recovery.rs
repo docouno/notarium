@@ -676,41 +676,44 @@ async fn reject_invalid_receipts(
     target.database = empty_database.clone();
     target.object_store.application_prefix = "reject-receipts".into();
 
-    // Seed 20 Control rows (~512 KiB each = ~10 MiB total, well above
+    // Seed 20 valid Control rows (~512 KiB each = ~10 MiB total, well above
     // `TargetImport::MAX_BATCH_BYTES` of 8 MiB yet below 64 rows) so Cloud
     // restore must split Control import batches by encoded byte size.
     const LARGE_ROW_COUNT: usize = 20;
-    const LARGE_DIAGNOSTIC_BYTES: usize = 512 * 1024;
-    let large_diagnostic = "d".repeat(LARGE_DIAGNOSTIC_BYTES);
-    let large_resource = ProviderResourceId::from_bytes([0x42; 16]);
+    const LARGE_ISSUER_BYTES: usize = 512 * 1024;
+    let large_issuer = "d".repeat(LARGE_ISSUER_BYTES);
+    let large_client_id = "batch-split-client";
+    let key_id: String = sqlx::query_scalar("SELECT key_id FROM v1_control.secret_keyring LIMIT 1")
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
     for i in 0..LARGE_ROW_COUNT {
-        let call_id = notarium_core::ids::RequestId::from_bytes([
+        let tx_id = notarium_core::ids::RequestId::from_bytes([
             0xB4, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
         ]);
-        let intent_key =
-            CommandKey::from_bytes([0xB5, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let state_hash = [i as u8; 32];
+        let nonce_hash = [0x10u8.wrapping_add(i as u8); 32];
+        let flow_hash = [0x20u8.wrapping_add(i as u8); 32];
+        let browser_hash = [0x30u8.wrapping_add(i as u8); 32];
         sqlx::query(
-            "INSERT INTO v1_control.provider_call_log(
-                call_id, owner_id, principal, run_id, scope_id, intent_key,
-                request_hash, resource_id, credential_id, policy_epochs,
-                participating_spaces, model_id, reserved_tokens, bucket_keys,
-                delivery_state, outcome, usage_source, input_tokens, output_tokens,
-                diagnostic, dispatch_owner, created_at, settled_at
+            "INSERT INTO v1_control.oidc_transactions(
+                transaction_id, state_hash, nonce_hash, flow_context_hash,
+                key_id, issuer, client_id, redirect_uri, purpose, bound_user,
+                browser_binding_hash, expires_at, consumed_at, created_at
              ) VALUES (
-                $1, $2, $2, NULL, $3, $4,
-                $5, $6, NULL, '{}',
-                '[]', NULL, 0, '[]',
-                'settled', 'completed', 'exact', 0, 0,
-                $7, NULL, 1000, 1001
+                $1, $2, $3, $4,
+                $5, $6, $7, 'https://app.example/cb', 'login', NULL,
+                $8, 2000, NULL, 1000
              )",
         )
-        .bind(call_id.as_str())
-        .bind(owner.as_str())
-        .bind(space.as_str())
-        .bind(intent_key.as_str())
-        .bind([i as u8; 32].as_slice())
-        .bind(large_resource.as_str())
-        .bind(&large_diagnostic)
+        .bind(tx_id.as_str())
+        .bind(state_hash.as_slice())
+        .bind(nonce_hash.as_slice())
+        .bind(flow_hash.as_slice())
+        .bind(&key_id)
+        .bind(&large_issuer)
+        .bind(large_client_id)
+        .bind(browser_hash.as_slice())
         .execute(&mut *db)
         .await
         .unwrap();
@@ -726,8 +729,8 @@ async fn reject_invalid_receipts(
     )
     .await
     .unwrap();
-    sqlx::query("DELETE FROM v1_control.provider_call_log WHERE resource_id = $1")
-        .bind(large_resource.as_str())
+    sqlx::query("DELETE FROM v1_control.oidc_transactions WHERE client_id = $1")
+        .bind(large_client_id)
         .execute(&mut *db)
         .await
         .unwrap();
@@ -870,18 +873,18 @@ async fn reject_invalid_receipts(
     };
     let restored = retry().await.unwrap();
     let (restored_rows, restored_bytes): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint, COALESCE(SUM(octet_length(diagnostic)), 0)::bigint
-         FROM v1_control.provider_call_log
-         WHERE resource_id = $1",
+        "SELECT COUNT(*)::bigint, COALESCE(SUM(octet_length(issuer)), 0)::bigint
+         FROM v1_control.oidc_transactions
+         WHERE client_id = $1",
     )
-    .bind(large_resource.as_str())
+    .bind(large_client_id)
     .fetch_one(&mut fresh)
     .await
     .unwrap();
     assert_eq!(restored_rows, LARGE_ROW_COUNT as i64);
     assert_eq!(
         restored_bytes,
-        (LARGE_ROW_COUNT * LARGE_DIAGNOSTIC_BYTES) as i64
+        (LARGE_ROW_COUNT * LARGE_ISSUER_BYTES) as i64
     );
     // Reconstruct the durable state just before publication, after rotation.
     change(

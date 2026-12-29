@@ -322,6 +322,125 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
         &selected,
         &socket,
         28,
+        history.clone(),
+        "Prior note summary.",
+    )
+    .await;
+
+    // Lifecycle check for the chat thread's OWN `project_folder` (`project_a`)
+    // under Space-wide dispatch (even after its disclosed note moved to `project_b`):
+    // Archive(project_a) -> allowed; Trash(project_a) -> blocked (0 HTTP requests);
+    // Restore(project_a) -> allowed again.
+    let project_a_rev = canonical
+        .resolve_folder_path(scope.clone(), Some(project_a.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let archived_a = canonical
+        .set_project_archived(
+            scope.clone(),
+            Mutation {
+                preconditions: Preconditions {
+                    revision: Some(project_a_rev),
+                    ..Preconditions::default()
+                },
+                ..mutation(
+                    &scope,
+                    41,
+                    notarium_core::ports::SetProjectArchived {
+                        folder: project_a.clone(),
+                        archived: true,
+                    },
+                )
+            },
+        )
+        .await
+        .unwrap();
+    send(
+        &local.provider,
+        &scope,
+        &selected,
+        &socket,
+        42,
+        history.clone(),
+        "Prior note summary.",
+    )
+    .await;
+    let unarchived_a = canonical
+        .set_project_archived(
+            scope.clone(),
+            Mutation {
+                preconditions: Preconditions {
+                    revision: Some(archived_a.value.revision),
+                    ..Preconditions::default()
+                },
+                ..mutation(
+                    &scope,
+                    43,
+                    notarium_core::ports::SetProjectArchived {
+                        folder: project_a.clone(),
+                        archived: false,
+                    },
+                )
+            },
+        )
+        .await
+        .unwrap();
+    let space_rec = canonical.read_space(space).await.unwrap();
+    let (trashed_a_rev, _) = canonical
+        .set_folder_lifecycle(
+            scope.scope(),
+            space_rec.active_epoch,
+            &project_a,
+            &unarchived_a.value.revision,
+            notarium_core::model::Lifecycle::Trashed,
+            actor,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut trashed_stream = local
+        .provider
+        .complete(scope.clone(), request(&selected, 44, history.clone()))
+        .await
+        .unwrap();
+    let trashed_err = trashed_stream
+        .next()
+        .await
+        .expect_err("chat bound to a trashed project must fail closed under Space-wide dispatch");
+    assert!(
+        matches!(
+            trashed_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "expected ResourceNotFound for chat bound to trashed project_a, got {trashed_err:?}"
+    );
+    assert!(
+        timeout(Duration::from_millis(300), socket.accept())
+            .await
+            .is_err(),
+        "trashed chat project must fail before any provider HTTP request"
+    );
+    let space_rec = canonical.read_space(space).await.unwrap();
+    canonical
+        .set_folder_lifecycle(
+            scope.scope(),
+            space_rec.active_epoch,
+            &project_a,
+            &trashed_a_rev,
+            notarium_core::model::Lifecycle::Active,
+            actor,
+            None,
+        )
+        .await
+        .unwrap();
+    send(
+        &local.provider,
+        &scope,
+        &selected,
+        &socket,
+        45,
         history,
         "Prior note summary.",
     )
