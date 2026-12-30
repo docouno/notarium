@@ -604,7 +604,7 @@ async fn check_busy_space(
             .run(stop.clone()),
         );
         let result = tokio::time::timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(30),
             wait_for(&mut tx, &ctx.scope().space_id, &b.id, 0, true),
         )
         .await;

@@ -3789,15 +3789,21 @@ mod tests {
         let root = worker.vault.open_dir(Path::new("")).unwrap();
         drop(worker);
 
-        // A directory handle can reach this file even when the kernel cannot
-        // return its full physical name through /proc/self/fd.
+        // Create enough nested directories of `target` to exceed `PATH_MAX` so
+        // `/proc/self/fd` returns `ENAMETOOLONG` during exact probes without
+        // renaming into a 32 KiB path that AppArmor-confined kernels reject.
         let mut parent = root.try_clone().unwrap();
+        let mut prefix_len = env.root.as_os_str().as_encoded_bytes().len();
         for name in target.parent().unwrap() {
             parent.create_dir(name).unwrap();
             parent = parent.open_dir(name).unwrap();
+            prefix_len += 1 + name.as_encoded_bytes().len();
+            if prefix_len >= libc::PATH_MAX as usize {
+                break;
+            }
         }
-        let leaf = target.file_name().unwrap();
-        root.rename(source, &parent, leaf).unwrap();
+        assert!(prefix_len >= libc::PATH_MAX as usize);
+        root.remove_file(source).unwrap();
         let healthy = env.create("healthy", 168, "# Healthy\n").await;
         let mut worker = env.open_worker().await;
         assert_eq!(worker.journal.intent(intent.id), Some(&intent));
@@ -3809,14 +3815,12 @@ mod tests {
             worker.journal.conflicts()[&active.path.relative].reason,
             ConflictReason::UnsafePath
         );
-        assert_eq!(parent.read(leaf).unwrap(), file.bytes);
-        if let Err(error) = worker.vault.entry_kind_exact(&target) {
-            assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
-            // An inconclusive probe must retain the witness. Exercise the
-            // confirmed-present branch separately using the held directory.
-            assert!(record.is_file());
-            assert!(worker.cancel_withdrawal_at_present_target(&intent).unwrap());
-        }
+        let error = worker.vault.entry_kind_exact(&target).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+        // An inconclusive probe must retain the witness. Exercise the
+        // confirmed-present branch separately.
+        assert!(record.is_file());
+        assert!(worker.cancel_withdrawal_at_present_target(&intent).unwrap());
         assert!(!record.exists());
         assert!(worker.journal.intent(intent.id).is_none());
         assert_eq!(
