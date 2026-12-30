@@ -31,7 +31,7 @@ use notarium_search::{
 use std::time::Duration;
 use tokio::{net::TcpListener, time::timeout};
 
-const AGE_ARMOR: &str = "---\nclass: encrypted-note\n---\n# Secret Age Note\n\n```age\n\
+pub(super) const AGE_ARMOR: &str = "---\nclass: encrypted-note\n---\n# Secret Age Note\n\n```age\n\
 -----BEGIN AGE ENCRYPTED FILE-----\n\
 YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBURWlGMHlwcXIrYnB2Y3FY\n\
 TnlDVkpwTDdPdXdQZFZ3UEw3S1FFYkZET0NjCmhqYWJHWHdTTFE5YzNTNkx3Mmkr\n\
@@ -1148,7 +1148,7 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
                 input: SetAbilityMute {
                     ability: role_identity,
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -1946,9 +1946,10 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
     assert!(
         shadowed_explicit_list
             .egress
-            .skill_spaces
-            .contains(&space_b.history.space_id),
-        "pg={pg}: foreign-Space shadowing must witness space_b in BranchEgressScope.skill_spaces"
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == space_b.history.space_id && c.class == DocClass::Skill),
+        "pg={pg}: foreign-Space shadowing must record space_b Skill class scope"
     );
     // Negative control: querying an unshadowed Instance ability without explicit `space`
     // must return it and leave a fresh AgentRun untainted.
@@ -2474,6 +2475,57 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
             .len(),
         50
     );
+    // A full Space catalog neither blocks marking the root nor consumes
+    // a slot or reserves a name in the root project's own directory.
+    let root = fixture
+        .canonical
+        .resolve_folder_path(cap_space_ctx.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mark = project_tree::mutation(
+        &cap_space_ctx,
+        MarkProject {
+            folder: root.reference.folder_id.clone(),
+            project_slug: "home".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(root.revision);
+    fixture
+        .canonical
+        .mark_project(cap_space_ctx.clone(), mark)
+        .await
+        .unwrap();
+    call(
+        &fixture,
+        &human_cap,
+        90,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "cap-skill-000",
+            "instructions": "Project seed.",
+            "scope": {"kind": "project", "project": cap_space.slug},
+        }),
+    )
+    .await
+    .unwrap();
+    let combined = fixture
+        .canonical
+        .list_space_abilities(
+            cap_space_ctx.clone(),
+            Some(root.reference.folder_id.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(combined.len(), cap_limit + 1);
+    assert_eq!(
+        combined[0].reference.scope,
+        AbilityScope::Project(root.reference)
+    );
+    assert_eq!(combined[0].name, "cap-skill-000");
+
     // Deleting 1 ability (512 -> 511) frees a slot; filling it back to 512 makes restoring
     // the trashed one fail closed with `BudgetExceeded`.
     let first_ref = first_cap_ab.structured_content["ref"]
@@ -2537,10 +2589,8 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
     fixture.close().await;
 }
 
-/// Pausing wrapper around `ControlCatalogPort` used to deterministically revoke
-/// a caller's session right between `revalidate_auth` and `stop_and_drain_run`
-/// inside `AgentRunSupervisor::rollback_run`.
-struct PausingSpaceCatalog {
+/// Pause a Space lookup before it returns.
+pub(super) struct PausingSpaceCatalog {
     inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
     pause: std::sync::Mutex<
         Option<(
@@ -2580,6 +2630,13 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     {
         self.inner.disclosure(ctx, source)
     }
+    fn folder_disclosures(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<notarium_core::model::FolderRef>,
+    ) -> PortFuture<'_, Vec<notarium_core::classes::CanonicalMetadataContent>> {
+        self.inner.folder_disclosures(ctx, folders)
+    }
     fn space(
         &self,
         budget: CallBudget,
@@ -2607,12 +2664,13 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: notarium_core::ports::ProjectVisibility,
         page: notarium_core::ports::ControlPageRequest,
     ) -> notarium_core::ports::PortFuture<
         '_,
         notarium_core::ports::ControlPage<notarium_core::ports::ProjectInfo>,
     > {
-        self.inner.projects(ctx, page)
+        self.inner.projects(ctx, visibility, page)
     }
     fn project(
         &self,
@@ -2620,6 +2678,12 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         project: notarium_core::model::FolderRef,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
         self.inner.project(ctx, project)
+    }
+    fn root_project(
+        &self,
+        ctx: SpaceContext,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        self.inner.root_project(ctx)
     }
     fn project_by_slug(
         &self,
@@ -2680,12 +2744,12 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         self.inner.visible_notes_batch(ctx, notes)
     }
-    fn locate_note(
+    fn locate_notes(
         &self,
         ctx: AccountContext,
         note: NoteId,
-    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
-        self.inner.locate_note(ctx, note)
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::CatalogNote>> {
+        self.inner.locate_notes(ctx, note)
     }
     fn folder(
         &self,
@@ -2708,10 +2772,10 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        expected: RevisionId,
-    ) -> notarium_core::ports::PortFuture<'_, ()> {
+        check: notarium_core::ports::FolderWriteCheck,
+    ) -> notarium_core::ports::PortFuture<'_, bool> {
         self.inner
-            .authorize_folder_subtree_write(ctx, folder, expected)
+            .authorize_folder_subtree_write(ctx, folder, check)
     }
     fn ensure_space(
         &self,
@@ -2729,15 +2793,6 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
         self.inner
             .change_lifecycle(budget, identity, scope, lifecycle)
-    }
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: notarium_core::ports::MemoryTarget,
-        category: String,
-    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ResolvedMemoryTarget> {
-        self.inner
-            .resolve_or_ensure_memory_target(ctx, target, category)
     }
     fn inspect_memory_target(
         &self,
@@ -5267,7 +5322,7 @@ async fn exercise_provider_cursor_role_replay_and_handoff_slot_bounds(pg: bool) 
         )
         .await
         .unwrap();
-    let (note_entered, note_release) = fixture.projections.pause_note_read();
+    let (note_entered, note_release) = fixture.projections.pause_note_metadata();
     let bob_replay_task = tokio::spawn({
         let registry = Arc::clone(&fixture.registry);
         let auth = bob_ctx.auth().clone();
@@ -6244,7 +6299,7 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
                 primary_project: Some(p1.clone()),
                 primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
             },
-            BTreeMap::from([(
+            std::collections::BTreeMap::from([(
                 shared_s.history.space_id.clone(),
                 ProviderSpaceGrant {
                     read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
@@ -6450,8 +6505,8 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
         .await
         .unwrap();
     assert!(
-        !empty_list_notes.egress.folders.is_empty(),
-        "pg={pg}: empty foreign list_notes on nonexistent path must record folder witness in BranchEgressScope"
+        !empty_list_notes.egress.folder_scopes.is_empty(),
+        "pg={pg}: empty foreign list_notes on nonexistent path must record folder_scopes in BranchEgressScope"
     );
     let empty_list_abilities = local
         .registry
@@ -6471,8 +6526,8 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
         .await
         .unwrap();
     assert!(
-        !empty_list_abilities.egress.folders.is_empty(),
-        "pg={pg}: empty foreign list_abilities must record folder witness in BranchEgressScope"
+        !empty_list_abilities.egress.class_scopes.is_empty(),
+        "pg={pg}: empty foreign list_abilities must record Skill class scope in BranchEgressScope"
     );
 
     // 5. `append_chat` tainted entry replay must mark a fresh untainted `SpaceContext` tainted.
@@ -7331,7 +7386,11 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         SpaceContext::new(proj_confined_auth, shared_s.history.clone(), budget()).unwrap();
     let visible_projects = fixture
         .canonical
-        .projects(proj_shared_ctx, ControlPageRequest::new(20, None).unwrap())
+        .projects(
+            proj_shared_ctx,
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(20, None).unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(visible_projects.items.len(), 1);
@@ -7584,9 +7643,10 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
     assert!(
         ab_body
             .egress
-            .skill_spaces
-            .contains(&sec_s.history.space_id),
-        "pg={pg}: explicit foreign ability read must witness sec_s in egress.skill_spaces: {:?}",
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == sec_s.history.space_id && c.class == DocClass::Skill),
+        "pg={pg}: explicit foreign ability read must record sec_s Skill class scope: {:?}",
         ab_body.egress
     );
 
@@ -7692,7 +7752,7 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
     assert!(
         !unscoped_miss
             .egress
-            .skill_spaces
+            .spaces()
             .contains(&sec_s.history.space_id),
         "pg={pg}: unscoped InAppProvider list_abilities must not scan foreign Spaces: {:?}",
         unscoped_miss.egress
@@ -7727,10 +7787,11 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
     assert!(
         explicit_sys
             .egress
-            .skill_spaces
-            .contains(&sec_s.history.space_id)
-            && !explicit_sys.egress.folders.is_empty(),
-        "pg={pg}: get_ability(system:..., foreign project) must witness foreign Space and folder: {:?}",
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == sec_s.history.space_id && c.class == DocClass::Skill)
+            && !explicit_sys.egress.folder_scopes.is_empty(),
+        "pg={pg}: get_ability(system:..., foreign project) must record foreign Skill class scope and folder scope: {:?}",
         explicit_sys.egress
     );
 
@@ -7789,7 +7850,7 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -7907,20 +7968,31 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         "pg={pg}: list_notes(limit: 1) with 2 visible notes must emit nextCursor: {:?}",
         list_ovf.structured_content
     );
-    let returned_ln_id = list_ovf.structured_content["items"][0]["noteId"]
-        .as_str()
-        .unwrap();
+    let returned_ln_id = NoteId::parse(
+        list_ovf.structured_content["items"][0]["noteId"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let expected_peeked_id = if returned_ln_id == sec_user_id {
+        &sec_note_2_id
+    } else {
+        &sec_user_id
+    };
+    let _ = (returned_ln_id, expected_peeked_id);
     assert!(
-        list_ovf.egress.notes.len() >= 2
-            && list_ovf
-                .egress
-                .notes
-                .iter()
-                .any(|w| w.reference.note_id.as_str() != returned_ln_id),
-        "pg={pg}: list_notes emitting nextCursor under InAppProvider must witness overflowing note, got {:?}",
-        list_ovf.egress.notes
+        list_ovf
+            .egress
+            .class_scopes
+            .contains(&notarium_core::ports::ClassEgressScope {
+                space_id: sec_s.history.space_id.clone(),
+                project: Some(sec_p1.folder_id.clone()),
+                class: DocClass::UserDoc,
+            })
+            && list_ovf.egress.disclosed_notes.is_empty(),
+        "pg={pg}: list_notes emitting nextCursor under InAppProvider must record coarse project class scope without inserting listed cards into disclosed_notes, got {:?}",
+        list_ovf.egress
     );
-    let _ = sec_note_2_id;
 
     // 6b. Missing foreign project slug under `InAppProvider` commits taint BEFORE probing
     //     `catalog.project_by_slug`, both for `list_notes` and `list_abilities`.
@@ -8015,11 +8087,11 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
     assert!(
         shadow_sys_res
             .egress
-            .notes
+            .class_scopes
             .iter()
-            .any(|w| w.reference.note_id == shadow_skill_id),
-        "pg={pg}: shadowing note must be witnessed in egress.notes when hiding a System ability, got {:?}",
-        shadow_sys_res.egress.notes
+            .any(|c| c.space_id == sec_s.history.space_id && c.class == DocClass::Skill),
+        "pg={pg}: shadowing foreign Skill must record Skill class scope when hiding a System ability, got {:?}",
+        shadow_sys_res.egress
     );
 
     // 6d. Replaying `start_session` after the foreign Space of its pinned role is removed from
@@ -8476,7 +8548,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
         ports::{
             AbilityRef, BearerScope, ChangeRead, ChangeReadResult, ChatContentRead,
             ControlPageRequest, CreatePat, EmbeddingProviderPort, EnsureFolderPath,
-            MembershipChange, NoteEgressWitness, ProviderEgressRequest,
+            MembershipChange, ProviderEgressRequest,
         },
         ports::{
             ClaimSchedule, ContextScope, PutContextSet, ScheduleClaim, ServiceAuthority,
@@ -9055,7 +9127,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -9111,7 +9183,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -9190,7 +9262,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 primary_project: Some(p1.clone()),
                 primary_classes: [DocClass::UserDoc, DocClass::Skill].into(),
             },
-            BTreeMap::from([(
+            std::collections::BTreeMap::from([(
                 shared_s.history.space_id.clone(),
                 ProviderSpaceGrant {
                     read_classes: [DocClass::UserDoc, DocClass::Skill].into(),
@@ -9681,10 +9753,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
         .unwrap();
     assert!(
         !unscoped_miss_auth.taint().is_tainted()
-            && !local_miss
-                .egress
-                .skill_spaces
-                .contains(&sec_s.history.space_id),
+            && !local_miss.egress.spaces().contains(&sec_s.history.space_id),
         "pg={pg}: unscoped list_abilities under InAppProvider must stay local: {:?}",
         local_miss.egress
     );
@@ -9722,23 +9791,20 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
         explicit_miss_auth.taint().is_tainted()
             && explicit_miss
                 .egress
-                .skill_spaces
-                .contains(&sec_s.history.space_id),
-        "pg={pg}: explicit foreign list_abilities miss must taint and witness sec_s in skill_spaces: {:?}",
+                .class_scopes
+                .iter()
+                .any(|c| c.space_id == sec_s.history.space_id && c.class == DocClass::Skill),
+        "pg={pg}: explicit foreign list_abilities miss must taint and record sec_s Skill class scope: {:?}",
         explicit_miss.egress
     );
 
-    // 10. Exact NoteEgressWitness `{ reference: p1_sub_note, class: UserDoc, project: Some(p1_id) }`
-    //     passes `acquire_egress` while `p1` is active and fails `SourceMismatch` inside
-    //     `verify_exact_witnesses_live_tx` once `p1` is trashed.
+    // 10. Disclosed note `{ space_id, note_id: p1_sub_note }` passes `acquire_egress`
+    //     while in `p1`; moving it to `p2` blocks project-confined `p1_run_acc` with
+    //     `ResourceNotFound` while allowing Space-wide `human` (with live `project: Some(p2)`).
     let mut exact_scope = notarium_core::ports::BranchEgressScope::default();
-    exact_scope.notes.insert(NoteEgressWitness {
-        reference: NoteRef {
-            space_id: shared_s.history.space_id.clone(),
-            note_id: sub_notes[0].1.clone(),
-        },
-        class: DocClass::UserDoc,
-        project: Some(p1_id.clone()),
+    exact_scope.disclosed_notes.insert(NoteRef {
+        space_id: shared_s.history.space_id.clone(),
+        note_id: sub_notes[0].1.clone(),
     });
     let anchor_thread = ChatThreadId::from_bytes([0xE1; 16]);
     fixture
@@ -9900,7 +9966,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
         "pg={pg}: moving witnessed note out of p1 must fail project-confined auth in verify_exact_witnesses_live_tx with ResourceNotFound, got {:?}",
         lease_moved_confined.err()
     );
-    let lease_moved_wide = fixture
+    let mut lease_moved_wide = fixture
         .canonical
         .acquire_egress(
             human.clone(),
@@ -9914,16 +9980,21 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
             },
             notarium_core::ports::Cancellation::default(),
         )
-        .await;
-    assert!(
-        matches!(
-            lease_moved_wide,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::SourceMismatch
-        ),
-        "pg={pg}: moving witnessed note out of active p1 must fail Space-wide auth in verify_exact_witnesses_live_tx with SourceMismatch, got {:?}",
-        lease_moved_wide.err()
+        .await
+        .expect("pg: Space-wide auth must acquire egress with live p2 placement for moved disclosed note");
+    let resolved = lease_moved_wide
+        .verified_disclosed_notes()
+        .get(&NoteRef {
+            space_id: shared_s.history.space_id.clone(),
+            note_id: sub_notes[0].1.clone(),
+        })
+        .expect("verified_disclosed_notes must report moved disclosed note");
+    assert_eq!(
+        resolved.project.as_ref(),
+        Some(&p2_id),
+        "pg={pg}: verified_disclosed_notes must report live post-move project p2"
     );
+    lease_moved_wide.close().await.unwrap();
     let _ = (sp1, space_skill_id, Lifecycle::Active);
 
     // 11. `BearerScope::Read` PAT `start_session(role)` replay after muting the role
@@ -10005,7 +10076,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -10503,14 +10574,20 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
     assert_eq!(returned_view_ids.len(), 50);
     assert_eq!(view_obj["rowsTruncated"], json!(true));
     let _ = &item_ids;
-    let witnessed_view_overflow = view_res.egress.notes.iter().any(|witness| {
-        witness.reference.note_id != view_note_id
-            && !returned_view_ids.contains(witness.reference.note_id.as_str())
-    });
     assert!(
-        witnessed_view_overflow && view_res.egress.notes.len() >= 52,
-        "pg={pg}: describe_view overflow must witness the 51st matching note in egress.notes (egress count={})",
-        view_res.egress.notes.len()
+        view_res.egress.disclosed_notes.contains(&NoteRef {
+            space_id: personal_scope.scope().space_id.clone(),
+            note_id: view_note_id.clone(),
+        }) && view_res
+            .egress
+            .class_scopes
+            .contains(&notarium_core::ports::ClassEgressScope {
+                space_id: personal_scope.scope().space_id.clone(),
+                project: None,
+                class: DocClass::UserDoc,
+            }),
+        "pg={pg}: describe_view overflow must record view note + Space-wide UserDoc class scope, got {:?}",
+        view_res.egress
     );
 
     let graph_res = keeper_local
@@ -10543,14 +10620,21 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
         graph_res.structured_content["links"]["status"],
         json!("incomplete")
     );
-    let witnessed_graph_overflow = graph_res.egress.notes.iter().any(|witness| {
-        link_ids.contains(&witness.reference.note_id)
-            && !returned_targets.contains(witness.reference.note_id.as_str())
-    });
+    let _ = &link_ids;
     assert!(
-        witnessed_graph_overflow,
-        "pg={pg}: get_note graph overflow must witness the 129th neighbor in egress.notes (egress count={})",
-        graph_res.egress.notes.len()
+        graph_res.egress.disclosed_notes.contains(&NoteRef {
+            space_id: personal_scope.scope().space_id.clone(),
+            note_id: hub_note_id.clone(),
+        }) && graph_res
+            .egress
+            .class_scopes
+            .contains(&notarium_core::ports::ClassEgressScope {
+                space_id: personal_scope.scope().space_id.clone(),
+                project: None,
+                class: DocClass::UserDoc,
+            }),
+        "pg={pg}: get_note graph overflow must record hub note + Space-wide UserDoc class scope, got {:?}",
+        graph_res.egress
     );
 
     // 3. Pure-read `use_role` (`already_active == true`) stays read-only on replay
@@ -10621,7 +10705,7 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
                         name: "research".into(),
                     },
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -11581,14 +11665,13 @@ async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
             .is_empty(),
         "pg={pg}: lower-precedence space ability must be shadowed in runtime view"
     );
+    let _ = &shadow_note_id;
     assert!(
-        shadow_q_res
-            .egress
-            .notes
-            .iter()
-            .any(|witness| witness.reference.note_id == shadow_note_id),
-        "pg={pg}: list_abilities(view=runtime, q=...) with scope=None must witness shadowing Project note {shadow_note_id}, got {:?}",
-        shadow_q_res.egress.notes
+        shadow_q_res.egress.class_scopes.iter().any(|c| {
+            c.space_id == personal_scope.scope().space_id && c.class == DocClass::Skill
+        }),
+        "pg={pg}: list_abilities(view=runtime, q=...) must record Skill class scope when shadowed, got {:?}",
+        shadow_q_res.egress
     );
     let ext_shadow_q_res = local
         .registry
@@ -11828,11 +11911,11 @@ async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
 }
 
 #[inline(never)]
-fn box_step<'a, F>(
+fn box_step<'a, T, F>(
     make: impl FnOnce() -> F,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>
 where
-    F: std::future::Future<Output = ()> + 'a,
+    F: std::future::Future<Output = T> + 'a,
 {
     Box::pin(make())
 }
@@ -11847,6 +11930,135 @@ async fn sqlite_replay_purge_primary_project_and_explicit_space_seams() {
 async fn postgres_replay_purge_primary_project_and_explicit_space_seams() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
     box_step(|| exercise_replay_purge_primary_project_and_explicit_space_seams(true)).await;
+}
+
+#[inline(never)]
+async fn verify_nested_chat_zero_hit_search(
+    fixture: &RuntimeFixture,
+    human: &AccountContext,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal_scope: &SpaceContext,
+    personal_proj_id: &FolderId,
+) {
+    let space_id = &personal_scope.scope().space_id;
+    let personal_rec = fixture.canonical.read_space(space_id).await.unwrap();
+    let (nested, _, _) = fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: personal_scope.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: FolderId::from_bytes([0xE0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            parent: Some(personal_proj_id.clone()),
+            slug: "nested".into(),
+            display_name: "Nested".into(),
+            is_project: true,
+            project_slug: Some("nested".into()),
+            actor: human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let started = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE9, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({ "project": format!("{}/nested", personal_rec.slug) }),
+        )
+        .await
+        .unwrap();
+    let episode = EpisodeId::parse(
+        started.structured_content["session"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let chat = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE9, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(episode.clone());
+    let search = local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(chat.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(nested.clone()),
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "search",
+            json!({ "query": "unmatched-term", "session": episode }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.structured_content["results"], json!([]));
+    assert!(
+        search.egress.disclosed_notes.is_empty()
+            && search
+                .egress
+                .folder_scopes
+                .iter()
+                .all(|f| f.space_id == *space_id && f.project.as_ref() == Some(&nested.folder_id))
+            && search
+                .egress
+                .class_scopes
+                .iter()
+                .all(|c| c.space_id == *space_id && c.project.as_ref() == Some(&nested.folder_id)),
+        "0-hit search using implicit chat project must stay project-confined with empty disclosed_notes, got {:?}",
+        search.egress
+    );
+    let recall = local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(chat, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(nested.clone()),
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "recall",
+            json!({ "query": "unmatched-term", "session": episode }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recall.structured_content["sources"], json!([]));
+    assert!(
+        recall.egress.disclosed_notes.is_empty()
+            && recall
+                .egress
+                .folder_scopes
+                .iter()
+                .all(|f| f.space_id == *space_id && f.project.as_ref() == Some(&nested.folder_id))
+            && recall
+                .egress
+                .class_scopes
+                .iter()
+                .all(|c| c.space_id == *space_id && c.project.as_ref() == Some(&nested.folder_id)),
+        "0-hit recall using implicit chat project must stay project-confined with empty disclosed_notes, got {:?}",
+        recall.egress
+    );
 }
 
 async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool) {
@@ -12130,6 +12342,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // 1. Direct `create_note` and `create_notes` per-item `idempotencyKey` replay
     //    must fail closed after Hard-Purge on both ExternalMcp and InAppProvider.
     // -------------------------------------------------------------------------
+    box_step(|| async {
     let ext_create_key = CommandKey::from_bytes([0xC1; 16]);
     let ext_create_args = json!({
         "project": personal_proj_handle,
@@ -12284,6 +12497,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         batch_replay.structured_content["results"][0]["error"],
         json!("resource_not_found")
     );
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 2. Confirmed proposals (`Create`, `Move`, `Rename`, `Delete`) must fail
@@ -12563,6 +12778,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // 3. `ToolRegistry::call` must sync backfilled `primary_project` into `call.target`
     //    when the caller passes `primary_project: None` on a project-pinned primary grant.
     // -------------------------------------------------------------------------
+    box_step(|| async {
     let mut pinned_grants = BTreeMap::new();
     let mut proj_grant = human.auth().spaces()[&proj_only_s.history.space_id].clone();
     proj_grant.project_root = Some(confined_proj_id.clone());
@@ -12615,101 +12831,104 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .await
         .expect("list_notes with project-pinned grant and primary_project: None must succeed via backfilled target");
     assert!(backfill_notes.structured_content["items"].is_array());
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 4. Explicit `space` must override implicit `episode.project_hint` and
     //    `InAppProvider.primary_project` without ScopeMismatch or spurious taint,
     //    while explicit `project` + mismatched `space` still returns ScopeMismatch.
     // -------------------------------------------------------------------------
-    local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "create_ability",
-            json!({
-                "kind": "skill",
-                "name": "shared-space-skill",
-                "scope": { "kind": "space", "space": shared_s.slug },
-                "instructions": "Shared space skill instructions.",
-            }),
-        )
-        .await
-        .unwrap();
-    let instance_space_id = human
-        .auth()
-        .instance_space()
-        .cloned()
-        .expect("instance space");
-    local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "create_ability",
-            json!({
-                "kind": "skill",
-                "name": "inst-global-skill",
-                "scope": { "kind": "instance" },
-                "instructions": "Instance skill instructions.",
-            }),
-        )
-        .await
-        .unwrap();
-    let started = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "start_session",
-            json!({ "project": personal_proj_handle }),
-        )
-        .await
-        .unwrap();
-    let episode_id = started.structured_content["session"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // External MCP: explicit `space` overrides `episode.project_hint` cleanly.
-    let ext_list_shared = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "list_abilities",
-            json!({ "space": shared_s.slug, "session": episode_id }),
-        )
-        .await
-        .expect("list_abilities(space, session) must override implicit episode project_hint");
-    assert!(
-        ext_list_shared.structured_content["items"]
-            .as_array()
+    box_step(|| async {
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "name": "shared-space-skill",
+                    "scope": { "kind": "space", "space": shared_s.slug },
+                    "instructions": "Shared space skill instructions.",
+                }),
+            )
+            .await
+            .unwrap();
+        let instance_space_id = human
+            .auth()
+            .instance_space()
+            .cloned()
+            .expect("instance space");
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "name": "inst-global-skill",
+                    "scope": { "kind": "instance" },
+                    "instructions": "Instance skill instructions.",
+                }),
+            )
+            .await
+            .unwrap();
+        let started = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "start_session",
+                json!({ "project": personal_proj_handle }),
+            )
+            .await
+            .unwrap();
+        let episode_id = started.structured_content["session"]["id"]
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|item| item["name"] == json!("shared-space-skill"))
-    );
-    let ext_get_shared = local
+            .to_owned();
+
+        // External MCP: explicit `space` overrides `episode.project_hint` cleanly.
+        let ext_list_shared = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "list_abilities",
+                json!({ "space": shared_s.slug, "session": episode_id }),
+            )
+            .await
+            .expect("list_abilities(space, session) must override implicit episode project_hint");
+        assert!(
+            ext_list_shared.structured_content["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == json!("shared-space-skill"))
+        );
+        let ext_get_shared = local
         .registry
         .call_tool(
             McpInvocationContext {
@@ -12724,11 +12943,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         )
         .await
         .expect("get_ability(ref, space, session) must override implicit episode project_hint");
-    assert_eq!(
-        ext_get_shared.structured_content["name"],
-        json!("shared-space-skill")
-    );
-    let ext_list_inst = local
+        assert_eq!(
+            ext_get_shared.structured_content["name"],
+            json!("shared-space-skill")
+        );
+        let ext_list_inst = local
         .registry
         .call_tool(
             McpInvocationContext {
@@ -12745,104 +12964,244 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .expect(
             "list_abilities(instance_space, session) must override implicit episode project_hint",
         );
-    assert!(
-        ext_list_inst.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["name"] == json!("inst-global-skill"))
-    );
+        assert!(
+            ext_list_inst.structured_content["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == json!("inst-global-skill"))
+        );
 
-    // In-app Personal chat with implicit `primary_project`:
-    // - explicit `space: instance_space` succeeds with ZERO taint;
-    // - explicit `space: shared_s` succeeds (no ScopeMismatch).
-    let chat_run_inst = human
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0xE9; 16]),
-            personal_scope.scope().space_id.clone(),
-            ChatAudience::Personal,
-            human.auth().spaces().clone(),
-        )
-        .unwrap();
-    let iap_list_inst = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(chat_run_inst.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: Some(personal_proj_ref.clone()),
+        // In-app Personal chat with implicit `primary_project`:
+        // - explicit `space: instance_space` succeeds with ZERO taint;
+        // - explicit `space: shared_s` succeeds (no ScopeMismatch).
+        let chat_run_inst = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xE9; 16]),
+                personal_scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        let iap_list_inst = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(chat_run_inst.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: Some(personal_proj_ref.clone()),
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
                 },
-                request_key: CommandKey::from_bytes([
-                    0xE9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "list_abilities",
-            json!({ "space": instance_space_id.as_str() }),
-        )
-        .await
-        .expect("in-app list_abilities(space: instance) must override implicit primary_project");
-    assert!(
-        iap_list_inst.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["name"] == json!("inst-global-skill"))
-    );
-    assert!(
-        !chat_run_inst.taint().is_tainted(),
-        "pg={pg}: listing Instance Space must not taint an in-app project-attached chat"
-    );
-    let iap_get_shared = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(chat_run_inst.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: Some(personal_proj_ref.clone()),
+                "list_abilities",
+                json!({ "space": instance_space_id.as_str() }),
+            )
+            .await
+            .expect(
+                "in-app list_abilities(space: instance) must override implicit primary_project",
+            );
+        assert!(
+            iap_list_inst.structured_content["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == json!("inst-global-skill"))
+        );
+        assert!(
+            !chat_run_inst.taint().is_tainted(),
+            "pg={pg}: listing Instance Space must not taint an in-app project-attached chat"
+        );
+        let iap_get_shared = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(chat_run_inst.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: Some(personal_proj_ref.clone()),
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
                 },
-                request_key: CommandKey::from_bytes([
-                    0xE9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "get_ability",
-            json!({ "ref": "shared-space-skill", "space": shared_s.slug }),
-        )
-        .await
-        .expect("in-app get_ability(space: shared) must override implicit primary_project");
-    assert_eq!(
-        iap_get_shared.structured_content["name"],
-        json!("shared-space-skill")
-    );
-    assert!(
-        chat_run_inst.taint().is_tainted(),
-        "pg={pg}: reading a foreign Shared Space ability must taint the Personal chat"
-    );
+                "get_ability",
+                json!({ "ref": "shared-space-skill", "space": shared_s.slug }),
+            )
+            .await
+            .expect("in-app get_ability(space: shared) must override implicit primary_project");
+        assert_eq!(
+            iap_get_shared.structured_content["name"],
+            json!("shared-space-skill")
+        );
+        assert!(
+            chat_run_inst.taint().is_tainted(),
+            "pg={pg}: reading a foreign Shared Space ability must taint the Personal chat"
+        );
 
-    // Explicit mismatched `project` + `space` MUST still return ScopeMismatch.
-    let explicit_mismatch = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE9, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "list_abilities",
-            json!({ "project": shared_proj_handle, "space": personal_rec.slug }),
-        )
+        // Static cross-Space incompatibility on `note:<S2>:<id>` with explicit `space` or
+        // explicit `project` in `S1` must reject with `ResourceNotFound` and ZERO `S2` taint.
+        let shared_skill_ref = iap_get_shared.structured_content["ref"]
+            .as_str()
+            .expect("shared skill ref")
+            .to_owned();
+        let chat_run_static = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xE9, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                personal_scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        for (req_b, args) in [
+            (
+                4u8,
+                json!({ "ref": shared_skill_ref, "space": personal_rec.slug }),
+            ),
+            (
+                5u8,
+                json!({ "ref": shared_skill_ref, "project": personal_proj_handle }),
+            ),
+            (
+                7u8,
+                json!({
+                    "ref": shared_skill_ref, "space": personal_rec.slug,
+                    "project": personal_proj_handle
+                }),
+            ),
+        ] {
+            let (err, egress) = *local
+                .registry
+                .call_tool_with_egress_for_test(
+                    McpInvocationContext {
+                        account: AccountContext::new(chat_run_static.clone(), budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: local.resource.id.clone(),
+                            model: local.model.clone(),
+                            primary_project: Some(personal_proj_ref.clone()),
+                        },
+                        request_key: CommandKey::from_bytes([
+                            0xE9, req_b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                    },
+                    "get_ability",
+                    args,
+                )
+                .await
+                .err()
+                .expect("incompatible explicit space/project with note:<S2>:<id> must fail");
+            assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
+            assert!(
+                !chat_run_static.taint().is_tainted() && egress.is_empty(),
+                "pg={pg}: static mismatch on note:<S2>:<id> must not taint or emit S2 egress, got {egress:?}"
+            );
+        }
+        // Conflicting explicit space (Shared) and project (Personal) under InAppProvider
+        // must still reach normal scope validation and fail with ScopeMismatch.
+        let (conflict_err, _) = *local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(chat_run_static.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: Some(personal_proj_ref.clone()),
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "get_ability",
+                json!({
+                    "ref": shared_skill_ref,
+                    "space": shared_rec.slug,
+                    "project": personal_proj_handle
+                }),
+            )
+            .await
+            .err()
+            .expect("conflicting explicit space and project must fail with ScopeMismatch");
+        assert_eq!(
+            conflict_err,
+            PortError::Domain(DomainError::validation(ValidationReason::ScopeMismatch))
+        );
+
+        // Runtime-injected `chat_episode` whose `project_hint == primary_project` must keep
+        // `project_is_implicit_default = true`, allowing unscoped `get_ability(note:<S2>:<id>)`
+        // for a Space-level ability in `S2`.
+        let parsed_episode_id = notarium_core::ids::EpisodeId::parse(&episode_id).unwrap();
+        let chat_run_with_ep = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xE9, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                personal_scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap()
+            .with_chat_episode(parsed_episode_id);
+        let iap_ep_cross_space = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(chat_run_with_ep, budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: Some(personal_proj_ref.clone()),
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "get_ability",
+                json!({ "ref": shared_skill_ref, "session": episode_id }),
+            )
+            .await
+            .expect("runtime-injected chat_episode matching primary_project must allow cross-Space Space-level note:<S2>:<id>");
+        assert_eq!(
+            iap_ep_cross_space.structured_content["name"],
+            json!("shared-space-skill")
+        );
+
+        Box::pin(verify_nested_chat_zero_hit_search(
+            &fixture,
+            &human,
+            &local,
+            &personal_scope,
+            &personal_proj_id,
+        ))
         .await;
-    assert!(matches!(
-        explicit_mismatch,
-        Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-            if diagnostic.reason == ValidationReason::ScopeMismatch
-    ));
+
+        // Explicit mismatched `project` + `space` MUST still return ScopeMismatch.
+        let explicit_mismatch = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "list_abilities",
+                json!({ "project": shared_proj_handle, "space": personal_rec.slug }),
+            )
+            .await;
+        assert!(matches!(
+            explicit_mismatch,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ));
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 5. `ChatService` interactive entry points (`start`, `enqueue_input`,
@@ -12850,6 +13209,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     //    `ProposalHumanAccess::ReadOnly` via `live_account`, and DirectHuman
     //    cannot construct `InAppProvider`.
     // -------------------------------------------------------------------------
+    box_step(|| async {
     let _ = confined_proj_ref;
     let chat_iap_scope = InAppProviderScope {
         provider: local.resource.id.clone(),
@@ -12992,12 +13352,15 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         );
     }
     supervisor.shutdown();
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 6. `organize/links` replay after target reclassification to `EncryptedNote`
     //    must fail closed (`ResourceNotFound`) even when the historical revision
     //    remains `UserDoc`.
     // -------------------------------------------------------------------------
+    let link_tool_entry = box_step(|| async {
     let link_src_res = local
         .registry
         .call_tool(
@@ -13223,6 +13586,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: replaying link after target reclassifies to EncryptedNote must fail closed, got {:?}",
         link_replay_after_encrypt.err()
     );
+    link_tool_entry
+    })
+    .await;
 
     // 6b. `DocClass::Profile` write-ceiling & reclassification guard in note proposals:
     //     - A tainted `AgentRun` in Personal Space cannot prepare `edit_note`, `delete_note`,
@@ -13534,7 +13900,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .await
         .unwrap();
     let ttl_note_id =
-        NoteId::parse_v1(ttl_note_res.structured_content["noteId"].as_str().unwrap()).unwrap();
+        NoteId::parse(ttl_note_res.structured_content["noteId"].as_str().unwrap()).unwrap();
     let ttl_ab_key = CommandKey::from_bytes([0xEB, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let ttl_ab_res = local
         .registry
@@ -13555,7 +13921,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .await
         .unwrap();
     let ttl_ab_note_id =
-        NoteId::parse_v1(ttl_ab_res.structured_content["noteId"].as_str().unwrap()).unwrap();
+        NoteId::parse(ttl_ab_res.structured_content["noteId"].as_str().unwrap()).unwrap();
     for (idx, purge_id) in [&ttl_note_id, &ttl_ab_note_id].into_iter().enumerate() {
         fixture
             .canonical
@@ -14150,20 +14516,21 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // Pre-journal mute-scope authorization in `edit_ability(muted: true)`: a space-narrowed
     // PAT with `ability_write: true` must fail with `AbilityWriteForbidden` (not
     // `RevisionConflict` on stale `versionToken`) and must NOT journal `EditAbilityPlan`
-    // into `mcp_dedup` (only the pre-handler `"invocation"` digest row `safe_result = 'true'`
+    // into `mcp_dedup` (only the pre-handler `"invocation"` digest row
+    // `safe_result = '{"kind":"invocation","plan":true}'`
     // may be recorded).
     let edit_inv_before = fixture
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let edit_plan_before = fixture
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let mute_reject_key =
@@ -14196,7 +14563,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         edit_inv_before + 1,
         "pg={pg}: write tool invocation reservation row must be visible to the mcp_dedup query"
@@ -14205,7 +14572,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         edit_plan_before,
         "pg={pg}: rejected edit_ability mute must NOT journal EditAbilityPlan into mcp_dedup"
@@ -14237,7 +14604,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         edit_plan_before + 1,
         "pg={pg}: authorized edit_ability must journal exactly 1 EditAbilityPlan row"
@@ -14259,12 +14626,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let create_inv_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let create_plan_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let pinned_create_key =
         CommandKey::from_bytes([0xEC, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -14298,7 +14665,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_inv_before + 1,
         "pg={pg}: write tool invocation reservation row must be visible for create_ability"
@@ -14307,7 +14674,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_plan_before,
         "pg={pg}: rejected project-pinned create_ability(scope: space) must NOT journal CreateAbilityPlan into mcp_dedup"
@@ -14337,7 +14704,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_plan_before + 1,
         "pg={pg}: unpinned create_ability must journal exactly 1 CreateAbilityPlan row"
@@ -14467,7 +14834,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 preconditions: Preconditions::default(),
                 input: notarium_core::ports::RenameProject {
                     folder: shared_proj_id.clone(),
-                    name: "shared-proj-2".into(),
+                    project_slug: Some("shared-proj-2".into()),
                     display_name: None,
                 },
             },
@@ -14563,7 +14930,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let locked_edit_err = local
@@ -14596,7 +14963,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         locked_edit_plans_before,
         "pg={pg}: write-locked edit_ability must NOT journal EditAbilityPlan"
@@ -14604,7 +14971,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let locked_create_ab_plans_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let locked_create_ab_err = local
         .registry
@@ -14637,7 +15004,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         locked_create_ab_plans_before,
         "pg={pg}: write-locked create_ability must NOT journal CreateAbilityPlan"
@@ -14697,7 +15064,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let rename_f_plans_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let rename_f_err = local
         .registry
@@ -14729,7 +15096,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         rename_f_plans_before,
         "pg={pg}: rejected rename_folder with locked subtree must NOT journal folder-route"
@@ -14738,7 +15105,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .storage
         .observer
         .count(
-            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'",
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'",
         )
         .await;
     let create_locked_err = local
@@ -14772,7 +15139,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await,
         create_n_plans_before,
         "pg={pg}: rejected create_note under write-locked subfolder must NOT journal create_project"
@@ -14803,7 +15170,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let move_n_plans_before = fixture
         .storage
         .observer
-        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'true'")
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
         .await;
     let move_locked_err = local
         .registry
@@ -14835,7 +15202,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             .storage
             .observer
             .count(
-                "SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'true'"
+                "SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'"
             )
             .await,
         move_n_plans_before,
@@ -15051,9 +15418,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fn list_projects(
             &self,
             ctx: AccountContext,
+            visibility: notarium_core::ports::ProjectVisibility,
             page: ControlPageRequest,
         ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-            self.inner.list_projects(ctx, page)
+            self.inner.list_projects(ctx, visibility, page)
         }
         fn create_space(
             &self,
@@ -15102,6 +15470,17 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 self.inner.get_episode(ctx, episode)
             }
         }
+        fn episode_project_hint(
+            &self,
+            ctx: AccountContext,
+            episode: EpisodeId,
+        ) -> PortFuture<'_, Option<FolderRef>> {
+            if let Some(pinned) = self.pinned_episode.clone() {
+                Box::pin(async move { Ok(pinned.project_hint) })
+            } else {
+                self.inner.episode_project_hint(ctx, episode)
+            }
+        }
         fn get_episode_by_name(
             &self,
             _: AccountContext,
@@ -15124,6 +15503,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             page: ControlPageRequest,
         ) -> PortFuture<'_, BootstrapContext> {
             self.inner.bootstrap_context(ctx, episode, space, page)
+        }
+        fn ability_mute_filter(
+            &self,
+            ctx: AccountContext,
+        ) -> PortFuture<'_, notarium_core::ports::AbilityMuteFilter> {
+            self.inner.ability_mute_filter(ctx)
         }
         fn list_ability_mutes(
             &self,
@@ -15321,12 +15706,19 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fn projects(
             &self,
             ctx: SpaceContext,
+            visibility: notarium_core::ports::ProjectVisibility,
             page: ControlPageRequest,
         ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-            self.inner.projects(ctx, page)
+            self.inner.projects(ctx, visibility, page)
         }
         fn project(&self, ctx: SpaceContext, folder: FolderRef) -> PortFuture<'_, ProjectInfo> {
             self.inner.project(ctx, folder)
+        }
+        fn root_project(
+            &self,
+            ctx: SpaceContext,
+        ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+            self.inner.root_project(ctx)
         }
         fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
             self.inner.project_by_slug(ctx, slug)
@@ -15371,8 +15763,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         ) -> PortFuture<'_, BTreeSet<NoteRef>> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
-        fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
-            self.inner.locate_note(ctx, note)
+        fn locate_notes(
+            &self,
+            ctx: AccountContext,
+            note: NoteId,
+        ) -> PortFuture<'_, Vec<CatalogNote>> {
+            self.inner.locate_notes(ctx, note)
         }
         fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder> {
             self.inner.folder(ctx, folder)
@@ -15388,8 +15784,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             &self,
             _: SpaceContext,
             _: FolderId,
-            _: RevisionId,
-        ) -> PortFuture<'_, ()> {
+            _: notarium_core::ports::FolderWriteCheck,
+        ) -> PortFuture<'_, bool> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
         fn ensure_space(
@@ -15406,14 +15802,6 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             _: notarium_core::model::HistoryScope,
             _: notarium_core::auth::SpaceLifecycle,
         ) -> PortFuture<'_, CatalogSpace> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
-        }
-        fn resolve_or_ensure_memory_target(
-            &self,
-            _: AccountContext,
-            _: MemoryTarget,
-            _: String,
-        ) -> PortFuture<'_, ResolvedMemoryTarget> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
         fn inspect_memory_target(
@@ -15703,7 +16091,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         reclassed.err()
     );
 
-    // Mid-call Space revocation after bare-`NoteId` `locate_note` in `parse_explicit_identity_scoped`:
+    // Mid-call Space revocation after bare-`NoteId` `locate_notes` in `parse_explicit_identity_scoped`:
     // without revocation, `delete_ability(ref: "<bare_note_id>")` by a Viewer of `shared_s` returns
     // `SpaceReadOnly`; when `shared_s` access is revoked before `revalidate_external_reads`,
     // `external_audit.resource_facts` must collapse the error to `ResourceNotFound`.
@@ -15808,7 +16196,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             bare_after_revoke,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: mid-call Space revocation after bare-NoteId locate_note must collapse SpaceReadOnly to ResourceNotFound, got {:?}",
+        "pg={pg}: mid-call Space revocation after bare-NoteId locate_notes must collapse SpaceReadOnly to ResourceNotFound, got {:?}",
         bare_after_revoke.err()
     );
 
@@ -16174,7 +16562,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let move_f_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let cycle_key =
             CommandKey::from_bytes([0xEC, 36, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -16234,7 +16622,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             move_f_plans_before,
             "pg={pg}: rejected cycle/self move_folder calls must NOT journal folder-route"
@@ -16983,6 +17371,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         }
         struct CountingDedupControl {
             inner: Arc<dyn ControlPort>,
+            selection_auth: Option<EngineAuthContext>,
             tentative_records: Arc<std::sync::atomic::AtomicUsize>,
             aborted_tentatives: Arc<std::sync::atomic::AtomicUsize>,
             get_episode_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -17029,9 +17418,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fn list_projects(
                 &self,
                 ctx: AccountContext,
+                visibility: notarium_core::ports::ProjectVisibility,
                 page: ControlPageRequest,
             ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-                self.inner.list_projects(ctx, page)
+                self.inner.list_projects(ctx, visibility, page)
             }
             fn create_space(
                 &self,
@@ -17078,6 +17468,13 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.inner.get_episode(ctx, episode)
             }
+            fn episode_project_hint(
+                &self,
+                ctx: AccountContext,
+                episode: EpisodeId,
+            ) -> PortFuture<'_, Option<FolderRef>> {
+                self.inner.episode_project_hint(ctx, episode)
+            }
             fn get_episode_by_name(
                 &self,
                 ctx: AccountContext,
@@ -17101,6 +17498,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             ) -> PortFuture<'_, BootstrapContext> {
                 self.inner.bootstrap_context(ctx, episode, space, page)
             }
+            fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, notarium_core::ports::AbilityMuteFilter> {
+                self.inner.ability_mute_filter(ctx)
+            }
             fn list_ability_mutes(
                 &self,
                 ctx: AccountContext,
@@ -17119,6 +17519,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 ctx: AccountContext,
                 request: NarrowProviderAuth,
             ) -> PortFuture<'_, EngineAuthContext> {
+                if self.selection_auth.is_some() {
+                    return Box::pin(async move { Ok(ctx.auth().clone()) });
+                }
                 self.inner.narrow_auth_for_provider(ctx, request)
             }
             fn lookup_mcp_dedup(
@@ -17283,6 +17686,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 ctx: SpaceContext,
                 request: SelectProvider,
             ) -> PortFuture<'_, ProviderSelection> {
+                if let Some(auth) = &self.selection_auth {
+                    let ctx =
+                        SpaceContext::new(auth.clone(), ctx.scope().clone(), budget()).unwrap();
+                    return self.inner.select_provider(ctx, request);
+                }
                 self.inner.select_provider(ctx, request)
             }
             fn update_provider_preference(
@@ -17304,14 +17712,104 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let aborted_tentatives = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let get_episode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let lock_after_nth_tentative = Arc::new(std::sync::Mutex::new(None));
-        let counting_dedup_reg = ToolRegistry::new(
+        let counting_control = |selection_auth| {
             Arc::new(CountingDedupControl {
                 inner: real_control.clone(),
+                selection_auth,
                 tentative_records: tentative_writes.clone(),
                 aborted_tentatives: aborted_tentatives.clone(),
                 get_episode_calls: get_episode_calls.clone(),
                 lock_after_nth_tentative: lock_after_nth_tentative.clone(),
-            }),
+            })
+        };
+        // Production admission filters pinned secondary grants. Exercise settlement
+        // independently with Space-wide consent and a narrower catalog reader.
+        box_step(|| async {
+            use super::boundary_invariants::{SettlementFault, settlement_catalog};
+            let shared = FolderRef {
+                space_id: shared_s.history.space_id.clone(),
+                folder_id: shared_proj_id.clone(),
+            };
+            // The folder must be disclosed before the failing Space.
+            let (foreign, primary) = if personal_proj_ref.space_id < shared.space_id {
+                (&personal_proj_ref, &shared.space_id)
+            } else {
+                (&shared, &personal_proj_ref.space_id)
+            };
+            let run = |spaces| {
+                human
+                    .auth()
+                    .for_agent_run(
+                        AgentRunId::from_bytes([0xBC; 16]),
+                        primary.clone(),
+                        ChatAudience::Personal,
+                        spaces,
+                    )
+                    .unwrap()
+            };
+            let mut grants = human.auth().spaces().clone();
+            let registry = ToolRegistry::new(
+                counting_control(Some(run(grants.clone()))),
+                settlement_catalog(&fixture, SettlementFault::SpaceBudget(primary.clone())),
+                Arc::new(TestEngine(
+                    fixture.canonical.clone(),
+                    fixture.projections.clone(),
+                )),
+                fixture.control.clone(),
+            );
+            grants.get_mut(&foreign.space_id).unwrap().project_root =
+                Some(foreign.folder_id.clone());
+            let auth = run(grants);
+            let (err, egress) = *registry
+                .call_tool_with_egress_for_test(
+                    McpInvocationContext {
+                        account: AccountContext::new(auth.clone(), budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: local.resource.id.clone(),
+                            model: local.model.clone(),
+                            primary_project: None,
+                        },
+                        request_key: CommandKey::from_bytes([0xBC; 16]),
+                    },
+                    "get_my_projects",
+                    json!({}),
+                )
+                .await
+                .err()
+                .expect("primary project disclosure limit");
+            assert_eq!(
+                err,
+                PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+            );
+            assert!(auth.taint().has_external_read());
+            assert!(
+                egress
+                    .folder_scopes
+                    .contains(&notarium_core::ports::FolderEgressScope {
+                        space_id: foreign.space_id.clone(),
+                        project: Some(foreign.folder_id.clone()),
+                    })
+            );
+            assert!(
+                egress
+                    .folder_scopes
+                    .contains(&notarium_core::ports::FolderEgressScope {
+                        space_id: primary.clone(),
+                        project: None,
+                    })
+            );
+            assert!(
+                !egress
+                    .folder_scopes
+                    .contains(&notarium_core::ports::FolderEgressScope {
+                        space_id: foreign.space_id.clone(),
+                        project: None,
+                    })
+            );
+        })
+        .await;
+        let counting_dedup_reg = ToolRegistry::new(
+            counting_control(None),
             real_catalog.clone(),
             Arc::new(TestEngine(
                 fixture.canonical.clone(),
@@ -17346,8 +17844,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         );
         assert_eq!(
             tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "pg={pg}: move_folder PathConflict must never invoke record_mcp_dedup(tentative=true)"
+            1,
+            "pg={pg}: move_folder journals its FolderRoute once before Canonical PathConflict"
         );
         // `list_notes` with `session` (NO explicit `project`) must fetch the episode
         // at most once on BOTH page 1 and cursor continuation.
@@ -17463,8 +17961,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         );
         assert_eq!(
             tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "pg={pg}: rename_folder PathConflict must never invoke record_mcp_dedup(tentative=true)"
+            2,
+            "pg={pg}: rename_folder journals its FolderRoute once before Canonical PathConflict"
         );
         let rp_abilities_err = counting_dedup_reg
             .call_tool(
@@ -17517,8 +18015,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         );
         assert_eq!(
             tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "pg={pg}: rejected rename_project must never invoke record_mcp_dedup(tentative=true)"
+            3,
+            "pg={pg}: invalid rename_project rejects before journal_plan (+0), while PathConflict journals once (+1)"
         );
 
         // 2b. `move_folder` replay mid-call `project_root` narrowing & `rename_project` mid-call
@@ -17706,7 +18204,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let cn_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         tentative_writes.store(0, std::sync::atomic::Ordering::SeqCst);
         let dup_cover_err = counting_dedup_reg
@@ -17774,7 +18272,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             cn_plans_before,
             "pg={pg}: rejected folderPage conflict and missing links.to must not journal create_project"
@@ -18087,7 +18585,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let edit_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let bad_edit_key =
             CommandKey::from_bytes([0xEC, 47, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -18120,7 +18618,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             edit_plans_before,
             "pg={pg}: deterministic pre-commit edit_note failure must leave zero tentative plan rows"
@@ -18173,7 +18671,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                             operation: "tentative_lifecycle".into(),
                             caller: Some(call_a.clone()),
                         },
-                        safe_result: "{\"ok\":true}".into(),
+                        safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                         effect: notarium_core::ports::AgentEffect::None,
                         ttl_ms: 60_000,
                         tentative: true,
@@ -18298,7 +18796,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                         operation: "tentative_lifecycle".into(),
                         caller: Some(call_c.clone()),
                     },
-                    safe_result: "{\"ok\":true}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: notarium_core::ports::AgentEffect::None,
                     ttl_ms: 60_000,
                     tentative: true,
@@ -18317,7 +18815,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                         operation: "tentative_lifecycle".into(),
                         caller: Some(call_c.clone()),
                     },
-                    safe_result: "{\"ok\":true}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: notarium_core::ports::AgentEffect::None,
                     ttl_ms: 60_000,
                     tentative: false,
@@ -18359,7 +18857,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let cn_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let cn_fail_res = local
             .registry
@@ -18389,7 +18887,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             cn_plans_before,
             "pg={pg}: all-failed create_notes batch must abort create_project and item create_link_targets"
@@ -18425,7 +18923,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let lm_plans_before = fixture
             .storage
             .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'true'")
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
             .await;
         let locked_lm_dir =
             FolderId::from_bytes([0xEC, 47, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -18559,7 +19057,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             fixture
                 .storage
                 .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'true'")
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'{\"kind\":\"invocation\",\"plan\":true}'")
                 .await,
             lm_plans_before + 1,
             "pg={pg}: link_many must retain committed item 0 plan while deleting aborted item 1 plan"
@@ -18708,7 +19206,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             AgentRunId::from_bytes([0xEC, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
             personal_scope.scope().space_id.clone(),
             ChatAudience::Personal,
-            BTreeMap::from([(
+            std::collections::BTreeMap::from([(
                 personal_scope.scope().space_id.clone(),
                 notarium_core::auth::SpaceGrant {
                     role: notarium_core::auth::SpaceRole::Owner,
@@ -18997,6 +19495,26 @@ async fn check_encrypted_export_access(
 }
 
 async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: bool) {
+    let (fixture, human, proj_id, search, proj_harness) = Box::pin(check_schema_and_mute(pg)).await;
+    Box::pin(check_ability_pagination(
+        pg, &fixture, human, proj_id, &search,
+    ))
+    .await;
+    search.shutdown().await;
+    proj_harness.shutdown().await;
+    fixture.close().await;
+}
+
+// Poll each group independently on the default test stack.
+async fn check_schema_and_mute(
+    pg: bool,
+) -> (
+    RuntimeFixture,
+    AccountContext,
+    FolderId,
+    Arc<SearchEngine>,
+    ProjectorHarness,
+) {
     use notarium_canonical::UpdateSpaceSchema;
     use notarium_core::{
         model::FolderRef,
@@ -20080,6 +20598,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 notarium_core::ports::SearchQuery {
+                    exclude_space_service: false,
                     text: String::new(),
                     filter: notarium_core::query::FieldFilterAstV1 {
                         version: 99,
@@ -20160,6 +20679,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 notarium_core::ports::SearchQuery {
+                    exclude_space_service: false,
                     text: String::new(),
                     filter: schema_mismatch_filter.clone(),
                     classes: [DocClass::UserDoc].into(),
@@ -20187,6 +20707,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 notarium_core::ports::SearchQuery {
+                    exclude_space_service: false,
                     text: String::new(),
                     filter: schema_mismatch_filter,
                     classes: [DocClass::UserDoc].into(),
@@ -21187,6 +21708,28 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     })
     .await;
 
+    (fixture, human, proj_id, search, proj_harness)
+}
+
+async fn check_ability_pagination(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    human: AccountContext,
+    proj_id: FolderId,
+    search: &SearchEngine,
+) {
+    use notarium_core::model::FolderRef;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let owner_id = fixture.human.auth().principal().clone();
+    let personal_scope = fixture.personal_scope().await;
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap();
+    let proj_handle = format!("{}/main-proj", personal_rec.slug);
+
     // 26. `start_session` with >50 abilities returns `abilitiesTruncated: true`
     //     and an opaque `ab_` `abilitiesNextCursor` that continues cleanly via
     //     `list_abilities`, rejects non-canonical hex tokens with `CursorStale`,
@@ -21326,7 +21869,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .create_space(
             human.clone(),
             AccountMutation {
-                identity: identity(&fixture, &human, 0xCC).await,
+                identity: identity(fixture, &human, 0xCC).await,
                 input: CreateSpace {
                     id: SpaceId::from_bytes([0xC2; 16]),
                     kind: SpaceKind::Shared,
@@ -21382,7 +21925,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     );
     let listener_26b = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_26b = super::runtime_ability_cases::loopback_provider_with_output(
-        &fixture,
+        fixture,
         &human_with_s2,
         &listener_26b,
         0xB2,
@@ -21392,7 +21935,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     .await;
     let listener_26b_alt = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_26b_alt = super::runtime_ability_cases::loopback_provider_with_output(
-        &fixture,
+        fixture,
         &human_with_s2,
         &listener_26b_alt,
         0xB4,
@@ -21406,7 +21949,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     };
     for (prov, seed_base) in [(&local_26b, 0xB6u8), (&local_26b_alt, 0x70u8)] {
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base,
@@ -21423,7 +21966,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         )
         .await;
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base.wrapping_add(4),
@@ -21432,7 +21975,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         )
         .await;
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base.wrapping_add(8),
@@ -21444,7 +21987,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         )
         .await;
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base.wrapping_add(12),
@@ -22084,7 +22627,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .create_space(
             human.clone(),
             AccountMutation {
-                identity: identity(&fixture, &human, 0xCD).await,
+                identity: identity(fixture, &human, 0xCD).await,
                 input: CreateSpace {
                     id: SpaceId::from_bytes([0xC3; 16]),
                     kind: SpaceKind::Shared,
@@ -22505,7 +23048,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             .update_episode(
                 human.clone(),
                 AccountMutation {
-                    identity: identity(&fixture, &human, 0xD6).await,
+                    identity: identity(fixture, &human, 0xD6).await,
                     input: EpisodeMutation::BindRole(BindEpisodeRole {
                         episode: ss_ep_id.clone(),
                         active_role: ep_after.active_role.clone().unwrap(),
@@ -22631,6 +23174,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                     SpaceContext::new(auth_dir_search.clone(), s2_rec.scope.clone(), budget())
                         .unwrap(),
                     SearchQuery {
+                        exclude_space_service: false,
                         text: query_text.to_owned(),
                         filter: FieldFilterAstV1 {
                             version: 1,
@@ -22662,6 +23206,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 )
                 .unwrap(),
                 SearchQuery {
+                    exclude_space_service: false,
                     text: "zzznonexistenttoken999".to_owned(),
                     filter: FieldFilterAstV1 {
                         version: 1,
@@ -22912,8 +23457,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             wrong_scope_err.err()
         );
 
-        // Renaming `.abilities` -> `disabled-abilities` leaves `note_heads.head_rev_id` untouched,
-        // yet `acquire_egress` MUST reject the ability via `classify_ability_scope_tx`!
+        // A public write cannot change the scope of the Space catalog.
         let abilities_folder_id = pin_role_meta.parent.clone().expect(".abilities parent folder");
         let renamed_ab = fixture
             .canonical
@@ -22934,8 +23478,23 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 },
             )
             .await
-            .expect("rename .abilities to disabled-abilities");
-        let _ = renamed_ab;
+            .unwrap_err();
+        assert!(matches!(
+            renamed_ab,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ));
+
+        // Simulate out-of-band corruption without advancing the note revision.
+        // Egress must still verify the live catalog identity independently.
+        let set_ability_dir = |slug: &str| format!(
+            "UPDATE folder_heads SET slug='{slug}', slug_fold='{slug}' WHERE space_id='{}' AND folder_id='{}'",
+            personal_scope.scope().space_id.as_str(),
+            abilities_folder_id.as_str(),
+        );
+        assert_eq!(fixture.canonical.execute_diagnostic_write_sql_for_test(
+            &set_ability_dir("disabled-abilities")
+        ).await.unwrap(), 1);
         let renamed_err = fixture
             .canonical
             .acquire_egress(
@@ -22949,27 +23508,9 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             "pg={pg}: acquire_egress must reject approved ability after .abilities folder rename, got {:?}",
             renamed_err.err()
         );
-        // Restore `.abilities` folder name so subsequent test steps see normal state.
-        fixture
-            .canonical
-            .rename_folder(
-                personal_scope.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: personal_scope.scope().clone(),
-                        actor: owner_id.clone(),
-                        key: CommandKey::from_bytes([0xD6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
-                        hash: ContentDigest::from_bytes([0xD8; 32]),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: RenameFolder {
-                        folder: abilities_folder_id,
-                        name: ".abilities".to_owned(),
-                    },
-                },
-            )
-            .await
-            .expect("restore .abilities folder slug");
+        assert_eq!(fixture.canonical.execute_diagnostic_write_sql_for_test(
+            &set_ability_dir(".abilities")
+        ).await.unwrap(), 1);
     })
     .await;
 
@@ -23386,8 +23927,3916 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         );
     })
     .await;
+}
 
-    search.shutdown().await;
-    proj_harness.shutdown().await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_in_app_provider_live_revalidation_and_error_witness_hardening() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_in_app_provider_live_revalidation_and_error_witness_hardening(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_in_app_provider_live_revalidation_and_error_witness_hardening() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_in_app_provider_live_revalidation_and_error_witness_hardening(true)).await;
+}
+
+async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "iap_reval_and_witness").await;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let owner_id = human.auth().principal().clone();
+    let personal = fixture.personal_scope().await;
+    let personal_space_id = personal.scope().space_id.clone();
+
+    // Seed a UserDoc note, a Skill note, and a user AgentMemory slot.
+    let src_note = NoteId::from_bytes([0xE1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE1; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: src_note.clone(),
+                    parent: None,
+                    slug: "alpha-title".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Alpha Unique Title\n\nBody.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let skill_note = NoteId::from_bytes([0xE1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: skill_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".to_owned(),
+                    },
+                    class: DocClass::Skill,
+                    slug: "primary-skill".into(),
+                    carrier: "---\nkind: skill\nname: primary-skill\ndescription: Primary skill\n---\n# Body\n"
+                        .into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 71, true, 1024,
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        74,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_space_id.clone(),
+        },
+        BTreeSet::from([
+            DocClass::UserDoc,
+            DocClass::AgentMemory,
+            DocClass::Skill,
+            DocClass::Profile,
+        ]),
+    )
+    .await;
+
+    let make_ctx = |auth: notarium_core::auth::EngineAuthContext, tag: u8| McpInvocationContext {
+        account: AccountContext::new(auth, budget()),
+        target: EgressTarget::InAppProvider {
+            provider: local.resource.id.clone(),
+            model: local.model.clone(),
+            primary_project: None,
+        },
+        request_key: CommandKey::from_bytes([0xE1, 9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    };
+
+    let run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+
+    // Create the user memory slot via remember_about_user.
+    let mem_created = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 1),
+            "remember_about_user",
+            json!({ "category": "preferences", "observation": "Prefers concise summaries." }),
+        )
+        .await
+        .expect("initial remember_about_user must succeed");
+    let mem_note_id = NoteId::parse(
+        mem_created.structured_content["noteId"]
+            .as_str()
+            .expect("remember_about_user must return noteId"),
+    )
+    .unwrap();
+
+    // 1. Direct link_many self-claimed authored wikilink (`toTitle` matches source title)
+    //    returns Ok with item error `invalid_query` AND preserves NoteEgressWitness(source).
+    let lm_self = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 2),
+            "link_many",
+            json!({
+                "links": [{
+                    "from": src_note,
+                    "relation": "references",
+                    "toTitle": "Alpha Unique Title",
+                }]
+            }),
+        )
+        .await
+        .expect("direct link_many self-claim must return structured per-item error");
+    assert_eq!(lm_self.structured_content["results"][0]["ok"], json!(false));
+    assert_eq!(
+        lm_self.structured_content["results"][0]["error"],
+        json!("validation_failed")
+    );
+    assert!(
+        lm_self
+            .egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc),
+        "pg={pg}: self-claimed link_many must retain UserDoc class scope, got {:?}",
+        lm_self.egress
+    );
+
+    // 2. Direct remember_about_user with stale versionToken fails RevisionConflict
+    //    AND records exact NoteEgressWitness(AgentMemory).
+    let (mem_conflict_err, mem_conflict_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 3),
+            "remember_about_user",
+            json!({
+                "category": "preferences",
+                "observation": "Stale token probe",
+                "versionToken": RevisionId::from_bytes([0xEE; 16]),
+            }),
+        )
+        .await
+        .err()
+        .expect("stale versionToken on remember_about_user must fail RevisionConflict");
+    assert!(matches!(
+        mem_conflict_err,
+        PortError::Domain(DomainError::RevisionConflict { .. })
+    ));
+    assert!(
+        mem_conflict_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::AgentMemory)
+            && mem_conflict_egress.disclosed_notes.is_empty(),
+        "pg={pg}: remember_about_user RevisionConflict must record AgentMemory class scope, got {mem_conflict_egress:?}"
+    );
+
+    // 3. Direct move_note on fixed_memory fails InvalidState AND records AgentMemory witness.
+    let (move_mem_err, move_mem_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 4),
+            "move_note",
+            json!({ "ref": mem_note_id, "toFolder": "other" }),
+        )
+        .await
+        .err()
+        .expect("move_note on fixed memory slot must fail InvalidState");
+    assert!(matches!(
+        move_mem_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    assert!(
+        move_mem_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::AgentMemory)
+            && move_mem_egress.disclosed_notes.is_empty(),
+        "pg={pg}: move_note on fixed memory must record AgentMemory class scope, got {move_mem_egress:?}"
+    );
+
+    // 4. Direct edit_note on primary Skill fails AbilityWriteForbidden AND records Skill witness.
+    let (skill_edit_err, skill_edit_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 5),
+            "edit_note",
+            json!({
+                "ref": skill_note,
+                "operation": "replace",
+                "content": "# Blocked\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("direct edit_note on primary Skill must fail AbilityWriteForbidden");
+    assert!(matches!(
+        skill_edit_err,
+        PortError::Domain(DomainError::AbilityWriteForbidden)
+    ));
+    assert!(
+        skill_edit_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::Skill)
+            && skill_edit_egress.disclosed_notes.is_empty(),
+        "pg={pg}: direct edit_note on primary Skill must record Skill class scope, got {skill_edit_egress:?}"
+    );
+
+    // 4b. Direct rename_note with title "index" on a non-folder-page note fails
+    //     InvalidPathComponent AND records exact NoteEgressWitness for src_note.
+    let (rename_idx_err, rename_idx_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 6),
+            "rename_note",
+            json!({ "ref": src_note, "title": "index" }),
+        )
+        .await
+        .err()
+        .expect("direct rename_note to 'index' must fail InvalidPathComponent");
+    assert!(matches!(
+        rename_idx_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidPathComponent
+    ));
+    assert!(
+        rename_idx_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && rename_idx_egress.disclosed_notes.is_empty(),
+        "pg={pg}: rename_note(title='index') must record UserDoc class scope, got {rename_idx_egress:?}"
+    );
+
+    // 4c. Direct rename_folder (case-only rename) on `.abilities` containing a Skill note
+    //     fails AbilityWriteForbidden AND records Space-level skill_spaces witness.
+    let (folder_ab_err, folder_ab_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 7),
+            "rename_folder",
+            json!({ "folder": ".abilities", "name": ".Abilities" }),
+        )
+        .await
+        .err()
+        .expect("rename_folder on .abilities containing Skill must fail AbilityWriteForbidden");
+    assert!(
+        matches!(
+            folder_ab_err,
+            PortError::Domain(DomainError::AbilityWriteForbidden)
+        ),
+        "pg={pg}: expected AbilityWriteForbidden on .abilities rename_folder, got {folder_ab_err:?}"
+    );
+    assert!(
+        folder_ab_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::Skill)
+            && folder_ab_egress.disclosed_notes.is_empty(),
+        "pg={pg}: rename_folder AbilityWriteForbidden must record Skill class scope, got {folder_ab_egress:?}"
+    );
+
+    // 4d. Per-note SpaceReadOnly (note inside a write-locked folder in a writable Space)
+    //     records exact NoteEgressWitness for the rejected note.
+    let locked_note = NoteId::from_bytes([0xE1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE4; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: locked_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: "locked-branch".to_owned(),
+                    },
+                    class: DocClass::UserDoc,
+                    slug: "locked-note".into(),
+                    carrier: "# Locked Note\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let locked_folder = fixture
+        .canonical
+        .resolve_folder_path(personal.clone(), None, "locked-branch".into())
+        .await
+        .unwrap()
+        .expect("locked-branch folder");
+    fixture
+        .canonical
+        .set_folder_write_lock(
+            personal.clone(),
+            locked_folder.reference.folder_id.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+    let (locked_ro_err, locked_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 8),
+            "edit_note",
+            json!({
+                "ref": locked_note,
+                "operation": "replace",
+                "content": "# Cannot edit\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("edit_note on note in write-locked folder must fail SpaceReadOnly");
+    assert!(matches!(
+        locked_ro_err,
+        PortError::Domain(DomainError::SpaceReadOnly)
+    ));
+    assert!(
+        locked_ro_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && locked_ro_egress.disclosed_notes.is_empty(),
+        "pg={pg}: per-note SpaceReadOnly in writable Space must record UserDoc class scope, got {locked_ro_egress:?}"
+    );
+
+    // 4d-folder: direct rename_folder on a write-locked folder in a writable Space
+    //            fails SpaceReadOnly AND records exact FolderEgressWitness.
+    let (folder_ro_err, folder_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 10),
+            "rename_folder",
+            json!({ "folder": "locked-branch", "name": "locked-branch-2" }),
+        )
+        .await
+        .err()
+        .expect("rename_folder on write-locked folder must fail SpaceReadOnly");
+    assert!(matches!(
+        folder_ro_err,
+        PortError::Domain(DomainError::SpaceReadOnly)
+    ));
+    assert!(
+        folder_ro_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id)
+            && folder_ro_egress.disclosed_notes.is_empty(),
+        "pg={pg}: folder write-lock SpaceReadOnly must record folder_scopes, got {folder_ro_egress:?}"
+    );
+
+    // 4d-prod-write-classes: production AgentRun grants strip Skill and Profile
+    // from `write_classes` (`{UserDoc, AgentMemory}`) while keeping them in
+    // `read_classes`.
+    //  (a) Folder containing `Skill` MUST still fail `AbilityWriteForbidden`
+    //      with `skill_spaces` witness (never bare `SpaceReadOnly`).
+    //  (b) Unlocked folder containing readable-but-unwritable `Profile` MUST
+    //      collapse to `ResourceNotFound` with empty egress under InAppProvider.
+    let mut prod_spaces = human.auth().spaces().clone();
+    for grant in prod_spaces.values_mut() {
+        grant
+            .write_classes
+            .retain(|c| matches!(c, DocClass::UserDoc | DocClass::AgentMemory));
+    }
+    let prod_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            prod_spaces,
+        )
+        .unwrap();
+    let (prod_skill_err, prod_skill_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(prod_run_auth.clone(), 20),
+            "rename_folder",
+            json!({ "folder": ".abilities", "name": ".Abilities" }),
+        )
+        .await
+        .err()
+        .expect("production AgentRun rename_folder on .abilities must fail AbilityWriteForbidden");
+    assert!(
+        matches!(
+            prod_skill_err,
+            PortError::Domain(DomainError::AbilityWriteForbidden)
+        ),
+        "pg={pg}: production AgentRun Skill subtree must fail AbilityWriteForbidden, got {prod_skill_err:?}"
+    );
+    assert!(
+        prod_skill_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::Skill),
+        "pg={pg}: production AgentRun Skill subtree must emit Skill class scope, got {prod_skill_egress:?}"
+    );
+    let profile_note = NoteId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEC; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: profile_note,
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: "profile-branch".to_owned(),
+                    },
+                    class: DocClass::Profile,
+                    slug: "user-profile".into(),
+                    carrier: "# User Profile\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (prod_profile_err, prod_profile_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(prod_run_auth, 21),
+            "rename_folder",
+            json!({ "folder": "profile-branch", "name": "profile-branch-2" }),
+        )
+        .await
+        .err()
+        .expect("production AgentRun rename_folder on Profile subtree must collapse to ResourceNotFound");
+    assert!(
+        matches!(
+            prod_profile_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: production AgentRun readable-but-unwritable Profile subtree must collapse to ResourceNotFound, got {prod_profile_err:?}"
+    );
+    assert!(
+        prod_profile_egress.disclosed_notes.is_empty()
+            && !prod_profile_egress
+                .class_scopes
+                .iter()
+                .any(|c| c.class == DocClass::Profile),
+        "pg={pg}: collapsed Profile subtree rejection must never disclose Profile class or notes, got {prod_profile_egress:?}"
+    );
+
+    // 4d-proj-skill: project-pinned rename_folder hitting an active project Skill
+    //                records exact NoteEgressWitness(Skill) with empty skill_spaces,
+    //                while a trashed-only project Skill collapses to ResourceNotFound
+    //                with empty egress.
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_space_id)
+        .await
+        .unwrap();
+    let skill_proj_id = FolderId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: skill_proj_id.clone(),
+            parent: None,
+            slug: "skill-proj".into(),
+            display_name: "Skill Proj".into(),
+            is_project: true,
+            project_slug: Some("skill-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let proj_skill_note = NoteId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE8; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: proj_skill_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: Some(skill_proj_id.clone()),
+                        suffix: ".abilities".to_owned(),
+                    },
+                    class: DocClass::Skill,
+                    slug: "proj-skill".into(),
+                    carrier: "---\nkind: skill\nname: proj-skill\ndescription: Project skill\n---\n# Body\n"
+                        .into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let mut proj_pinned_spaces = human.auth().spaces().clone();
+    proj_pinned_spaces
+        .get_mut(&personal_space_id)
+        .unwrap()
+        .project_root = Some(skill_proj_id.clone());
+    let proj_pinned_run = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            proj_pinned_spaces,
+        )
+        .unwrap();
+    let (proj_skill_err, proj_skill_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(proj_pinned_run.clone(), 11),
+            "rename_folder",
+            json!({ "folder": ".abilities", "name": ".Abilities" }),
+        )
+        .await
+        .err()
+        .expect("project-pinned rename_folder on .abilities with active Skill must fail AbilityWriteForbidden");
+    assert!(
+        matches!(
+            proj_skill_err,
+            PortError::Domain(DomainError::AbilityWriteForbidden)
+        ),
+        "pg={pg}: expected AbilityWriteForbidden on active project Skill, got {proj_skill_err:?}"
+    );
+    assert!(
+        proj_skill_egress
+            .class_scopes
+            .contains(&notarium_core::ports::ClassEgressScope {
+                space_id: personal_space_id.clone(),
+                project: Some(skill_proj_id.clone()),
+                class: DocClass::Skill,
+            })
+            && !proj_skill_egress
+                .class_scopes
+                .contains(&notarium_core::ports::ClassEgressScope {
+                    space_id: personal_space_id.clone(),
+                    project: None,
+                    class: DocClass::Skill,
+                })
+            && proj_skill_egress.disclosed_notes.is_empty(),
+        "pg={pg}: project-pinned AbilityWriteForbidden must emit project-scoped Skill class scope only, got {proj_skill_egress:?}"
+    );
+    // Sibling folder in the same project holding only a trashed Skill must NOT
+    // borrow the unrelated active Skill from `.abilities` as a witness.
+    let sibling_skill_note =
+        NoteId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x16]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x17,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: sibling_skill_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: Some(skill_proj_id.clone()),
+                        suffix: "old-abilities".to_owned(),
+                    },
+                    class: DocClass::Skill,
+                    slug: "old-skill".into(),
+                    carrier:
+                        "---\nkind: skill\nname: old-skill\ndescription: Old skill\n---\n# Old\n"
+                            .into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .delete_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::DeleteNote {
+                    note: sibling_skill_note,
+                    disposition: notarium_core::ports::DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (sibling_trashed_err, sibling_trashed_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(proj_pinned_run.clone(), 90),
+            "rename_folder",
+            json!({ "folder": "old-abilities", "name": "Old Abilities" }),
+        )
+        .await
+        .err()
+        .expect("project-pinned rename_folder on sibling folder with trashed Skill must fail AbilityWriteForbidden");
+    assert!(
+        matches!(
+            sibling_trashed_err,
+            PortError::Domain(DomainError::AbilityWriteForbidden)
+        ),
+        "pg={pg}: expected AbilityWriteForbidden with project-scoped Skill class scope, got {sibling_trashed_err:?}"
+    );
+    assert!(
+        sibling_trashed_egress
+            .class_scopes
+            .contains(&notarium_core::ports::ClassEgressScope {
+                space_id: personal_space_id.clone(),
+                project: Some(skill_proj_id.clone()),
+                class: DocClass::Skill,
+            })
+            && !sibling_trashed_egress.class_scopes.contains(
+                &notarium_core::ports::ClassEgressScope {
+                    space_id: personal_space_id.clone(),
+                    project: None,
+                    class: DocClass::Skill,
+                }
+            )
+            && sibling_trashed_egress.disclosed_notes.is_empty(),
+        "pg={pg}: sibling trashed Skill must record project-scoped Skill class scope only, got {sibling_trashed_egress:?}"
+    );
+    fixture
+        .canonical
+        .delete_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::DeleteNote {
+                    note: proj_skill_note.clone(),
+                    disposition: notarium_core::ports::DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (trashed_proj_skill_err, trashed_proj_skill_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(proj_pinned_run, 12),
+            "rename_folder",
+            json!({ "folder": ".abilities", "name": ".Abilities" }),
+        )
+        .await
+        .err()
+        .expect("project-pinned rename_folder with trashed Skill must fail AbilityWriteForbidden");
+    assert!(
+        matches!(
+            trashed_proj_skill_err,
+            PortError::Domain(DomainError::AbilityWriteForbidden)
+        ),
+        "pg={pg}: expected AbilityWriteForbidden with project-scoped Skill class scope, got {trashed_proj_skill_err:?}"
+    );
+    assert!(
+        trashed_proj_skill_egress
+            .class_scopes
+            .contains(&notarium_core::ports::ClassEgressScope {
+                space_id: personal_space_id.clone(),
+                project: Some(skill_proj_id.clone()),
+                class: DocClass::Skill,
+            })
+            && !trashed_proj_skill_egress.class_scopes.contains(
+                &notarium_core::ports::ClassEgressScope {
+                    space_id: personal_space_id.clone(),
+                    project: None,
+                    class: DocClass::Skill,
+                }
+            )
+            && trashed_proj_skill_egress.disclosed_notes.is_empty(),
+        "pg={pg}: trashed project Skill must record project-scoped Skill class scope only, got {trashed_proj_skill_egress:?}"
+    );
+
+    // 4d-create-replay: create_note replay with `links` after created note is
+    //                   moved into a write-locked folder fails SpaceReadOnly,
+    //                   records exact NoteEgressWitness(created_note), AND retains
+    //                   the resolved link-target NoteEgressWitness(src_note) so
+    //                   the SpaceReadOnly vs ResourceNotFound distinction cannot
+    //                   act as an unwitnessed target-existence oracle.
+    let personal_space_slug = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.history.space_id == personal_space_id)
+        .unwrap()
+        .slug;
+    let proj_handle = format!("{personal_space_slug}/skill-proj");
+    let create_replay_args = json!({
+        "project": proj_handle,
+        "title": "Replay Locked Note",
+        "body": "Initial body",
+        "links": [{ "relation": "references", "to": src_note }],
+    });
+    let created_for_replay = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 13),
+            "create_note",
+            create_replay_args.clone(),
+        )
+        .await
+        .expect("initial create_note must succeed");
+    let created_replay_note_id = NoteId::parse(
+        created_for_replay.structured_content["noteId"]
+            .as_str()
+            .expect("create_note noteId"),
+    )
+    .unwrap();
+    let proj_locked_sub = FolderId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: proj_locked_sub.clone(),
+            parent: Some(skill_proj_id.clone()),
+            slug: "locked-sub".into(),
+            display_name: "Locked Sub".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .move_note_to(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::MoveNoteTo {
+                    note: created_replay_note_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::Existing(Some(
+                        proj_locked_sub.clone(),
+                    )),
+                    slug: "replay-locked-note".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), proj_locked_sub.clone(), true)
+        .await
+        .unwrap();
+    let (create_replay_err, create_replay_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 13),
+            "create_note",
+            create_replay_args,
+        )
+        .await
+        .err()
+        .expect(
+            "replayed create_note on note moved into write-locked folder must fail SpaceReadOnly",
+        );
+    assert!(
+        matches!(
+            create_replay_err,
+            PortError::Domain(DomainError::SpaceReadOnly)
+        ),
+        "pg={pg}: expected SpaceReadOnly on locked create_note replay, got {create_replay_err:?}"
+    );
+    assert!(
+        create_replay_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && create_replay_egress.disclosed_notes.is_empty(),
+        "pg={pg}: create_note replay SpaceReadOnly must retain admitted UserDoc class scope, got {create_replay_egress:?}"
+    );
+
+    // 4d-memory-lock: remember_about_project on write-locked project and
+    //                 remember_about_user on write-locked Space root both fail
+    //                 SpaceReadOnly AND emit exact FolderEgressWitness.
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), proj_locked_sub.clone(), false)
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), skill_proj_id.clone(), true)
+        .await
+        .unwrap();
+    let (mem_proj_ro_err, mem_proj_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 22),
+            "remember_about_project",
+            json!({
+                "project": proj_handle,
+                "category": "decisions",
+                "observation": "Locked project memory probe",
+            }),
+        )
+        .await
+        .err()
+        .expect("remember_about_project on write-locked project must fail SpaceReadOnly");
+    assert!(matches!(
+        mem_proj_ro_err,
+        PortError::Domain(DomainError::SpaceReadOnly)
+    ));
+    assert!(
+        mem_proj_ro_egress.folder_scopes.iter().any(|f| {
+            f.space_id == personal_space_id && f.project.as_ref() == Some(&skill_proj_id)
+        }) || mem_proj_ro_egress
+            .class_scopes
+            .iter()
+            .any(|c| { c.space_id == personal_space_id && c.class == DocClass::AgentMemory }),
+        "pg={pg}: remember_about_project on locked project must emit project/memory scope, got {mem_proj_ro_egress:?}"
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), skill_proj_id.clone(), false)
+        .await
+        .unwrap();
+
+    fixture
+        .canonical
+        .set_folder_write_lock(
+            personal.clone(),
+            locked_folder.reference.folder_id.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), personal_rec.root_folder_id.clone(), true)
+        .await
+        .unwrap();
+    let (mem_user_ro_err, mem_user_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 23),
+            "remember_about_user",
+            json!({
+                "category": "preferences",
+                "observation": "Locked root memory probe",
+            }),
+        )
+        .await
+        .err()
+        .expect("remember_about_user on write-locked Space root must fail SpaceReadOnly");
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), personal_rec.root_folder_id.clone(), false)
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), proj_locked_sub.clone(), true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        mem_user_ro_err,
+        PortError::Domain(DomainError::SpaceReadOnly)
+    ));
+    assert!(
+        mem_user_ro_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id)
+            || mem_user_ro_egress
+                .class_scopes
+                .iter()
+                .any(|c| c.space_id == personal_space_id && c.class == DocClass::AgentMemory),
+        "pg={pg}: remember_about_user on locked root must emit Space/memory scope, got {mem_user_ro_egress:?}"
+    );
+
+    // 4d-blind-memory-conditional: blind InAppProvider (AgentMemory in
+    //                              write_classes but NOT read_classes) issuing
+    //                              a conditional append_memory MUST fail
+    //                              ResourceNotFound (no RevisionConflict oracle).
+    let blind_mem_iap = run_auth
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_space: personal_space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([(
+                personal_space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let mem_resolved = fixture
+        .control
+        .inspect_memory_target(
+            human.clone(),
+            MemoryTarget::User {
+                owner: owner_id.clone(),
+            },
+            "preferences".into(),
+        )
+        .await
+        .unwrap()
+        .resolved;
+    let blind_cond_err = fixture
+        .canonical
+        .append_memory(
+            SpaceContext::new(blind_mem_iap, personal.scope().clone(), budget()).unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xED; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(RevisionId::from_bytes([0xFE; 16])),
+                    ..Preconditions::default()
+                },
+                input: notarium_core::ports::AppendMemory {
+                    target: mem_resolved,
+                    text: "conditional probe".into(),
+                    summary: None,
+                    mode: notarium_core::ports::MemoryWriteMode::CreateIfMissing,
+                },
+            },
+        )
+        .await
+        .expect_err("blind InAppProvider conditional append_memory must fail ResourceNotFound");
+    assert!(
+        matches!(
+            blind_cond_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: blind InAppProvider conditional append_memory must not leak RevisionConflict, got {blind_cond_err:?}"
+    );
+
+    // 4d-proposal-all-rejected-create-notes: tainted primary-Space create_notes
+    //                                        proposal whose only draft targets a
+    //                                        write-locked subfolder returns
+    //                                        InvalidQuery AND preserves
+    //                                        FolderEgressWitness(proj_locked_sub).
+    let cn_thread = ChatThreadId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEE; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateChat {
+                    thread: cn_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "All-rejected create_notes lock witness".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let cn_run_id = AgentRunId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12]);
+    let cn_run = human
+        .auth()
+        .for_agent_run(
+            cn_run_id.clone(),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            SpaceContext::new(cn_run.clone(), personal.scope().clone(), budget()).unwrap(),
+            notarium_core::ports::ClaimChatRun {
+                thread: cn_thread.clone(),
+                run: cn_run_id,
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    cn_run
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_EXTERNAL_SPACE);
+    let cn_binding = notarium_agents::mcp::PersonalToolInvocation {
+        source: personal.scope().clone(),
+        thread: cn_thread,
+        leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+        owner: human.clone(),
+    };
+    let (cn_err, cn_egress) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            make_ctx(cn_run.clone(), 24),
+            cn_binding.clone(),
+            "create_notes",
+            json!({
+                "project": proj_handle,
+                "notes": [{
+                    "title": "Blocked Proposal Draft",
+                    "body": "Body",
+                    "path": "locked-sub",
+                }],
+            }),
+        )
+        .await
+        .err()
+        .expect("all-rejected tainted create_notes proposal must fail InvalidQuery");
+    assert!(
+        matches!(
+            cn_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: expected InvalidQuery on all-rejected create_notes proposal, got {cn_err:?}"
+    );
+    assert!(
+        cn_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: all-rejected create_notes proposal on locked folder must preserve folder_scopes, got {cn_egress:?}"
+    );
+
+    // 4d-path-conflict-and-cursor-and-pinned-memory:
+    // (a) inspect_memory_target(User) under a read-only project-pinned grant returns ResourceNotFound;
+    // (b) ControlService::list_projects rejects tampered ProjectCursor.inner with CursorStale;
+    // (c) direct InAppProvider rename_project & create_note(folderPage) PathConflict emit witnesses;
+    // (d) tainted move_note proposal cover PathConflict preserves source NoteEgressWitness + dest FolderEgressWitness.
+    let mut viewer_pinned_spaces = human.auth().spaces().clone();
+    if let Some(grant) = viewer_pinned_spaces.get_mut(&personal_space_id) {
+        grant.role = notarium_core::auth::SpaceRole::Viewer;
+        grant.write_classes.clear();
+        grant.project_root = Some(skill_proj_id.clone());
+    }
+    let viewer_pinned_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x31]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            viewer_pinned_spaces,
+        )
+        .unwrap();
+    let pinned_user_mem_err = fixture
+        .control
+        .inspect_memory_target(
+            AccountContext::new(viewer_pinned_auth.clone(), budget()),
+            MemoryTarget::User {
+                owner: owner_id.clone(),
+            },
+            "preferences".into(),
+        )
+        .await
+        .expect_err("project-pinned Viewer inspect_memory_target(User) must fail ResourceNotFound");
+    assert!(
+        matches!(
+            pinned_user_mem_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: expected ResourceNotFound (not SpaceReadOnly) for project-pinned Viewer user memory, got {pinned_user_mem_err:?}"
+    );
+    // Parity check directly on CanonicalStore::inspect_memory_target (both User and
+    // foreign Project targets must collapse to ResourceNotFound before SpaceReadOnly).
+    let canonical_pinned_user_err = notarium_core::ports::ControlCatalogPort::inspect_memory_target(
+        &fixture.canonical,
+        AccountContext::new(viewer_pinned_auth.clone(), budget()),
+        MemoryTarget::User {
+            owner: owner_id.clone(),
+        },
+        "preferences".into(),
+    )
+    .await
+    .expect_err("canonical project-pinned Viewer inspect_memory_target(User) must fail ResourceNotFound");
+    assert!(
+        matches!(
+            canonical_pinned_user_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: expected ResourceNotFound from CanonicalStore for project-pinned Viewer user memory, got {canonical_pinned_user_err:?}"
+    );
+
+    let second_proj_id =
+        FolderId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x32]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: second_proj_id.clone(),
+            parent: None,
+            slug: "conflict-proj".into(),
+            display_name: "Conflict Proj".into(),
+            is_project: true,
+            project_slug: Some("conflict-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let second_proj_handle = format!("{}/conflict-proj", personal_rec.slug);
+    let foreign_proj_target = MemoryTarget::Project {
+        folder: notarium_core::model::FolderRef {
+            space_id: personal_space_id.clone(),
+            folder_id: second_proj_id.clone(),
+        },
+    };
+    // Viewer on a project-pinned Space targeting another project fails SpaceReadOnly
+    // identically across ControlService and CanonicalStore (matching authorize_space_write).
+    for (layer, err) in [
+        (
+            "control",
+            fixture
+                .control
+                .inspect_memory_target(
+                    AccountContext::new(viewer_pinned_auth.clone(), budget()),
+                    foreign_proj_target.clone(),
+                    "decisions".into(),
+                )
+                .await
+                .expect_err("control project-pinned Viewer foreign project must fail"),
+        ),
+        (
+            "canonical",
+            notarium_core::ports::ControlCatalogPort::inspect_memory_target(
+                &fixture.canonical,
+                AccountContext::new(viewer_pinned_auth, budget()),
+                foreign_proj_target.clone(),
+                "decisions".into(),
+            )
+            .await
+            .expect_err("canonical project-pinned Viewer foreign project must fail"),
+        ),
+    ] {
+        assert!(
+            matches!(err, PortError::Domain(DomainError::SpaceReadOnly)),
+            "pg={pg} ({layer}): expected SpaceReadOnly for project-pinned Viewer foreign project memory, got {err:?}"
+        );
+    }
+    // Writable project-pinned Owner targeting another project fails ResourceNotFound
+    // identically across ControlService and CanonicalStore.
+    let owner_pinned_auth = human
+        .auth()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: personal_space_id.clone(),
+            folder_id: skill_proj_id.clone(),
+        })
+        .unwrap();
+    for (layer, err) in [
+        (
+            "control",
+            fixture
+                .control
+                .inspect_memory_target(
+                    AccountContext::new(owner_pinned_auth.clone(), budget()),
+                    foreign_proj_target.clone(),
+                    "decisions".into(),
+                )
+                .await
+                .expect_err("control project-pinned Owner foreign project must fail"),
+        ),
+        (
+            "canonical",
+            notarium_core::ports::ControlCatalogPort::inspect_memory_target(
+                &fixture.canonical,
+                AccountContext::new(owner_pinned_auth, budget()),
+                foreign_proj_target,
+                "decisions".into(),
+            )
+            .await
+            .expect_err("canonical project-pinned Owner foreign project must fail"),
+        ),
+    ] {
+        assert!(
+            matches!(err, PortError::Domain(DomainError::ResourceNotFound)),
+            "pg={pg} ({layer}): expected ResourceNotFound for project-pinned Owner foreign project memory, got {err:?}"
+        );
+    }
+
+    // ControlService::list_projects cursor binds `inner` into `scope`.
+    let ctrl_page1 = fixture
+        .control
+        .list_projects(
+            human.clone(),
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    let raw_ctrl_cursor = ctrl_page1
+        .continuation
+        .clone()
+        .expect("two projects must produce a ControlService::list_projects continuation cursor");
+    let mut ctrl_cursor_json: serde_json::Value = serde_json::from_str(&raw_ctrl_cursor).unwrap();
+    ctrl_cursor_json["inner"] = json!("dGFtcGVyZWQ");
+    let tampered_ctrl_cursor = serde_json::to_string(&ctrl_cursor_json).unwrap();
+    let tampered_ctrl_err = fixture
+        .control
+        .list_projects(
+            human.clone(),
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(1, Some(tampered_ctrl_cursor)).unwrap(),
+        )
+        .await
+        .expect_err("tampered ControlService::list_projects cursor inner must fail CursorStale");
+    assert!(
+        matches!(
+            tampered_ctrl_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::CursorStale
+        ),
+        "pg={pg}: expected CursorStale on tampered ProjectCursor inner, got {tampered_ctrl_err:?}"
+    );
+
+    // Direct InAppProvider rename_project PathConflict emits space_projects + folder witness.
+    let (rp_err, rp_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x33),
+            "rename_project",
+            json!({
+                "project": second_proj_handle,
+                "slug": "skill-proj",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_project slug collision must fail PathConflict");
+    assert!(
+        matches!(rp_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on rename_project collision, got {rp_err:?}"
+    );
+    assert!(
+        rp_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: rename_project PathConflict must emit folder_scopes, got {rp_egress:?}"
+    );
+
+    // Direct InAppProvider create_note(folderPage: true) cover PathConflict emits folder witness.
+    let cover_created = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x34),
+            "create_note",
+            json!({
+                "project": second_proj_handle,
+                "title": "Cover One",
+                "body": "Initial cover",
+                "folderPage": true,
+            }),
+        )
+        .await
+        .expect("first folderPage create_note must succeed");
+    let cover_note_id = NoteId::parse(
+        cover_created.structured_content["noteId"]
+            .as_str()
+            .expect("cover noteId"),
+    )
+    .unwrap();
+    let (dup_cover_err, dup_cover_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x35),
+            "create_note",
+            json!({
+                "project": second_proj_handle,
+                "title": "Cover Two",
+                "body": "Duplicate cover",
+                "folderPage": true,
+            }),
+        )
+        .await
+        .err()
+        .expect("duplicate folderPage create_note must fail PathConflict");
+    assert!(
+        matches!(
+            dup_cover_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ),
+        "pg={pg}: expected PathConflict on duplicate cover create_note, got {dup_cover_err:?}"
+    );
+    assert!(
+        dup_cover_egress.folder_scopes.iter().any(|f| {
+            f.space_id == personal_space_id && f.project.as_ref() == Some(&second_proj_id)
+        }),
+        "pg={pg}: create_note cover PathConflict must emit project folder_scopes, got {dup_cover_egress:?}"
+    );
+
+    // Tainted InAppProvider move_note proposal cover PathConflict preserves BOTH source note and dest folder witness.
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x36,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEF; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: true,
+                    note: NoteId::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x37,
+                    ]),
+                    parent: Some(skill_proj_id.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Existing Skill Project Cover\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (mv_err, mv_egress) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            make_ctx(cn_run.clone(), 0x38),
+            cn_binding.clone(),
+            "move_note",
+            json!({
+                "ref": cover_note_id,
+                "toFolder": "skill-proj",
+            }),
+        )
+        .await
+        .err()
+        .expect(
+            "tainted move_note proposal onto folder with existing cover must fail PathConflict",
+        );
+    assert!(
+        matches!(mv_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on move_note proposal cover collision, got {mv_err:?}"
+    );
+    assert!(
+        mv_egress.folder_scopes.iter().any(|f| {
+            f.space_id == personal_space_id && f.project.as_ref() == Some(&skill_proj_id)
+        }) && mv_egress.disclosed_notes.is_empty(),
+        "pg={pg}: move_note proposal PathConflict must preserve destination project folder_scopes with empty disclosed_notes, got {mv_egress:?}"
+    );
+
+    // 4d-error-egress:
+    // (a) move_folder(folder="x", toFolder="x") InvalidState emits FolderEgressWitness(x);
+    // (b) rename_folder PathConflict emits BOTH parent and renamed folder FolderEgressWitness;
+    // (c) rename_note PathConflict emits BOTH source NoteEgressWitness and parent FolderEgressWitness;
+    // (d) direct remember_about_project PathConflict on pre-existing `memory-<cat>` emits FolderEgressWitness.
+    let sub_a_id = FolderId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x39]);
+    let sub_b_id = FolderId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3A]);
+    for (fid, slug) in [(&sub_a_id, "sub-a"), (&sub_b_id, "sub-b")] {
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: personal.scope().clone(),
+                active_epoch: personal_rec.active_epoch,
+                folder_id: fid.clone(),
+                parent: Some(second_proj_id.clone()),
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner_id.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let (self_move_err, self_move_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x3B),
+            "move_folder",
+            json!({
+                "project": second_proj_handle,
+                "folder": "sub-a",
+                "toFolder": "sub-a",
+            }),
+        )
+        .await
+        .err()
+        .expect("move_folder into itself must fail InvalidState");
+    assert!(
+        matches!(
+            self_move_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "pg={pg}: expected InvalidState on self-move, got {self_move_err:?}"
+    );
+    assert!(
+        self_move_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: move_folder InvalidState must emit folder_scopes, got {self_move_egress:?}"
+    );
+    let (rf_err, rf_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x3C),
+            "rename_folder",
+            json!({
+                "project": second_proj_handle,
+                "folder": "sub-a",
+                "name": "sub-b",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_folder onto existing sibling must fail PathConflict");
+    assert!(
+        matches!(rf_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on rename_folder collision, got {rf_err:?}"
+    );
+    assert!(
+        rf_egress.folder_scopes.iter().any(|f| {
+            f.space_id == personal_space_id && f.project.as_ref() == Some(&second_proj_id)
+        }),
+        "pg={pg}: rename_folder PathConflict must record project folder_scopes, got {rf_egress:?}"
+    );
+    let rn_a = NoteId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3D]);
+    let rn_b = NoteId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3E]);
+    let mem_collide = NoteId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3F]);
+    for (nid, parent, slug, title, key_byte) in [
+        (&rn_a, &sub_a_id, "note-a", "Note A", 0x41u8),
+        (&rn_b, &sub_a_id, "note-b", "Note B", 0x42u8),
+        (
+            &mem_collide,
+            &second_proj_id,
+            "memory-blockedcat",
+            "Blocking Memory Slug",
+            0x43u8,
+        ),
+    ] {
+        fixture
+            .canonical
+            .create_note(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, key_byte,
+                        ]),
+                        hash: ContentDigest::from_bytes([key_byte; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: nid.clone(),
+                        parent: Some(parent.clone()),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# {title}\n"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let (rn_err, rn_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x44),
+            "rename_note",
+            json!({
+                "ref": rn_a,
+                "title": "Note B",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_note colliding with sibling must fail PathConflict");
+    assert!(
+        matches!(rn_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on rename_note collision, got {rn_err:?}"
+    );
+    assert!(
+        rn_egress
+            .class_scopes
+            .iter()
+            .any(|c| { c.space_id == personal_space_id && c.class == DocClass::UserDoc })
+            && rn_egress.disclosed_notes.is_empty(),
+        "pg={pg}: rename_note PathConflict must record UserDoc class scope with empty disclosed_notes, got {rn_egress:?}"
+    );
+    let (mem_pc_err, mem_pc_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x45),
+            "remember_about_project",
+            json!({
+                "project": second_proj_handle,
+                "category": "blockedcat",
+                "observation": "collides with existing note slug",
+            }),
+        )
+        .await
+        .err()
+        .expect("remember_about_project colliding with existing memory-<cat> note must fail PathConflict");
+    assert!(
+        matches!(
+            mem_pc_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ),
+        "pg={pg}: expected PathConflict on remember_about_project slug collision, got {mem_pc_err:?}"
+    );
+    assert!(
+        mem_pc_egress.folder_scopes.iter().any(|f| {
+            f.space_id == personal_space_id && f.project.as_ref() == Some(&second_proj_id)
+        }) || mem_pc_egress
+            .class_scopes
+            .iter()
+            .any(|c| { c.space_id == personal_space_id && c.class == DocClass::AgentMemory }),
+        "pg={pg}: remember_about_project PathConflict must emit project/memory scope, got {mem_pc_egress:?}"
+    );
+
+    // 4e. Secret-content-only run calling proposal `link_many` into a consented foreign
+    //     Shared Space must stage and commit `TAINT_EXTERNAL_SPACE` (`has_external_read()`).
+    let shared_space_card = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 75).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                    kind: SpaceKind::Shared,
+                    name: "Foreign Reval Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let shared_space_id = shared_space_card.history.space_id.clone();
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared_scope = SpaceContext::new(
+        human.auth().clone(),
+        shared_space_card.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let foreign_note = NoteId::from_bytes([0xE1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_note(
+            shared_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: foreign_note.clone(),
+                    parent: None,
+                    slug: "foreign-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Foreign Note\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        76,
+        ProviderAttachmentTarget::Space(shared_space_id.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        77,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: shared_space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    let secret_thread =
+        ChatThreadId::from_bytes([0xE1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateChat {
+                    thread: secret_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Secret link_many foreign taint".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let secret_run_id = AgentRunId::from_bytes([0xE1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    let secret_run = human
+        .auth()
+        .for_agent_run(
+            secret_run_id.clone(),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            SpaceContext::new(secret_run.clone(), personal.scope().clone(), budget()).unwrap(),
+            notarium_core::ports::ClaimChatRun {
+                thread: secret_thread.clone(),
+                run: secret_run_id,
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    secret_run
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    assert!(
+        !secret_run.taint().has_external_read(),
+        "pg={pg}: secret-only run must start without TAINT_EXTERNAL_SPACE"
+    );
+    let secret_binding = notarium_agents::mcp::PersonalToolInvocation {
+        source: personal.scope().clone(),
+        thread: secret_thread,
+        leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+        owner: human.clone(),
+    };
+    let lm_foreign = local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            make_ctx(secret_run.clone(), 9),
+            secret_binding,
+            "link_many",
+            json!({
+                "links": [{
+                    "from": foreign_note,
+                    "relation": "references",
+                    "toTitle": "External Target",
+                }]
+            }),
+        )
+        .await
+        .expect(
+            "secret-only run link_many into consented foreign Space must return proposal draft",
+        );
+    assert_eq!(
+        lm_foreign.structured_content["outcome"],
+        json!("approvalRequired")
+    );
+    assert!(
+        secret_run.taint().has_external_read(),
+        "pg={pg}: secret-only link_many proposal targeting foreign Space must set TAINT_EXTERNAL_SPACE"
+    );
+
+    // 5. Live InAppProvider consent revocation in ControlService::revalidate_inner:
+    //    build a stale InAppProvider EngineAuthContext carrying AgentMemory consent,
+    //    verify inspect_memory_target exposes revision while consent is active, then
+    //    revoke AgentMemory consent and confirm the same stale auth sees revision: None
+    //    and revalidate_auth strips AgentMemory from read_classes.
+    let stale_iap_auth = run_auth
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_space: personal_space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([
+                    DocClass::UserDoc,
+                    DocClass::AgentMemory,
+                    DocClass::Skill,
+                ]),
+            },
+            std::collections::BTreeMap::from([(
+                personal_space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([
+                        DocClass::UserDoc,
+                        DocClass::AgentMemory,
+                        DocClass::Skill,
+                    ]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let before_snap = fixture
+        .control
+        .inspect_memory_target(
+            AccountContext::new(stale_iap_auth.clone(), budget()),
+            MemoryTarget::User {
+                owner: owner_id.clone(),
+            },
+            "preferences".into(),
+        )
+        .await
+        .expect("inspect_memory_target must succeed before revocation");
+    assert!(
+        before_snap.revision.is_some(),
+        "pg={pg}: inspect_memory_target must expose live revision while AgentMemory consent is active"
+    );
+
+    // Narrow Personal attachment in-place to UserDoc-only consent (revoking AgentMemory).
+    let personal_att = local
+        .provider
+        .list_attachments(
+            human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(100, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|att| {
+            att.target
+                == ProviderAttachmentTarget::Personal {
+                    owner: owner_id.clone(),
+                    space: personal_space_id.clone(),
+                }
+        })
+        .expect("personal attachment");
+    local
+        .provider
+        .request_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 88).await,
+                input: RequestProviderAttachment {
+                    id: personal_att.id,
+                    expected: Some(personal_att.revision),
+                    resource: local.resource.id.clone(),
+                    resource_consent_epoch: local.resource.consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let after_snap = fixture
+        .control
+        .inspect_memory_target(
+            AccountContext::new(stale_iap_auth.clone(), budget()),
+            MemoryTarget::User {
+                owner: owner_id.clone(),
+            },
+            "preferences".into(),
+        )
+        .await
+        .expect(
+            "inspect_memory_target must succeed in blind mode after AgentMemory consent revocation",
+        );
+    assert!(
+        after_snap.revision.is_none(),
+        "pg={pg}: stale InAppProvider auth must see revision=None after AgentMemory consent revocation, got {:?}",
+        after_snap.revision
+    );
+
+    let plane = notarium_control::service::ControlPlane::new(local.provider.clone());
+    let revalidated = notarium_core::ports::ControlPort::revalidate_auth(
+        &plane,
+        AccountContext::new(stale_iap_auth.clone(), budget()),
+    )
+    .await
+    .expect("revalidate_auth must succeed with narrowed live provider consent");
+    let reval_grant = revalidated
+        .spaces()
+        .get(&personal_space_id)
+        .expect("personal space grant after revalidation");
+    assert!(
+        !reval_grant.read_classes.contains(&DocClass::AgentMemory)
+            && reval_grant.read_classes.contains(&DocClass::UserDoc),
+        "pg={pg}: revalidate_auth must strip revoked AgentMemory consent from read_classes, got {:?}",
+        reval_grant.read_classes
+    );
+
+    // 5b. Secondary-only narrowed auth (`!has_primary_in_auth` via `restrict_to_space`)
+    //     must intersect `iap.primary_classes` against live primary consent and fail
+    //     closed with Provider(Unavailable) when live primary consent becomes disjoint.
+    let stale_multi_iap = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_space: personal_space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+            },
+            std::collections::BTreeMap::from([
+                (
+                    personal_space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    shared_space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+    let sec_only_iap = stale_multi_iap
+        .restrict_to_space(&shared_space_id)
+        .expect("restrict_to_space on consented secondary Shared Space");
+    let sec_reval = notarium_core::ports::ControlPort::revalidate_auth(
+        &plane,
+        AccountContext::new(sec_only_iap.clone(), budget()),
+    )
+    .await
+    .expect("secondary-only revalidate_auth must succeed when UserDoc overlaps live primary");
+    let sec_iap = sec_reval
+        .in_app_provider()
+        .expect("revalidated secondary-only auth retains InAppProviderScope");
+    assert_eq!(
+        sec_iap.primary_classes,
+        BTreeSet::from([DocClass::UserDoc]),
+        "pg={pg}: secondary-only revalidate_auth must narrow primary_classes to live intersection"
+    );
+    let sec_dedup = notarium_core::ports::ControlPort::lookup_mcp_dedup(
+        &plane,
+        AccountContext::new(sec_only_iap.clone(), budget()),
+        notarium_core::ports::McpDedupKey {
+            actor: AgentRunId::from_bytes([0xE1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .to_string(),
+            request_key: CommandKey::from_bytes([
+                0xE1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]),
+            request_hash: ContentDigest::from_bytes([0xE7; 32]),
+            operation: "probe".into(),
+            caller: None,
+        },
+    )
+    .await
+    .expect("pg/sqlite: PrimaryOnly lookup_mcp_dedup must succeed for secondary-only InAppProvider auth");
+    assert!(sec_dedup.is_none());
+    fixture
+        .control
+        .begin_agent_call(
+            AccountContext::new(sec_only_iap.clone(), budget()),
+            notarium_core::ports::BeginAgentCall {
+                call: RequestId::from_bytes([0xE1, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                request: RequestId::from_bytes([0xE1, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                episode: None,
+                operation: notarium_core::ports::AgentOperation::Search,
+                transport: notarium_core::ports::AgentTransport::Internal,
+                effect: notarium_core::ports::AgentEffect::Read,
+                input_bytes: 0,
+            },
+        )
+        .await
+        .expect("pg/sqlite: PrimaryOnly begin_agent_call(episode=None) must succeed for secondary-only InAppProvider auth");
+
+    // Swap live Personal attachment to Skill-only (disjoint from sec_only_iap.primary_classes).
+    let personal_att2 = local
+        .provider
+        .list_attachments(
+            human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(100, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|att| {
+            att.target
+                == ProviderAttachmentTarget::Personal {
+                    owner: owner_id.clone(),
+                    space: personal_space_id.clone(),
+                }
+        })
+        .expect("personal attachment");
+    local
+        .provider
+        .request_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 91).await,
+                input: RequestProviderAttachment {
+                    id: personal_att2.id,
+                    expected: Some(personal_att2.revision),
+                    resource: local.resource.id.clone(),
+                    resource_consent_epoch: local.resource.consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::Skill]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let sec_disjoint_err = notarium_core::ports::ControlPort::revalidate_auth(
+        &plane,
+        AccountContext::new(sec_only_iap, budget()),
+    )
+    .await
+    .expect_err("secondary-only revalidate_auth must fail closed on disjoint primary classes");
+    assert!(
+        matches!(
+            sec_disjoint_err,
+            PortError::Domain(DomainError::Provider {
+                error: notarium_core::ports::ProviderErrorCode::Unavailable
+            })
+        ),
+        "pg={pg}: disjoint live primary classes on secondary-only auth must fail Provider(Unavailable), got {sec_disjoint_err:?}"
+    );
+
+    // Root-project Personal Space with write-locked root: `remember_about_user`
+    // SpaceReadOnly must record a Space-wide `space_metadata` witness (not only a
+    // project-scoped `FolderEgressWitness(root)`), so narrowing consent to
+    // `project_only = Some(root)` cannot bypass `admit_provider_egress`.
+    let personal_att_reset = local
+        .provider
+        .list_attachments(
+            human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(100, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|att| {
+            att.target
+                == ProviderAttachmentTarget::Personal {
+                    owner: owner_id.clone(),
+                    space: personal_space_id.clone(),
+                }
+        })
+        .expect("personal attachment");
+    local
+        .provider
+        .request_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 92).await,
+                input: RequestProviderAttachment {
+                    id: personal_att_reset.id,
+                    expected: Some(personal_att_reset.revision),
+                    resource: local.resource.id.clone(),
+                    resource_consent_epoch: local.resource.consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([
+                            DocClass::UserDoc,
+                            DocClass::AgentMemory,
+                            DocClass::Skill,
+                        ]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // Unlock `proj_locked_sub` from the earlier move_note test so marking the
+    // Space root as a root project can pass subtree write-lock authorization.
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), proj_locked_sub.clone(), false)
+        .await
+        .unwrap();
+    let root_folder_id = personal_rec.root_folder_id.clone();
+    let root_snap = fixture
+        .canonical
+        .resolve_folder_path(personal.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let root_marked = fixture
+        .canonical
+        .mark_project(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x46,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x46; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(root_snap.revision),
+                    ..Preconditions::default()
+                },
+                input: notarium_core::ports::MarkProject {
+                    folder: root_folder_id.clone(),
+                    project_slug: "root-home".into(),
+                    display_name: Some("Root Home".into()),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let _ = root_marked;
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), root_folder_id.clone(), true)
+        .await
+        .unwrap();
+    let (user_mem_ro_err, user_mem_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x48),
+            "remember_about_user",
+            json!({
+                "category": "rootlock",
+                "observation": "blocked by locked root project",
+            }),
+        )
+        .await
+        .err()
+        .expect("remember_about_user on write-locked root project must fail SpaceReadOnly");
+    assert!(
+        matches!(
+            user_mem_ro_err,
+            PortError::Domain(DomainError::SpaceReadOnly)
+        ),
+        "pg={pg}: expected SpaceReadOnly on locked root remember_about_user, got {user_mem_ro_err:?}"
+    );
+    assert!(
+        user_mem_ro_egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: personal_space_id.clone(),
+                project: None,
+            })
+            || user_mem_ro_egress
+                .class_scopes
+                .contains(&notarium_core::ports::ClassEgressScope {
+                    space_id: personal_space_id.clone(),
+                    project: None,
+                    class: DocClass::AgentMemory,
+                }),
+        "pg={pg}: root-project remember_about_user SpaceReadOnly must record Space-wide scope, got {user_mem_ro_egress:?}"
+    );
+
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_root_and_nested_witness_and_parity_regressions() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_root_and_nested_witness_and_parity_regressions(
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_root_and_nested_witness_and_parity_regressions() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_root_and_nested_witness_and_parity_regressions(
+        true,
+    ))
+    .await;
+}
+
+async fn exercise_root_and_nested_witness_and_parity_regressions(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "root_nested_witness_parity").await;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let owner_id = human.auth().principal().clone();
+    let personal = fixture.personal_scope().await;
+    let personal_space_id = personal.scope().space_id.clone();
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_space_id)
+        .await
+        .unwrap();
+    let root_folder_id = personal_rec.root_folder_id.clone();
+
+    let second_proj_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x32]);
+    let sub_a_id = FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x39]);
+    let sub_b_id = FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3A]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: second_proj_id.clone(),
+            parent: Some(root_folder_id.clone()),
+            slug: "conflict-proj".into(),
+            display_name: "Conflict Proj".into(),
+            is_project: true,
+            project_slug: Some("conflict-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    for (fid, slug) in [(&sub_a_id, "sub-a"), (&sub_b_id, "sub-b")] {
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: personal.scope().clone(),
+                active_epoch: personal_rec.active_epoch,
+                folder_id: fid.clone(),
+                parent: Some(second_proj_id.clone()),
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner_id.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let rn_a = NoteId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3D]);
+    let rn_b = NoteId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3E]);
+    for (nid, slug, title, key_b) in [
+        (&rn_a, "note-a", "Note A", 0x41u8),
+        (&rn_b, "note-b", "Note B", 0x42u8),
+    ] {
+        fixture
+            .canonical
+            .create_note(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, key_b,
+                        ]),
+                        hash: ContentDigest::from_bytes([key_b; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: nid.clone(),
+                        parent: Some(sub_a_id.clone()),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# {title}\n\nBody.\n"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let root_snap = fixture
+        .canonical
+        .resolve_folder_path(personal.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .canonical
+        .mark_project(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x46,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x46; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(root_snap.revision),
+                    ..Preconditions::default()
+                },
+                input: notarium_core::ports::MarkProject {
+                    folder: root_folder_id.clone(),
+                    project_slug: "root-home".into(),
+                    display_name: Some("Root Home".into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let personal_space_slug = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.history.space_id == personal_space_id)
+        .unwrap()
+        .slug;
+    let second_proj_handle = format!("{personal_space_slug}/conflict-proj");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 71, true, 1024,
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        74,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_space_id.clone(),
+        },
+        BTreeSet::from([
+            DocClass::UserDoc,
+            DocClass::AgentMemory,
+            DocClass::Skill,
+            DocClass::Profile,
+        ]),
+    )
+    .await;
+
+    let make_ctx = |auth: notarium_core::auth::EngineAuthContext, tag: u8| McpInvocationContext {
+        account: AccountContext::new(auth, budget()),
+        target: EgressTarget::InAppProvider {
+            provider: local.resource.id.clone(),
+            model: local.model.clone(),
+            primary_project: None,
+        },
+        request_key: CommandKey::from_bytes([0xE2, 9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    };
+
+    let run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+
+    // (a) `delete_note` on Space-level AgentMemory in a root-project Space emits `space_metadata` witness.
+    let root_mem_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x49),
+            "remember_about_user",
+            json!({
+                "category": "root-del",
+                "observation": "Space-level memory in root-project Space",
+            }),
+        )
+        .await
+        .expect("remember_about_user must succeed");
+    let root_mem_note_id = root_mem_res.structured_content["noteId"]
+        .as_str()
+        .expect("memory noteId")
+        .to_owned();
+    let del_root_mem = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x4A),
+            "delete_note",
+            json!({ "ref": root_mem_note_id }),
+        )
+        .await
+        .expect("delete_note on Space-level AgentMemory must succeed");
+    assert!(
+        del_root_mem
+            .egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: personal_space_id.clone(),
+                project: None,
+            }),
+        "pg={pg}: delete_note on Space-level AgentMemory in root-project Space must record Space-wide folder_scopes, got {:?}",
+        del_root_mem.egress
+    );
+
+    // (b) `UserDoc`-only Editor grant (lacking `AgentMemory` in read & write classes):
+    //     both ControlService and CanonicalStore `inspect_memory_target` return ResourceNotFound.
+    let mut userdoc_only_spaces = human.auth().spaces().clone();
+    if let Some(grant) = userdoc_only_spaces.get_mut(&personal_space_id) {
+        grant.role = notarium_core::auth::SpaceRole::Editor;
+        grant.read_classes = BTreeSet::from([DocClass::UserDoc]);
+        grant.write_classes = BTreeSet::from([DocClass::UserDoc]);
+        grant.project_root = None;
+    }
+    let userdoc_only_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4B]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            userdoc_only_spaces,
+        )
+        .unwrap();
+    for target in [
+        MemoryTarget::User {
+            owner: owner_id.clone(),
+        },
+        MemoryTarget::Project {
+            folder: notarium_core::model::FolderRef {
+                space_id: personal_space_id.clone(),
+                folder_id: second_proj_id.clone(),
+            },
+        },
+    ] {
+        let ctrl_err = fixture
+            .control
+            .inspect_memory_target(
+                AccountContext::new(userdoc_only_auth.clone(), budget()),
+                target.clone(),
+                "parity-cat".into(),
+            )
+            .await
+            .expect_err("UserDoc-only grant must not access AgentMemory in Control");
+        let can_err = notarium_core::ports::ControlCatalogPort::inspect_memory_target(
+            &fixture.canonical,
+            AccountContext::new(userdoc_only_auth.clone(), budget()),
+            target,
+            "parity-cat".into(),
+        )
+        .await
+        .expect_err("UserDoc-only grant must not access AgentMemory in Canonical");
+        assert_eq!(ctrl_err, PortError::Domain(DomainError::ResourceNotFound));
+        assert_eq!(can_err, PortError::Domain(DomainError::ResourceNotFound));
+    }
+
+    // (c) `move_folder` SpaceReadOnly (locked destination) emits BOTH source AND destination
+    //     `FolderEgressWitness`; `rename_project` `InvalidPathComponent` emits project witness;
+    //     `rename_folder` `SpaceReadOnly` on a folder containing a locked nested project under
+    //     Space-wide consent emits `space_projects` witness.
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), sub_b_id.clone(), true)
+        .await
+        .unwrap();
+    let (mf_ro_err, mf_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x4C),
+            "move_folder",
+            json!({
+                "project": second_proj_handle,
+                "folder": "sub-a",
+                "toFolder": "sub-b",
+            }),
+        )
+        .await
+        .err()
+        .expect("move_folder into write-locked destination must fail SpaceReadOnly");
+    assert_eq!(mf_ro_err, PortError::Domain(DomainError::SpaceReadOnly));
+    assert!(
+        mf_ro_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: move_folder SpaceReadOnly must record folder_scopes, got {mf_ro_egress:?}"
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), sub_b_id.clone(), false)
+        .await
+        .unwrap();
+
+    let (rp_inv_err, rp_inv_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x4D),
+            "rename_project",
+            json!({
+                "project": second_proj_handle,
+                "slug": "con",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_project with Windows-reserved slug on coupled project must fail InvalidPathComponent");
+    assert!(matches!(
+        rp_inv_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if matches!(
+                diagnostic.reason,
+                ValidationReason::InvalidPathComponent | ValidationReason::InvalidRange
+            )
+    ));
+    assert!(
+        rp_inv_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: rename_project invalid slug must record folder_scopes, got {rp_inv_egress:?}"
+    );
+
+    let outer_holder_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4E]);
+    let nested_locked_proj_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4F]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: outer_holder_id.clone(),
+            parent: Some(root_folder_id.clone()),
+            slug: "outer-holder".into(),
+            display_name: "Outer Holder".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: nested_locked_proj_id.clone(),
+            parent: Some(outer_holder_id.clone()),
+            slug: "inner-proj".into(),
+            display_name: "Inner Proj".into(),
+            is_project: true,
+            project_slug: Some("inner-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), nested_locked_proj_id.clone(), true)
+        .await
+        .unwrap();
+    let (nested_ro_err, nested_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x50),
+            "rename_folder",
+            json!({
+                "folder": "outer-holder",
+                "name": "outer-holder-2",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_folder over locked nested project must fail SpaceReadOnly");
+    assert_eq!(nested_ro_err, PortError::Domain(DomainError::SpaceReadOnly));
+    assert!(
+        nested_ro_egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: personal_space_id.clone(),
+                project: None,
+            }),
+        "pg={pg}: rename_folder SpaceReadOnly over nested project under Space-wide consent must record Space-wide folder_scopes, got {nested_ro_egress:?}"
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), nested_locked_proj_id, false)
+        .await
+        .unwrap();
+
+    // (d) `move_note` InvalidPathComponent (reserved `.notarium` at root) records BOTH source
+    //     `NoteEgressWitness` and anchor `FolderEgressWitness`; `create_note` InvalidPathComponent
+    //     records anchor `FolderEgressWitness`.
+    let (mn_inv_err, mn_inv_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x51),
+            "move_note",
+            json!({
+                "ref": rn_a,
+                "toFolder": ".notarium/blocked",
+            }),
+        )
+        .await
+        .err()
+        .expect("move_note to .notarium/blocked must fail InvalidPathComponent");
+    assert!(matches!(
+        mn_inv_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidPathComponent
+    ));
+    assert!(
+        mn_inv_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && mn_inv_egress
+                .folder_scopes
+                .iter()
+                .any(|f| f.space_id == personal_space_id)
+            && mn_inv_egress.disclosed_notes.is_empty(),
+        "pg={pg}: move_note InvalidPathComponent must emit class and folder scopes with empty disclosed_notes, got {mn_inv_egress:?}"
+    );
+
+    let deep_path = (0..notarium_core::model::MAX_FOLDER_DEPTH)
+        .map(|i| format!("d{i}"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let (cn_inv_err, cn_inv_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x52),
+            "create_note",
+            json!({
+                "project": second_proj_handle,
+                "title": "Bad Depth",
+                "body": "Body",
+                "path": deep_path,
+            }),
+        )
+        .await
+        .err()
+        .expect("create_note exceeding MAX_FOLDER_DEPTH must fail InvalidPathComponent");
+    assert!(matches!(
+        cn_inv_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidPathComponent
+    ));
+    assert!(
+        !cn_inv_egress.folder_scopes.is_empty(),
+        "pg={pg}: create_note depth InvalidPathComponent must emit anchor folder_scopes, got {cn_inv_egress:?}"
+    );
+
+    // (e) `link_many` batch where item 0 succeeds planning on shared `locked_rn`
+    //     (`from: rn_b, to: locked_rn`) but fails `BudgetExceeded` at commit (so
+    //     `committed_items`/`render_batch` never re-record `locked_rn`) while item 1 fails
+    //     `SpaceReadOnly` during planning on `from: locked_rn`: `locked_rn` is retained in
+    //     `lm_res.egress.notes` if and only if `organize/links.rs` rolls back item 0's planning
+    //     egress before item 1 plans.
+    let lm_locked_dir_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x5A]);
+    let lm_locked_note_id =
+        NoteId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x5B]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: lm_locked_dir_id.clone(),
+            parent: Some(root_folder_id.clone()),
+            slug: "lm-locked".into(),
+            display_name: "LM Locked".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x5B, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x5B; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: lm_locked_note_id.clone(),
+                    parent: Some(lm_locked_dir_id.clone()),
+                    slug: "locked-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Locked Target\n\nBody.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), lm_locked_dir_id.clone(), true)
+        .await
+        .unwrap();
+    *fixture
+        .projections
+        .fail_link_many_item_domain
+        .lock()
+        .unwrap() = Some((0, DomainError::validation(ValidationReason::BudgetExceeded)));
+    let lm_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x53),
+            "link_many",
+            json!({
+                "links": [
+                    { "from": rn_b, "relation": "references", "to": lm_locked_note_id },
+                    { "from": lm_locked_note_id, "relation": "references", "to": rn_b },
+                ],
+            }),
+        )
+        .await
+        .expect("link_many partial batch must succeed");
+    assert_eq!(
+        lm_res.structured_content["results"][0]["ok"],
+        json!(false),
+        "pg={pg}: item 0 must fail BudgetExceeded at commit, got {}",
+        lm_res.structured_content
+    );
+    assert_eq!(
+        lm_res.structured_content["results"][1]["ok"],
+        json!(false),
+        "pg={pg}: item 1 must fail SpaceReadOnly on locked source, got {}",
+        lm_res.structured_content
+    );
+    assert!(
+        lm_res
+            .egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc),
+        "pg={pg}: link_many failed item 1 on locked note must preserve UserDoc class scope, got {:?}",
+        lm_res.egress
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), lm_locked_dir_id, false)
+        .await
+        .unwrap();
+
+    // (f) Unscoped `rename_folder` under `InAppProvider` in a Shared Space narrowed to a
+    //     non-root `project_only` attachment resolves relative to `project_only` instead of
+    //     failing ResourceNotFound.
+    let narrow_shared = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 93).await,
+                input: notarium_core::ports::CreateSpace {
+                    id: SpaceId::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x58,
+                    ]),
+                    kind: notarium_core::auth::SpaceKind::Shared,
+                    name: "Narrow Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let narrow_shared_rec = fixture
+        .canonical
+        .read_space(&narrow_shared.history.space_id)
+        .await
+        .unwrap();
+    let narrow_proj_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55]);
+    let narrow_sub_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x56]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: narrow_shared.history.clone(),
+            active_epoch: narrow_shared_rec.active_epoch,
+            folder_id: narrow_proj_id.clone(),
+            parent: Some(narrow_shared_rec.root_folder_id.clone()),
+            slug: "narrow-proj".into(),
+            display_name: "Narrow Proj".into(),
+            is_project: true,
+            project_slug: Some("narrow-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: narrow_shared.history.clone(),
+            active_epoch: narrow_shared_rec.active_epoch,
+            folder_id: narrow_sub_id.clone(),
+            parent: Some(narrow_proj_id.clone()),
+            slug: "sub-a".into(),
+            display_name: "Sub A".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let narrow_human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let narrow_proj_ref = notarium_core::model::FolderRef {
+        space_id: narrow_shared.history.space_id.clone(),
+        folder_id: narrow_proj_id.clone(),
+    };
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &narrow_human,
+        &local,
+        94,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: narrow_shared.history.space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &narrow_human,
+        &local,
+        95,
+        ProviderAttachmentTarget::Project(narrow_proj_ref.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+    )
+    .await;
+    let narrow_run_auth = narrow_human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x57]),
+            narrow_shared.history.space_id.clone(),
+            ChatAudience::Shared,
+            narrow_human.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_space: narrow_shared.history.space_id.clone(),
+                primary_project: Some(narrow_proj_ref.clone()),
+                primary_classes: BTreeSet::from([
+                    DocClass::UserDoc,
+                    DocClass::AgentMemory,
+                    DocClass::Skill,
+                ]),
+            },
+            std::collections::BTreeMap::from([(
+                narrow_shared.history.space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([
+                        DocClass::UserDoc,
+                        DocClass::AgentMemory,
+                        DocClass::Skill,
+                    ]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let narrowed_rename = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(narrow_run_auth, 0x54),
+            "rename_folder",
+            json!({
+                "folder": "sub-a",
+                "name": "sub-a-narrow",
+            }),
+        )
+        .await
+        .expect(
+            "unscoped rename_folder under non-root project_only must resolve inside project_only",
+        );
+    assert_eq!(
+        narrowed_rename.structured_content["outcome"],
+        json!("applied")
+    );
+
+    // (g) `delete_note` on a root-project `UserDoc` and a root-project `AgentMemory` sitting
+    //     directly in Space root `R` emits `FolderEgressWitness(R)` under InAppProvider
+    //     with Space-wide consent.
+    let root_doc_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x60),
+            "create_note",
+            json!({
+                "project": personal_space_slug,
+                "title": "Root Direct Doc",
+                "body": "# Root Direct Doc\n\nBody.\n",
+            }),
+        )
+        .await
+        .expect("create_note in root project must succeed");
+    let root_doc_id = root_doc_res.structured_content["noteId"]
+        .as_str()
+        .expect("root doc id")
+        .to_owned();
+    let del_root_doc = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x61),
+            "delete_note",
+            json!({ "ref": root_doc_id }),
+        )
+        .await
+        .expect("delete_note on root-project UserDoc must succeed");
+    assert!(
+        del_root_doc
+            .egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: delete_note on direct root-project UserDoc must emit folder_scopes, got {:?}",
+        del_root_doc.egress
+    );
+    let root_proj_mem_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x62),
+            "remember_about_project",
+            json!({
+                "project": personal_space_slug,
+                "category": "root-proj-del",
+                "observation": "Root project memory",
+            }),
+        )
+        .await
+        .expect("remember_about_project on root must succeed");
+    let root_proj_mem_id = root_proj_mem_res.structured_content["noteId"]
+        .as_str()
+        .expect("root project memory id")
+        .to_owned();
+    let del_root_proj_mem = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x63),
+            "delete_note",
+            json!({ "ref": root_proj_mem_id }),
+        )
+        .await
+        .expect("delete_note on root-project AgentMemory must succeed");
+    assert!(
+        del_root_proj_mem
+            .egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: delete_note on root-project AgentMemory must emit folder_scopes, got {:?}",
+        del_root_proj_mem.egress
+    );
+
+    // (h) Direct `create_note` and `create_notes` failing `PathConflict` or
+    //     `InvalidPathComponent` after resolving a cross-project `links[].to` target retain
+    //     the target's `NoteEgressWitness` in `BranchEgressScope`.
+    let existing_root_doc = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x64),
+            "create_note",
+            json!({
+                "project": personal_space_slug,
+                "title": "Existing Collision",
+                "fileName": "existing-collision",
+                "body": "# Existing Collision\n\nBody.\n",
+            }),
+        )
+        .await
+        .expect("seed existing-collision note");
+    assert!(existing_root_doc.structured_content["noteId"].is_string());
+    let (link_conflict_err, link_conflict_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x65),
+            "create_note",
+            json!({
+                "project": personal_space_slug,
+                "title": "Probe Conflict",
+                "fileName": "existing-collision",
+                "body": "# Probe Conflict\n",
+                "links": [{ "relation": "references", "to": rn_a }],
+            }),
+        )
+        .await
+        .err()
+        .expect("create_note collision must fail PathConflict");
+    assert!(matches!(
+        link_conflict_err,
+        PortError::Domain(DomainError::PathConflict { .. })
+    ));
+    assert!(
+        link_conflict_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && link_conflict_egress.disclosed_notes.is_empty(),
+        "pg={pg}: create_note PathConflict must preserve resolved UserDoc class scope, got {link_conflict_egress:?}"
+    );
+    let (link_invalid_err, link_invalid_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x66),
+            "create_note",
+            json!({
+                "project": second_proj_handle,
+                "title": "Probe Invalid Depth",
+                "path": deep_path,
+                "body": "# Probe Invalid Depth\n",
+                "links": [{ "relation": "references", "to": rn_a }],
+            }),
+        )
+        .await
+        .err()
+        .expect("create_note exceeding MAX_FOLDER_DEPTH must fail InvalidPathComponent");
+    assert!(matches!(
+        link_invalid_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidPathComponent
+    ));
+    assert!(
+        link_invalid_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && link_invalid_egress.disclosed_notes.is_empty(),
+        "pg={pg}: create_note InvalidPathComponent must preserve resolved UserDoc class scope, got {link_invalid_egress:?}"
+    );
+    let batch_probe_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x67),
+            "create_notes",
+            json!({
+                "project": personal_space_slug,
+                "notes": [{
+                    "title": "Batch Probe Conflict",
+                    "fileName": "existing-collision",
+                    "body": "# Batch Probe Conflict\n",
+                    "links": [{ "relation": "references", "to": rn_a }],
+                }],
+            }),
+        )
+        .await
+        .expect("create_notes batch with failed item must return results");
+    assert_eq!(
+        batch_probe_res.structured_content["results"][0]["ok"],
+        json!(false)
+    );
+    assert!(
+        batch_probe_res
+            .egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc),
+        "pg={pg}: create_notes PathConflict item must preserve resolved UserDoc class scope, got {:?}",
+        batch_probe_res.egress
+    );
+
+    // (i) Nested project error witnesses retain `space_metadata` across rollback
+    //     when `exposes_project_parents() == true` (direct `create_note` PathConflict).
+    let team_dir_id = FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x70]);
+    let nested_p_id = FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: team_dir_id.clone(),
+            parent: Some(root_folder_id.clone()),
+            slug: "secret-team".into(),
+            display_name: "Secret Team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: nested_p_id.clone(),
+            parent: Some(team_dir_id.clone()),
+            slug: "nested-docs".into(),
+            display_name: "Nested Docs".into(),
+            is_project: true,
+            project_slug: Some("nested-docs".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let nested_docs_handle = format!("{personal_space_slug}/nested-docs");
+    local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x68),
+            "create_note",
+            json!({
+                "project": nested_docs_handle,
+                "title": "Nested Seed",
+                "fileName": "nested-seed",
+                "body": "# Nested Seed\n",
+            }),
+        )
+        .await
+        .expect("seed nested-docs note");
+    let (nested_err, nested_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x69),
+            "create_note",
+            json!({
+                "project": nested_docs_handle,
+                "path": "secret-team/nested-docs",
+                "title": "Nested Conflict",
+                "fileName": "nested-seed",
+                "body": "# Nested Conflict\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("nested-docs collision must fail PathConflict");
+    assert!(matches!(
+        nested_err,
+        PortError::Domain(DomainError::PathConflict { .. })
+    ));
+    assert!(
+        nested_egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: personal_space_id.clone(),
+                project: None,
+            }),
+        "pg={pg}: nested project create_note PathConflict must retain Space-wide folder_scopes, got {nested_egress:?}"
+    );
+
+    // (j) Conservative project witnesses cover both
+    //     (1) `rename_project` SpaceReadOnly from a write-locked nested project and
+    //     (2) `rename_folder` InvalidState/SpaceReadOnly from a TRASHED nested project.
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), nested_p_id.clone(), true)
+        .await
+        .unwrap();
+    let (rp_ro_err, rp_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x6A),
+            "rename_project",
+            json!({
+                "project": personal_space_slug,
+                "displayName": "Root Renamed Blocked",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_project over write-locked nested project must fail SpaceReadOnly");
+    assert_eq!(rp_ro_err, PortError::Domain(DomainError::SpaceReadOnly));
+    assert!(
+        rp_ro_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: rename_project SpaceReadOnly from write-locked nested project must emit folder_scopes, got {rp_ro_egress:?}"
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), nested_p_id.clone(), false)
+        .await
+        .unwrap();
+
+    let trash_holder_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x72]);
+    let trashed_nested_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x73]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: trash_holder_id.clone(),
+            parent: Some(root_folder_id.clone()),
+            slug: "trash-holder".into(),
+            display_name: "Trash Holder".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let trashed_nested_created = fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: trashed_nested_id.clone(),
+            parent: Some(trash_holder_id.clone()),
+            slug: "trashed-nested".into(),
+            display_name: "Trashed Nested".into(),
+            is_project: true,
+            project_slug: Some("trashed-nested".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (trashed_rev, _) = fixture
+        .canonical
+        .set_folder_lifecycle(
+            personal.scope(),
+            personal_rec.active_epoch,
+            &trashed_nested_id,
+            &trashed_nested_created.1,
+            notarium_core::model::Lifecycle::Trashed,
+            &owner_id,
+            None,
+        )
+        .await
+        .unwrap();
+    let (tr_inv_err, tr_inv_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x6B),
+            "rename_folder",
+            json!({
+                "folder": "trash-holder",
+                "name": ".abilities",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_folder over trashed nested project to .abilities must fail InvalidState");
+    assert!(matches!(
+        tr_inv_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    assert!(
+        tr_inv_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: rename_folder InvalidState from trashed nested project must emit folder_scopes, got {tr_inv_egress:?}"
+    );
+    let (_restored_rev, _) = fixture
+        .canonical
+        .set_folder_lifecycle(
+            personal.scope(),
+            personal_rec.active_epoch,
+            &trashed_nested_id,
+            &trashed_rev,
+            notarium_core::model::Lifecycle::Active,
+            &owner_id,
+            None,
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), trashed_nested_id.clone(), true)
+        .await
+        .unwrap();
+    let locked_rev = fixture
+        .canonical
+        .resolve_folder_path(
+            personal.clone(),
+            Some(trash_holder_id.clone()),
+            "trashed-nested".into(),
+        )
+        .await
+        .unwrap()
+        .expect("restored trashed-nested folder must resolve")
+        .revision;
+    let (locked_trashed_rev, _) = fixture
+        .canonical
+        .set_folder_lifecycle(
+            personal.scope(),
+            personal_rec.active_epoch,
+            &trashed_nested_id,
+            &locked_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            &owner_id,
+            None,
+        )
+        .await
+        .unwrap();
+    let (tr_ro_err, tr_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x6C),
+            "rename_folder",
+            json!({
+                "folder": "trash-holder",
+                "name": "trash-holder-2",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_folder over write-locked trashed nested project must fail SpaceReadOnly");
+    assert_eq!(tr_ro_err, PortError::Domain(DomainError::SpaceReadOnly));
+    assert!(
+        tr_ro_egress
+            .folder_scopes
+            .iter()
+            .any(|f| f.space_id == personal_space_id),
+        "pg={pg}: rename_folder SpaceReadOnly from write-locked trashed nested project must emit folder_scopes, got {tr_ro_egress:?}"
+    );
+    let _ = fixture
+        .canonical
+        .set_folder_lifecycle(
+            personal.scope(),
+            personal_rec.active_epoch,
+            &trashed_nested_id,
+            &locked_trashed_rev,
+            notarium_core::model::Lifecycle::Active,
+            &owner_id,
+            None,
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), trashed_nested_id.clone(), false)
+        .await
+        .unwrap();
+
+    // (k) `link_many` replay on a cross-project historical target alias retains
+    //     the original Space-wide disclosure.
+    let hist_move_dir_id =
+        FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x74]);
+    let hist_move_dir_created = fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: hist_move_dir_id.clone(),
+            parent: Some(second_proj_id.clone()),
+            slug: "hist-move-dir".into(),
+            display_name: "Hist Move Dir".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let hist_src = NoteId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x75]);
+    let hist_tgt = NoteId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x76]);
+    for (nid, slug, title, kb) in [
+        (&hist_src, "hist-src", "Hist Src", 0x75u8),
+        (&hist_tgt, "hist-tgt", "Hist Secret", 0x76u8),
+    ] {
+        fixture
+            .canonical
+            .create_note(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, kb,
+                        ]),
+                        hash: ContentDigest::from_bytes([kb; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: nid.clone(),
+                        parent: Some(hist_move_dir_id.clone()),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# {title}\n\nBody.\n"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let lm_replay_key_tag = 0x6Du8;
+    let lm_args = json!({
+        "links": [{ "from": hist_src, "relation": "references", "to": hist_tgt }],
+    });
+    let lm_first = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), lm_replay_key_tag),
+            "link_many",
+            lm_args.clone(),
+        )
+        .await
+        .expect("initial link_many must succeed");
+    assert_eq!(lm_first.structured_content["results"][0]["ok"], json!(true));
+    let hist_tgt_meta = fixture
+        .canonical
+        .get_note_metadata(
+            personal.clone(),
+            notarium_core::ports::GetNote {
+                note: hist_tgt.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77,
+                ]),
+            },
+            "edit_note",
+            json!({
+                "ref": hist_tgt,
+                "operation": "replace",
+                "content": "# Hist Public\n\nUpdated.\n",
+                "versionToken": hist_tgt_meta.metadata.revision(),
+            }),
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .move_folder(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x78,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x78; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(hist_move_dir_created.1),
+                    ..Preconditions::default()
+                },
+                input: notarium_core::ports::MoveFolder {
+                    folder: hist_move_dir_id.clone(),
+                    new_parent: Some(root_folder_id.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let lm_replay = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), lm_replay_key_tag),
+            "link_many",
+            lm_args,
+        )
+        .await
+        .expect("replayed link_many must succeed");
+    assert_eq!(
+        lm_replay.structured_content["results"][0]["ok"],
+        json!(true)
+    );
+    assert!(
+        lm_replay
+            .egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id),
+        "pg={pg}: link_many replay across historical cross-project target alias must retain Space class_scopes, got {:?}",
+        lm_replay.egress
+    );
+
+    // (l) `get_note` failing with a commit-on-error domain failure after `describe_view`
+    //     admits cross-project view rows and records `space_metadata` (for nested project
+    //     `path_requires_space_wide`) retains BOTH the admitted view-row `NoteEgressWitness`
+    //     (`rn_a`) AND `space_metadata` instead of rolling back to only `body_witness`.
+    let view_host_note =
+        NoteId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 1]);
+    let view_host_key = notarium_core::ids::ViewKey::from_bytes([0x81; 16]);
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x89; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: view_host_note.clone(),
+                    parent: Some(nested_p_id.clone()),
+                    slug: "view-budget-host".into(),
+                    class: DocClass::UserDoc,
+                    carrier: format!(
+                        "# View Budget Host\n\n```nota\nid: {view_host_key}\nname: Budget View\ntype: table\n```\n"
+                    ),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .projections
+        .install(super::engine::ProjectionFixture {
+            view_owner: notarium_core::model::NoteRef {
+                space_id: personal_space_id.clone(),
+                note_id: view_host_note.clone(),
+            },
+            notes: vec![rn_a.clone()],
+        });
+    *fixture.projections.fail_next_query_graph.lock().unwrap() =
+        Some(DomainError::validation(ValidationReason::InvalidState));
+    let (gn_err, gn_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x6E),
+            "get_note",
+            json!({ "ref": view_host_note, "responseFormat": "detailed" }),
+        )
+        .await
+        .err()
+        .expect("get_note hitting InvalidState after view hydration must fail InvalidState");
+    assert!(matches!(
+        gn_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    assert!(
+        gn_egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: personal_space_id.clone(),
+                project: None,
+            })
+            && gn_egress.disclosed_notes.is_empty(),
+        "pg={pg}: get_note error on nested-project note must retain Space-wide folder_scopes and clear disclosed_notes, got {gn_egress:?}"
+    );
+
+    // (m) Colliding `NoteId` regression coverage for `assert_absent_id` confinement and
+    //     direct `create_note` `RevisionConflict` witnessing.
+    let run_actor_id = AgentRunId::from_bytes([0xE2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    use super::egress_settlement::derive_created_note_id;
+    let root_proj_ref = notarium_core::model::FolderRef {
+        space_id: personal_space_id.clone(),
+        folder_id: root_folder_id.clone(),
+    };
+
+    // (m1) Direct `create_note` colliding with an existing active NoteId in root project
+    //      returns `RevisionConflict` WITH `NoteEgressWitness` for the colliding note.
+    let direct_collide_ctx = make_ctx(run_auth.clone(), 0x70);
+    let direct_collide_id = derive_created_note_id(
+        &run_actor_id,
+        &direct_collide_ctx.request_key,
+        &root_proj_ref,
+    );
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x82, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x8A; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: direct_collide_id.clone(),
+                    parent: Some(root_folder_id.clone()),
+                    slug: "direct-collide-existing".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Existing Colliding Note\n\nBody.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (dc_err, dc_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            direct_collide_ctx,
+            "create_note",
+            json!({
+                "project": personal_space_slug,
+                "title": "Direct Collide Attempt",
+                "fileName": "direct-collide-attempt",
+                "body": "# Direct Collide Attempt\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("direct create_note colliding with existing NoteId must fail RevisionConflict");
+    assert!(matches!(
+        dc_err,
+        PortError::Domain(DomainError::RevisionConflict { .. })
+    ));
+    assert!(
+        dc_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && dc_egress.disclosed_notes.is_empty(),
+        "pg={pg}: direct create_note RevisionConflict must emit UserDoc class scope with empty disclosed_notes, got {dc_egress:?}"
+    );
+
+    // (m2) Proposal `create_note` (tainted Personal chat):
+    //      - colliding with a NoteId in another project (`second_proj_id`) must NOT fail
+    //        `RevisionConflict` (no cross-project existence oracle), returning a proposal;
+    //      - colliding with a visible same-project `UserDoc` returns `RevisionConflict`
+    //        WITH `NoteEgressWitness` for that note.
+    let prop_thread =
+        ChatThreadId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x83, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x83, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x8B; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: prop_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Absent Id Oracle Check".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prop_run_id =
+        AgentRunId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x83, 9]);
+    let tainted_auth = human
+        .auth()
+        .for_agent_run(
+            prop_run_id.clone(),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            SpaceContext::new(tainted_auth.clone(), personal.scope().clone(), budget()).unwrap(),
+            notarium_core::ports::ClaimChatRun {
+                thread: prop_thread.clone(),
+                run: prop_run_id.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    tainted_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_EXTERNAL_SPACE);
+    let prop_binding = PersonalToolInvocation {
+        owner: human.clone(),
+        source: personal.scope().clone(),
+        thread: prop_thread,
+        leaf: ThreadEntrySeq::ZERO,
+    };
+
+    let cross_proj_ctx = make_ctx(tainted_auth.clone(), 0x71);
+    let cross_proj_collide_id =
+        derive_created_note_id(&prop_run_id, &cross_proj_ctx.request_key, &root_proj_ref);
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x83, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x8D; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: cross_proj_collide_id.clone(),
+                    parent: Some(second_proj_id.clone()),
+                    slug: "cross-proj-collide".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cross Project Existing\n\nBody.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let cross_prop = local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            cross_proj_ctx,
+            prop_binding.clone(),
+            "create_note",
+            json!({
+                "project": personal_space_slug,
+                "title": "Cross Proj Proposal",
+                "fileName": "cross-proj-proposal",
+                "body": "# Cross Proj Proposal\n",
+            }),
+        )
+        .await
+        .expect(
+            "proposal colliding only with another project's NoteId must not fail RevisionConflict",
+        );
+    assert_eq!(
+        cross_prop.structured_content["outcome"],
+        json!("approvalRequired"),
+        "pg={pg}: cross-project NoteId collision must stay indistinguishable from absent ID"
+    );
+
+    let same_proj_ctx = make_ctx(tainted_auth, 0x72);
+    let same_proj_collide_id =
+        derive_created_note_id(&prop_run_id, &same_proj_ctx.request_key, &root_proj_ref);
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x83, 4,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x8E; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: same_proj_collide_id.clone(),
+                    parent: Some(root_folder_id.clone()),
+                    slug: "same-proj-collide".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Same Project Existing\n\nBody.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (sp_err, sp_egress) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            same_proj_ctx,
+            prop_binding,
+            "create_note",
+            json!({
+                "project": personal_space_slug,
+                "title": "Same Proj Proposal",
+                "fileName": "same-proj-proposal",
+                "body": "# Same Proj Proposal\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("proposal colliding with visible same-project UserDoc must fail RevisionConflict");
+    assert!(matches!(
+        sp_err,
+        PortError::Domain(DomainError::RevisionConflict { .. })
+    ));
+    assert!(
+        sp_egress
+            .class_scopes
+            .iter()
+            .any(|c| c.space_id == personal_space_id && c.class == DocClass::UserDoc)
+            && sp_egress.disclosed_notes.is_empty(),
+        "pg={pg}: proposal assert_absent_id RevisionConflict must emit UserDoc class scope with empty disclosed_notes, got {sp_egress:?}"
+    );
+
     fixture.close().await;
 }

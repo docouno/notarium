@@ -163,14 +163,17 @@ pub struct SearchManifest {
     pub tantivy_commit: u64,
     pub active_index_dir: String,
     pub tokenizer_version: u32,
+    pub folder_dict_len: u32,
     /// Admission checked by the remote seed or by the most recently scheduled
     /// full sweep. A pending sweep restarts from its first page after a crash.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub remote_admission: Option<notarium_core::ids::ContentDigest>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub active_model: Option<ResolvedEmbeddingTarget>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub vector_seq: Option<SpaceSeq>,
     /// Lexical cut immediately before the first edit whose vector deletes were deferred.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub vector_replay_after: Option<VectorReplay>,
     pub embeddings_pending: bool,
 }
@@ -181,12 +184,13 @@ impl SearchManifest {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VectorModel {
     pub profile: ModelProfileId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub remote: Option<RemoteVectorModel>,
     pub dimension: u32,
     pub max_input_tokens: u32,
-    #[serde(default, skip_serializing_if = "crate::embed::Pooling::is_mean")]
     pub pooling: crate::embed::Pooling,
 }
 
@@ -195,6 +199,7 @@ pub struct VectorModel {
 pub struct RemoteVectorModel {
     pub provider: ProviderResourceId,
     pub runtime_epochs: ProviderRuntimeEpochs,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub project: Option<FolderRef>,
 }
 
@@ -244,25 +249,13 @@ impl VectorModel {
     }
 }
 
-/// Older manifests inferred supersession from overlapping note IDs. New
-/// manifests permit one revision to span segments and identify a direct
+/// Manifests permit one revision to span segments and identify a direct
 /// replacement explicitly until its predecessor tombstones are durable.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SegmentRecovery {
-    #[default]
-    Legacy,
     Stable,
-    Retire {
-        note: NoteId,
-        through_segment: u64,
-    },
-}
-
-impl SegmentRecovery {
-    fn is_legacy(&self) -> bool {
-        matches!(self, Self::Legacy)
-    }
+    Retire { note: NoteId, through_segment: u64 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -273,7 +266,6 @@ pub struct EpochManifest {
     pub vector_seq: SpaceSeq,
     pub active_segments: Vec<u64>,
     pub complete_backfill: bool,
-    #[serde(default, skip_serializing_if = "SegmentRecovery::is_legacy")]
     pub(crate) recovery: SegmentRecovery,
 }
 impl EpochManifest {
@@ -795,6 +787,7 @@ mod tests {
             tantivy_commit: 42,
             active_index_dir: index_name(1),
             tokenizer_version: 1,
+            folder_dict_len: 1,
             remote_admission: None,
             active_model: None,
             vector_seq: None,
@@ -866,19 +859,55 @@ mod tests {
     }
 
     #[test]
-    fn legacy_mean_profiles_keep_the_manifest_checksum_and_epoch_identity() {
+    fn vector_model_requires_explicit_pooling_and_separates_epoch_identity() {
         let profile = ModelProfileId::from_bytes([1; 16]);
-        let legacy = format!(
+        let omitted = format!(
             r#"{{"profile":"{profile}","remote":null,"dimension":384,"max_input_tokens":512}}"#
         );
-        let mean: VectorModel = serde_json::from_str(&legacy).unwrap();
-        assert_eq!(serde_json::to_string(&mean).unwrap(), legacy);
+        assert!(serde_json::from_str::<VectorModel>(&omitted).is_err());
+        let canonical = format!(
+            r#"{{"profile":"{profile}","remote":null,"dimension":384,"max_input_tokens":512,"pooling":"Mean"}}"#
+        );
+        let mean: VectorModel = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(serde_json::to_string(&mean).unwrap(), canonical);
         assert_eq!(mean.hash(), crate::vector::model_hash(&profile));
         let cls = VectorModel {
             pooling: crate::embed::Pooling::Cls,
             ..mean.clone()
         };
         assert_ne!(model_epoch_name(&mean), model_epoch_name(&cls));
+
+        // Nested SearchManifest.active_model.backend.Remote must also reject
+        // omitted `project` and unknown fields instead of silently widening to Space-wide.
+        let remote_target = ResolvedEmbeddingTarget {
+            model: profile,
+            dimension: 384,
+            max_input_tokens: 512,
+            backend: crate::ports::EmbeddingBackendTarget::Remote {
+                provider: notarium_core::ids::ProviderResourceId::from_bytes([2; 16]),
+                runtime_epochs: notarium_core::ports::ProviderRuntimeEpochs {
+                    resource: std::num::NonZeroU64::new(1).unwrap(),
+                    credential: None,
+                },
+                project: None,
+            },
+        };
+        let mut target_val = serde_json::to_value(&remote_target).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ResolvedEmbeddingTarget>(target_val.clone()).unwrap(),
+            remote_target
+        );
+        target_val["backend"]["Remote"]
+            .as_object_mut()
+            .unwrap()
+            .remove("project");
+        assert!(serde_json::from_value::<ResolvedEmbeddingTarget>(target_val).is_err());
+        let mut unknown_val = serde_json::to_value(&remote_target).unwrap();
+        unknown_val["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ResolvedEmbeddingTarget>(unknown_val).is_err());
+        let mut nested_unknown_val = serde_json::to_value(&remote_target).unwrap();
+        nested_unknown_val["backend"]["Remote"]["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ResolvedEmbeddingTarget>(nested_unknown_val).is_err());
     }
 
     #[test]
@@ -939,6 +968,7 @@ mod tests {
             tantivy_commit: 0,
             active_index_dir: index_name(1),
             tokenizer_version: 1,
+            folder_dict_len: 0,
             remote_admission: None,
             active_model: None,
             vector_seq: None,

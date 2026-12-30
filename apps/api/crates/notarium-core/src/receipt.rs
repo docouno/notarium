@@ -39,6 +39,7 @@ impl From<MutationReceiptToken> for (HistoryScope, SpaceSeq) {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeCursor {
     pub scope: HistoryScope,
     pub after: SpaceSeq,

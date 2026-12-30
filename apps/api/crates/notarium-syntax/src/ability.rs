@@ -1,18 +1,112 @@
-//! Frontmatter parsing and rendering for `.abilities/*.md` ability notes.
+//! Project handles, reserved folder names and Markdown ability notes.
+use crate::unicode::{lookup_key, validate_segment_characters, validate_segment_length};
 use notarium_core::{
     DomainError, DomainResult,
     classes::AbilityKind,
     error::ValidationReason,
     ids::{NoteId, SpaceId},
-    ports::{AbilityIdentity, AbilitySkillLink, MAX_ATTACHED_SKILLS},
+    ports::{
+        AbilityIdentity, AbilitySkillLink, MAX_ATTACHED_SKILLS, MAX_PROJECT_DISPLAY_NAME_BYTES,
+    },
     value::YamlValue,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ABILITIES_FOLDER_SLUG: &str = ".abilities";
+pub const PROJECT_ABILITIES_FOLDER_SLUG: &str = ".project-abilities";
+pub const NOTARIUM_FOLDER_SLUG: &str = ".notarium";
+pub const FOLDER_COVER_SLUG: &str = "index";
 pub const MAX_ABILITY_NAME_BYTES: usize = 128;
 const MAX_ABILITY_NAME_PREFOLD_BYTES: usize = MAX_ABILITY_NAME_BYTES * 4;
 pub const MAX_ABILITY_DESCRIPTION_BYTES: usize = 512;
+
+/// Returns `true` when `raw` normalizes to the reserved folder-cover stem (`index`).
+pub fn is_folder_cover_slug(raw: &str) -> bool {
+    lookup_key(raw) == FOLDER_COVER_SLUG
+}
+
+/// A Space and its root project have distinct ability directories.
+pub const fn project_abilities_folder_slug(is_root: bool) -> &'static str {
+    if is_root {
+        PROJECT_ABILITIES_FOLDER_SLUG
+    } else {
+        ABILITIES_FOLDER_SLUG
+    }
+}
+
+/// Folded name only. The parent determines which service owns the folder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FolderName {
+    #[default]
+    Ordinary,
+    Abilities,
+    ProjectAbilities,
+    Notarium,
+}
+
+impl FolderName {
+    pub fn classify(slug_fold: &str) -> Self {
+        match slug_fold {
+            ABILITIES_FOLDER_SLUG => Self::Abilities,
+            PROJECT_ABILITIES_FOLDER_SLUG => Self::ProjectAbilities,
+            NOTARIUM_FOLDER_SLUG => Self::Notarium,
+            _ => Self::Ordinary,
+        }
+    }
+}
+
+/// Reserved names cannot be used for a project or a project handle.
+pub fn is_reserved_folder(slug_fold: &str) -> bool {
+    FolderName::classify(slug_fold) != FolderName::Ordinary
+}
+
+/// Classify one folder in a Space-relative path for import and publication.
+pub fn is_reserved_path_component(slug_fold: &str, root_child: bool) -> bool {
+    match FolderName::classify(slug_fold) {
+        FolderName::Abilities => true,
+        FolderName::ProjectAbilities | FolderName::Notarium => root_child,
+        FolderName::Ordinary => false,
+    }
+}
+
+/// Validate a logical project segment and return its Space-wide lookup key.
+/// Device names such as `con` are valid in this namespace.
+pub fn project_slug_key(raw: &str) -> DomainResult<String> {
+    validate_segment_length(raw)?;
+    validate_segment_characters(raw)?;
+    let key = lookup_key(raw);
+    // A rename records this key as an independently validated alias.
+    validate_segment_length(&key)?;
+    if is_reserved_folder(&key) {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(key)
+}
+
+/// A public name is independent of the project's logical and physical slugs.
+pub fn validate_project_display_name(raw: &str) -> DomainResult<()> {
+    validate_display_name(raw, MAX_PROJECT_DISPLAY_NAME_BYTES)
+}
+
+/// Root names must also fit the archive's short inline column budget.
+pub fn validate_root_project_display_name(raw: &str) -> DomainResult<()> {
+    validate_display_name(raw, 256)
+}
+
+fn validate_display_name(raw: &str, max_bytes: usize) -> DomainResult<()> {
+    if raw.len() > max_bytes {
+        return Err(DomainError::validation(ValidationReason::InvalidRange));
+    }
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedAbilityFrontmatter {
@@ -32,7 +126,7 @@ pub fn normalize_ability_name(raw: &str) -> DomainResult<String> {
     {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
-    let lowered = crate::unicode::lookup_key(trimmed);
+    let lowered = lookup_key(trimmed);
     if lowered.len() > MAX_ABILITY_NAME_BYTES || lowered == "." || lowered == ".." {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
@@ -62,7 +156,7 @@ pub fn parse_skill_link(raw: &str) -> DomainResult<AbilitySkillLink> {
             note_id: NoteId::parse(note)?,
         });
     }
-    if let Ok(note_id) = NoteId::parse_v1(trimmed) {
+    if let Ok(note_id) = NoteId::parse(trimmed) {
         return Ok(AbilitySkillLink::Note {
             space_id: None,
             note_id,
@@ -217,6 +311,62 @@ mod tests {
     use notarium_core::model::NoteRef;
 
     #[test]
+    fn project_handles_and_physical_filenames_have_distinct_reservations() {
+        use crate::unicode::PortableFilename;
+
+        for handle in ["con", "CON.md", "LPT1", "aux.data"] {
+            project_slug_key(handle).unwrap();
+            assert!(PortableFilename::parse(handle).is_err());
+        }
+        for invalid in [
+            "", ".", "..", "a/", "a\\b", "s:name", "end.", "end ", "a|b", "a<b", "a>b", "a?b",
+            "a*b", "a\"b", "a\0b", "a\u{85}b",
+        ] {
+            assert!(project_slug_key(invalid).is_err(), "{invalid:?}");
+            assert!(PortableFilename::parse(invalid).is_err(), "{invalid:?}");
+        }
+        assert_eq!(project_slug_key("Straße").unwrap(), "strasse");
+        project_slug_key(&"a".repeat(255)).unwrap();
+        assert!(project_slug_key(&"a".repeat(256)).is_err());
+        // Case folding expands each character from two bytes to three.
+        project_slug_key(&"\u{0130}".repeat(85)).unwrap();
+        assert!(project_slug_key(&"\u{0130}".repeat(86)).is_err());
+        validate_root_project_display_name(&"🗂".repeat(64)).unwrap();
+        assert!(validate_root_project_display_name(&"🗂".repeat(65)).is_err());
+        for invalid in ["", "  ", "\n", "a\tb"] {
+            assert!(validate_root_project_display_name(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn service_paths_use_folded_names_and_distinguish_the_space_root() {
+        assert_eq!(project_abilities_folder_slug(true), ".project-abilities");
+        assert_eq!(project_abilities_folder_slug(false), ".abilities");
+        for (raw, expected, reserved_at_root, reserved_in_subfolder) in [
+            (".ABILITIEſ", FolderName::Abilities, true, true),
+            (
+                ".Project-Abilities",
+                FolderName::ProjectAbilities,
+                true,
+                false,
+            ),
+            (".NOTARIUM", FolderName::Notarium, true, false),
+            ("Team", FolderName::Ordinary, false, false),
+            (".abilities-backup", FolderName::Ordinary, false, false),
+        ] {
+            let key = lookup_key(raw);
+            assert_eq!(FolderName::classify(&key), expected);
+            assert_eq!(is_reserved_path_component(&key, true), reserved_at_root);
+            assert_eq!(
+                is_reserved_path_component(&key, false),
+                reserved_in_subfolder
+            );
+            assert_eq!(is_reserved_folder(&key), reserved_at_root);
+            assert_eq!(project_slug_key(raw).is_err(), reserved_at_root);
+        }
+    }
+
+    #[test]
     fn roundtrips_role_with_system_and_note_skills() {
         let sp = SpaceId::from_bytes([1; 16]);
         let nt = NoteId::from_bytes([2; 16]);
@@ -293,16 +443,19 @@ mod tests {
                 note_id: v1_note,
             }
         );
-        // Legacy note IDs remain unambiguously addressable via `note:<space>:<note>`.
+        // Cross-Space note links require native v1 IDs and reject legacy spellings.
         let sp = SpaceId::from_bytes([9; 16]);
-        let legacy = format!("note:{}:architecture", sp.as_str());
+        let scoped_note = NoteId::from_bytes([10; 16]);
+        let scoped = format!("note:{}:{}", sp.as_str(), scoped_note.as_str());
         assert_eq!(
-            parse_skill_link(&legacy).unwrap(),
+            parse_skill_link(&scoped).unwrap(),
             AbilitySkillLink::Note {
-                space_id: Some(sp),
-                note_id: NoteId::parse("architecture").unwrap(),
+                space_id: Some(sp.clone()),
+                note_id: scoped_note,
             }
         );
+        let legacy = format!("note:{}:architecture", sp.as_str());
+        assert!(parse_skill_link(&legacy).is_err());
     }
 
     #[test]

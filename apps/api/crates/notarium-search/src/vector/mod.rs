@@ -83,6 +83,7 @@ pub enum VectorError {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChunkMetadata {
     pub note: NoteId,
     pub key: ContentDigest,
@@ -130,6 +131,7 @@ impl ChunkMetadata {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VectorChunk {
     pub metadata: ChunkMetadata,
     pub vector: QuantizedVector,

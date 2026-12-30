@@ -2,18 +2,34 @@ use super::*;
 use crate::{store::ControlStore, test_support::*};
 use std::sync::Arc;
 
+fn test_scope_id() -> String {
+    json(&notarium_core::model::HistoryScope {
+        space_id: SpaceId::from_bytes([1; 16]),
+        incarnation: HistoryIncarnation::from_bytes([1; 16]),
+    })
+    .unwrap()
+}
+
 fn row(id: u8, tokens: i64) -> ProviderCallLogRow {
     ProviderCallLogRow {
         call_id: RequestId::from_bytes([id; 16]).to_string(),
         owner_id: PrincipalId::from_bytes([id; 16]).to_string(),
         principal: PrincipalId::from_bytes([id; 16]).to_string(),
         run_id: None,
-        scope_id: "scope".into(),
+        scope_id: test_scope_id(),
         intent_key: CommandKey::from_bytes([id; 16]).to_string(),
         request_hash: vec![id; 32],
         resource_id: ProviderResourceId::from_bytes([1; 16]).to_string(),
         credential_id: Some(CredentialId::from_bytes([1; 16]).to_string()),
-        policy_epochs: "{}".into(),
+        policy_epochs: json(&(
+            2_u8,
+            1_i64,
+            1_i64,
+            Some((CredentialId::from_bytes([1; 16]), 1_i64, 1_i64)),
+            std::collections::BTreeSet::<notarium_core::classes::DocClass>::new(),
+            Option::<notarium_core::model::FolderRef>::None,
+        ))
+        .unwrap(),
         participating_spaces: json(&vec![SpaceId::from_bytes([1; 16])]).unwrap(),
         model_id: Some(ModelProfileId::from_bytes([1; 16]).to_string()),
         reserved_tokens: tokens,
@@ -119,7 +135,7 @@ async fn accounting(pg: bool) {
         existing(
             tx.inner_mut(),
             &PrincipalId::from_bytes([1; 16]).to_string(),
-            "scope",
+            &test_scope_id(),
             &CommandKey::from_bytes([1; 16]),
             &[2; 32]
         )
@@ -294,6 +310,30 @@ async fn accounting(pg: bool) {
         admit(&fixture.store, 62, 1, future + 3).await,
         Err(PortError::Domain(DomainError::RateLimited { .. }))
     ));
+    // A backward host clock step between reserve and settle must clamp
+    // `settled_at >= created_at` so backup/fsck/restore validation succeeds.
+    let clock_window = window(future).unwrap().1 + 60_000;
+    let created_at = clock_window + 10_000;
+    admit(&fixture.store, 63, 10, created_at).await.unwrap();
+    finish(
+        &fixture.store,
+        63,
+        exact(5, 5),
+        ProviderOutcome::Completed,
+        clock_window + 5_000,
+    )
+    .await;
+    let mut tx = fixture
+        .store
+        .write(OperationBudget::new(budget()))
+        .await
+        .unwrap();
+    let clamped = call(tx.inner_mut(), &RequestId::from_bytes([63; 16]))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(clamped.settled_at, Some(created_at));
+    validate_stored_call_log(&clamped).expect("clamped backward-clock row must validate cleanly");
     fixture.close().await;
 }
 #[tokio::test]

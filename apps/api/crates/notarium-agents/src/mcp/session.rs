@@ -4,27 +4,29 @@ mod address;
 use super::{EgressTarget, ToolCallContext, ToolName, ability_tools, corpus, decode, invalid};
 use address::visible_projects;
 pub(super) use address::{
-    admit_in_app_address, project_for_folder, project_handle, readable_space, readable_spaces,
-    resolve_project, resolve_project_for_direct_write, resolve_space, resolve_space_for_project,
-    resolve_space_raw, space, space_by_slug,
+    DirectWriteKind, admit_in_app_address, project_for_folder, project_for_folder_in,
+    project_handle, readable_space, readable_spaces, resolve_project,
+    resolve_project_for_direct_write, resolve_project_in, resolve_space,
+    resolve_space_for_direct_write, space, space_by_slug, space_history_by_slug,
 };
 
 use notarium_core::{
     DomainError,
     auth::{PrincipalKind, SpaceKind, SpaceRole},
-    classes::{ClassEgressFence, DocClass, ProviderCurrentContent},
+    classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
     ids::{ControlRevision, EpisodeId},
     model::{FolderRef, NoteRef},
     ports::{
-        AbilityRef, AccountMutation, AgentEpisode, BearerScope, CatalogDisclosure,
-        ControlPageRequest, EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult,
-        ExpectedEpisodeProject, GetNote, MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot,
-        NoteSnapshot, PageLimit, ProviderErrorCode, SpaceContext, StartEpisode,
+        AccountMutation, AgentEpisode, BearerScope, CatalogDisclosure, ControlPageRequest,
+        EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult, ExpectedEpisodeProject, GetNote,
+        MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot, NoteSnapshot, PageLimit,
+        ProjectBootstrapSnapshot, ProviderErrorCode, SpaceContext, StartEpisode,
+        format_project_handle,
     },
-    receipt::CausalBasis,
+    receipt::{AwaitWatermarks, CausalBasis},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
@@ -60,17 +62,7 @@ struct SessionLocator {
     name: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StartPlan {
-    expected: ControlRevision,
-    requested: EpisodeId,
-    project: Option<FolderRef>,
-    #[serde(default)]
-    role: Option<AbilityRef>,
-    #[serde(default)]
-    expected_project_hint: ExpectedEpisodeProject,
-}
+use notarium_core::ports::mcp_journal::StartEpisodePlan as StartPlan;
 
 pub(super) async fn handle(
     call: &mut ToolCallContext<'_>,
@@ -94,6 +86,57 @@ pub(super) async fn handle(
         ToolName::StartSession => Box::pin(start(call, decode(args)?)).await,
         _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
+}
+
+pub(super) async fn default_space_and_project_pin(
+    call: &ToolCallContext<'_>,
+) -> Result<
+    Option<(
+        notarium_core::ids::SpaceId,
+        Option<notarium_core::ids::FolderId>,
+    )>,
+    PortError,
+> {
+    let default_space = if let Some(pin) = call.auth.pinned_write_space() {
+        Some(pin.clone())
+    } else if !matches!(call.target, EgressTarget::ExternalMcp)
+        || call.auth.chat_audience() == Some(notarium_core::auth::ChatAudience::Shared)
+        || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+    {
+        None
+    } else if let Some(personal) = call
+        .registry
+        .control
+        .whoami(call.account())
+        .await?
+        .personal_space
+        .filter(|id| {
+            call.auth
+                .spaces()
+                .get(id)
+                .is_some_and(|grant| grant.project_root.is_none())
+        })
+    {
+        Some(personal)
+    } else {
+        let mut non_instance = call
+            .auth
+            .spaces()
+            .iter()
+            .filter(|(id, _)| !call.auth.is_instance_space(id));
+        match (non_instance.next(), non_instance.next()) {
+            (Some((only, grant)), None) if grant.project_root.is_some() => Some(only.clone()),
+            _ => None,
+        }
+    };
+    Ok(default_space.map(|space_id| {
+        let project_root = call
+            .auth
+            .spaces()
+            .get(&space_id)
+            .and_then(|g| g.project_root.clone());
+        (space_id, project_root)
+    }))
 }
 
 pub(super) async fn ensure_space_wide_episode_admitted(
@@ -166,19 +209,24 @@ pub(super) async fn witness_unavailable_episode_project(
     {
         return Ok(());
     }
+    call.invalidate_provider_selection(space_id);
     let scope = match space(call, space_id).await {
         Ok(scope) => scope,
-        Err(err) if corpus::hidden(&err) => return Ok(()),
+        Err(err) if corpus::hidden(&err) || super::is_history_incarnation_mismatch(&err) => {
+            return Ok(());
+        }
         Err(err) => return Err(err),
     };
     let selection = match call.provider_selection(&scope).await {
         Ok(Some(sel)) => sel,
         Ok(None) => return Ok(()),
-        Err(err) if corpus::hidden(&err) => return Ok(()),
+        Err(err) if corpus::hidden(&err) || super::is_history_incarnation_mismatch(&err) => {
+            return Ok(());
+        }
         Err(err) => return Err(err),
     };
-    let project_pinned_grant = call
-        .auth
+    let project_pinned_grant = scope
+        .auth()
         .spaces()
         .get(space_id)
         .is_none_or(|grant| grant.project_root.is_some());
@@ -189,7 +237,7 @@ pub(super) async fn witness_unavailable_episode_project(
                 .policy
                 .allowed_classes
                 .contains(&notarium_core::classes::DocClass::Skill)
-            || call.auth.spaces().get(space_id).is_none_or(|grant| {
+            || scope.auth().spaces().get(space_id).is_none_or(|grant| {
                 !grant
                     .read_classes
                     .contains(&notarium_core::classes::DocClass::Skill)
@@ -198,9 +246,13 @@ pub(super) async fn witness_unavailable_episode_project(
         return Ok(());
     }
     if selection.project_only.is_none() && !project_pinned_grant {
-        call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Projects)?;
+        call.record_space_metadata(space_id)?;
         if require_skill_consent {
-            call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Skill)?;
+            call.record_class_scope(notarium_core::ports::ClassEgressScope {
+                space_id: space_id.clone(),
+                project: None,
+                class: DocClass::Skill,
+            })?;
         }
     }
     Ok(())
@@ -248,9 +300,7 @@ pub(super) async fn selected_project_for_direct_write(
     project: Option<&str>,
     episode: Option<&EpisodeId>,
 ) -> Result<Option<FolderRef>, PortError> {
-    let Some(pin) = call.auth.pinned_write_space() else {
-        return selected_project(call, project, episode).await;
-    };
+    let pin = call.auth.pinned_write_space();
     let loaded = match episode {
         Some(id) => Some(
             call.registry
@@ -270,15 +320,24 @@ pub(super) async fn selected_project_for_direct_write(
         return Err(DomainError::ResourceNotFound.into());
     }
     let target = match project {
-        Some(handle) => Some(resolve_project_for_direct_write(call, handle).await?.folder),
+        Some(handle) => {
+            let (_, project) =
+                resolve_project_for_direct_write(call, handle, DirectWriteKind::FolderMutation)
+                    .await?;
+            Some(project.folder)
+        }
         None => match loaded
             .as_ref()
             .and_then(|value| value.project_hint.as_ref())
         {
             Some(folder) => {
-                if &folder.space_id != pin {
+                if pin.is_some_and(|id| id != &folder.space_id) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                space(call, &folder.space_id)
+                    .await?
+                    .auth()
+                    .folder_mutation_class(&folder.space_id)?;
                 Some(project_for_folder(call, folder).await?.folder)
             }
             None => None,
@@ -290,30 +349,12 @@ pub(super) async fn selected_project_for_direct_write(
         } => target.or_else(|| primary_project.clone()),
         EgressTarget::ExternalMcp => target,
     };
-    if target
-        .as_ref()
-        .is_some_and(|folder| &folder.space_id != pin)
+    if let (Some(pin), Some(folder)) = (pin, &target)
+        && &folder.space_id != pin
     {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(target)
-}
-
-pub(super) async fn selected_project(
-    call: &ToolCallContext<'_>,
-    project: Option<&str>,
-    episode: Option<&EpisodeId>,
-) -> Result<Option<FolderRef>, PortError> {
-    let loaded = match episode {
-        Some(id) => Some(
-            call.registry
-                .control
-                .get_episode(call.account(), id.clone())
-                .await?,
-        ),
-        None => None,
-    };
-    selected_project_for_episode(call, project, loaded.as_ref()).await
 }
 
 async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
@@ -329,76 +370,59 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let mut spaces = Vec::new();
     let mut pending_taints = Vec::new();
-    let mut failed_foreign: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
-        None;
-    let err_checkpoint = call.egress_checkpoint();
-    let collected: Result<(), PortError> = async {
-        for card in readable_spaces(call).await?.into_values() {
-            let space = card.space;
-            let slug = if external {
-                card.slug
+    for card in readable_spaces(call).await?.into_values() {
+        let space = card.space;
+        let slug = if external {
+            card.slug
+        } else {
+            let Some(narrowed) = call.try_narrowed_space(card.history).await? else {
+                continue;
+            };
+            let ctx = narrowed.scope;
+            let project_root = narrowed
+                .project_only
+                .as_ref()
+                .map(|p| p.folder_id.clone())
+                .or_else(|| {
+                    ctx.auth()
+                        .spaces()
+                        .get(&space.id)
+                        .and_then(|grant| grant.project_root.clone())
+                });
+            let source = match project_root.as_ref() {
+                Some(folder_id) => CatalogDisclosure::Folder(FolderRef {
+                    space_id: space.id.clone(),
+                    folder_id: folder_id.clone(),
+                }),
+                None => CatalogDisclosure::Space(ctx.scope().clone()),
+            };
+            let Some((proof, taint)) = project_metadata(call, ctx, source).await? else {
+                continue;
+            };
+            pending_taints.push(taint);
+            let slug_field = if project_root.is_some() {
+                "spaceSlug"
             } else {
-                let ctx = call.space(card.history)?;
-                let project_root = call
-                    .auth
-                    .spaces()
-                    .get(&space.id)
-                    .and_then(|grant| grant.project_root.clone());
-                let source = match project_root.as_ref() {
-                    Some(folder_id) => CatalogDisclosure::Folder(FolderRef {
-                        space_id: space.id.clone(),
-                        folder_id: folder_id.clone(),
-                    }),
-                    None => CatalogDisclosure::Space(ctx.scope().clone()),
-                };
-                let Some((proof, taint)) =
-                    project_metadata(call, ctx, source, true, &mut failed_foreign).await?
-                else {
-                    continue;
-                };
-                if let Some(taint) = taint {
-                    pending_taints.push(taint);
-                }
-                let slug_field = if project_root.is_some() {
-                    "spaceSlug"
-                } else {
-                    "slug"
-                };
-                required_text(&proof, slug_field)?.to_owned()
+                "slug"
             };
-            let space_kind = match space.kind {
-                SpaceKind::Personal => "personal",
-                SpaceKind::Shared => "shared",
-                SpaceKind::Instance => "instance",
-            };
-            let role = match card.role {
-                SpaceRole::Owner => "owner",
-                SpaceRole::Editor => "editor",
-                SpaceRole::Viewer => "viewer",
-            };
-            spaces.push(json!({
-                "spaceId": space.id,
-                "slug": slug,
-                "kind": space_kind,
-                "role": role,
-            }));
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(error) = collected {
-        call.rollback_egress(err_checkpoint);
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            commit_pending_taints_on_error(
-                call,
-                pending_taints,
-                super::ForeignSpaceWitnessKind::Metadata,
-            )?;
-            if let Some((space_id, kind)) = failed_foreign {
-                call.witness_foreign_space_error(&space_id, kind)?;
-            }
-        }
-        return Err(error);
+            required_text(&proof, slug_field)?.to_owned()
+        };
+        let space_kind = match space.kind {
+            SpaceKind::Personal => "personal",
+            SpaceKind::Shared => "shared",
+            SpaceKind::Instance => "instance",
+        };
+        let role = match card.role {
+            SpaceRole::Owner => "owner",
+            SpaceRole::Editor => "editor",
+            SpaceRole::Viewer => "viewer",
+        };
+        spaces.push(json!({
+            "spaceId": space.id,
+            "slug": slug,
+            "kind": space_kind,
+            "role": role,
+        }));
     }
     for taint in pending_taints {
         taint.commit()?;
@@ -450,6 +474,46 @@ fn space_projects_budget_spans_spaces_and_counts_json_separators() {
     assert_eq!(remaining, 0);
 }
 
+pub(super) fn disclosed_project_handle(
+    space_slug: &str,
+    value: &Value,
+) -> Result<String, PortError> {
+    let is_root = value["isRoot"]
+        .as_bool()
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    Ok(format_project_handle(
+        space_slug,
+        required_text(value, "projectSlug")?,
+        is_root,
+    ))
+}
+
+fn push_disclosed_project(
+    items: &mut Vec<(String, Value)>,
+    remaining: &mut usize,
+    space_id: &notarium_core::ids::SpaceId,
+    folder_id: &str,
+    space_slug: &str,
+    value: &Value,
+) -> Result<(), PortError> {
+    // A pin permits direct access to an archive, but the normal list hides it.
+    if value["projectArchived"]
+        .as_bool()
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?
+    {
+        return Ok(());
+    }
+    let handle = disclosed_project_handle(space_slug, value)?;
+    let item = json!({
+        "projectId": folder_id,
+        "spaceId": space_id,
+        "handle": handle,
+        "slug": required_text(value, "projectSlug")?,
+        "name": required_text(value, "name")?,
+    });
+    push_project(items, remaining, handle, item)
+}
+
 async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     const MAX_PROJECTS: usize = 4096;
     let spaces = readable_spaces(call).await?;
@@ -460,151 +524,120 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     notarium_core::document::charge_metadata(&mut remaining, output.to_string().len())?;
     let mut items = Vec::new();
     let mut pending_taints = Vec::new();
-    let mut failed_foreign: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
-        None;
-    let err_checkpoint = call.egress_checkpoint();
-    let collected: Result<(), PortError> = async {
-        match call.target.clone() {
-            EgressTarget::ExternalMcp => {
-                for card in visible_projects(call).await? {
-                    let Some(space) = spaces.get(&card.folder.space_id) else {
-                        continue;
-                    };
-                    let handle = format!("{}/{}", space.slug, card.project_slug);
-                    let item = json!({
-                        "projectId": card.folder.folder_id,
-                        "spaceId": card.folder.space_id,
-                        "handle": handle,
-                        "slug": card.project_slug,
-                        "name": card.name,
-                    });
-                    push_project(&mut items, &mut remaining, handle, item)?;
-                }
+    match call.target.clone() {
+        EgressTarget::ExternalMcp => {
+            for card in visible_projects(call).await? {
+                let Some(space) = spaces.get(&card.folder.space_id) else {
+                    continue;
+                };
+                let handle = card.handle(&space.slug);
+                let item = json!({
+                    "projectId": card.folder.folder_id,
+                    "spaceId": card.folder.space_id,
+                    "handle": handle,
+                    "slug": card.project_slug,
+                    "name": card.name,
+                });
+                push_project(&mut items, &mut remaining, handle, item)?;
             }
-            EgressTarget::InAppProvider { .. } => {
-                let mut total_consented = 0usize;
-                for space in spaces.values() {
-                    if space.space.kind == SpaceKind::Instance {
+        }
+        EgressTarget::InAppProvider { .. } => {
+            let mut total_consented = 0usize;
+            for space in spaces.values() {
+                if space.space.kind == SpaceKind::Instance {
+                    continue;
+                }
+                let Some(narrowed) = call.try_narrowed_space(space.history.clone()).await? else {
+                    continue;
+                };
+                let scope = narrowed.scope;
+                let project_root = narrowed
+                    .project_only
+                    .as_ref()
+                    .map(|p| p.folder_id.clone())
+                    .or_else(|| {
+                        scope
+                            .auth()
+                            .spaces()
+                            .get(&space.space.id)
+                            .and_then(|grant| grant.project_root.clone())
+                    });
+                if let Some(folder_id) = project_root {
+                    let folder = FolderRef {
+                        space_id: space.space.id.clone(),
+                        folder_id,
+                    };
+                    total_consented = total_consented.saturating_add(1);
+                    if total_consented > MAX_PROJECTS {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
+                    let existing = call
+                        .registry
+                        .catalog
+                        .existing_projects(call.account(), vec![folder.clone()])
+                        .await?;
+                    if existing.is_empty() {
                         continue;
                     }
-                    let scope = call.space(space.history.clone())?;
-                    let project_root = call
-                        .auth
-                        .spaces()
-                        .get(&space.space.id)
-                        .and_then(|grant| grant.project_root.clone());
-                    if let Some(folder_id) = project_root {
-                        let folder = FolderRef {
-                            space_id: space.space.id.clone(),
-                            folder_id,
-                        };
-                        total_consented = total_consented.saturating_add(1);
-                        if total_consented > MAX_PROJECTS {
-                            return Err(invalid(ValidationReason::BudgetExceeded));
-                        }
-                        let existing = call
-                            .registry
-                            .catalog
-                            .existing_projects(call.account(), vec![folder.clone()])
-                            .await?;
-                        if existing.is_empty() {
-                            continue;
-                        }
-                        if let Some((value, taint)) = project_metadata(
+                    if let Some((value, taint)) =
+                        project_metadata(call, scope, CatalogDisclosure::Folder(folder.clone()))
+                            .await?
+                    {
+                        pending_taints.push(taint);
+                        push_disclosed_project(
+                            &mut items,
+                            &mut remaining,
+                            &space.space.id,
+                            folder.folder_id.as_str(),
+                            required_text(&value, "spaceSlug")?,
+                            &value,
+                        )?;
+                    }
+                    continue;
+                }
+                let space_wide_proof = match call.provider_selection(&scope).await {
+                    Ok(Some(sel)) if sel.project_only.is_none() => {
+                        project_metadata(
                             call,
                             scope,
-                            CatalogDisclosure::Folder(folder.clone()),
-                            true,
-                            &mut failed_foreign,
+                            CatalogDisclosure::SpaceProjects(space.history.clone()),
                         )
                         .await?
-                        {
-                            if let Some(taint) = taint {
-                                pending_taints.push(taint);
-                            }
-                            let space_slug = required_text(&value, "spaceSlug")?.to_owned();
-                            let slug = required_text(&value, "projectSlug")?.to_owned();
-                            let name = required_text(&value, "name")?.to_owned();
-                            let handle = format!("{space_slug}/{slug}");
-                            let item = json!({
-                                "projectId": folder.folder_id,
-                                "spaceId": folder.space_id,
-                                "handle": handle,
-                                "slug": slug,
-                                "name": name,
-                            });
-                            push_project(&mut items, &mut remaining, handle, item)?;
-                        }
-                        continue;
                     }
-                    let space_wide_proof = match call.provider_selection(&scope).await {
-                        Ok(Some(sel)) if sel.project_only.is_none() => {
-                            project_metadata(
-                                call,
-                                scope,
-                                CatalogDisclosure::SpaceProjects(space.history.clone()),
-                                true,
-                                &mut failed_foreign,
-                            )
-                            .await?
-                        }
-                        Ok(_) => None,
-                        Err(PortError::Domain(DomainError::Provider {
-                            error: ProviderErrorCode::Unavailable,
-                        })) => None,
-                        Err(error) if corpus::hidden(&error) => None,
-                        Err(error) => return Err(error),
-                    };
-                    if let Some((proof, taint)) = space_wide_proof {
-                        if let Some(taint) = taint {
-                            pending_taints.push(taint);
-                        }
-                        let space_slug = required_text(&proof, "slug")?.to_owned();
-                        let entries = proof["projects"]
-                            .as_array()
-                            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                        total_consented = total_consented.saturating_add(entries.len());
-                        if total_consented > MAX_PROJECTS {
-                            return Err(invalid(ValidationReason::BudgetExceeded));
-                        }
-                        for entry in entries {
-                            let folder_id = required_text(entry, "folderId")?;
-                            let slug = required_text(entry, "projectSlug")?;
-                            let name = required_text(entry, "name")?;
-                            let handle = format!("{space_slug}/{slug}");
-                            let item = json!({
-                                "projectId": folder_id,
-                                "spaceId": space.space.id,
-                                "handle": handle,
-                                "slug": slug,
-                                "name": name,
-                            });
-                            push_project(&mut items, &mut remaining, handle, item)?;
-                        }
+                    Ok(_) => None,
+                    Err(PortError::Domain(DomainError::Provider {
+                        error: ProviderErrorCode::Unavailable,
+                    })) => None,
+                    Err(error) if corpus::hidden(&error) => None,
+                    Err(error) => return Err(error),
+                };
+                if let Some((proof, taint)) = space_wide_proof {
+                    pending_taints.push(taint);
+                    let space_slug = required_text(&proof, "slug")?;
+                    let entries = proof["projects"]
+                        .as_array()
+                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                    total_consented = total_consented.saturating_add(entries.len());
+                    if total_consented > MAX_PROJECTS {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
+                    for entry in entries {
+                        push_disclosed_project(
+                            &mut items,
+                            &mut remaining,
+                            &space.space.id,
+                            required_text(entry, "folderId")?,
+                            space_slug,
+                            entry,
+                        )?;
                     }
                 }
             }
         }
-        items.sort_by(|left, right| left.0.cmp(&right.0));
-        if items.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        Ok(())
     }
-    .await;
-    if let Err(error) = collected {
-        call.rollback_egress(err_checkpoint);
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            commit_pending_taints_on_error(
-                call,
-                pending_taints,
-                super::ForeignSpaceWitnessKind::Projects,
-            )?;
-            if let Some((space_id, kind)) = failed_foreign {
-                call.witness_foreign_space_error(&space_id, kind)?;
-            }
-        }
-        return Err(error);
+    items.sort_by(|left, right| left.0.cmp(&right.0));
+    if items.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(invalid(ValidationReason::InvalidState));
     }
     for taint in pending_taints {
         taint.commit()?;
@@ -630,41 +663,11 @@ impl PendingMetadataTaint {
     }
 }
 
-fn commit_pending_taints_on_error(
-    call: &ToolCallContext<'_>,
-    pending: Vec<PendingMetadataTaint>,
-    kind: super::ForeignSpaceWitnessKind,
-) -> Result<(), PortError> {
-    let pinned = call.auth.pinned_write_space();
-    for taint in pending {
-        let space_id = taint.scope.scope().space_id.clone();
-        let non_primary = pinned.is_some_and(|space| space != &space_id);
-        let _ = taint.commit();
-        if non_primary {
-            call.witness_foreign_space_error(&space_id, kind)?;
-        }
-    }
-    Ok(())
-}
-
 async fn project_metadata(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
     source: CatalogDisclosure,
-    record_origin: bool,
-    failed_foreign: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
-) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
-    let witness_kind = match &source {
-        CatalogDisclosure::SpaceProjects(_) => super::ForeignSpaceWitnessKind::Projects,
-        CatalogDisclosure::Space(_) | CatalogDisclosure::Folder(_) => {
-            super::ForeignSpaceWitnessKind::Metadata
-        }
-    };
-    let auth = call.account();
-    let foreign_space = auth
-        .auth()
-        .pinned_write_space()
-        .is_some_and(|space| space != &scope.scope().space_id);
+) -> Result<Option<(Value, PendingMetadataTaint)>, PortError> {
     let selection = match call.provider_selection(&scope).await {
         Ok(value) => value,
         Err(PortError::Domain(DomainError::Provider {
@@ -675,51 +678,59 @@ async fn project_metadata(
         Err(error) if corpus::hidden(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
+    let err_folder_scope = selection.as_ref().map(|sel| match &source {
+        CatalogDisclosure::Space(history) | CatalogDisclosure::SpaceProjects(history) => {
+            notarium_core::ports::FolderEgressScope {
+                space_id: history.space_id.clone(),
+                project: None,
+            }
+        }
+        CatalogDisclosure::Folder(folder) => notarium_core::ports::FolderEgressScope {
+            space_id: folder.space_id.clone(),
+            project: sel
+                .project_only
+                .as_ref()
+                .map(|p| p.folder_id.clone())
+                .or_else(|| {
+                    scope
+                        .auth()
+                        .spaces()
+                        .get(&folder.space_id)
+                        .and_then(|g| g.project_root.clone())
+                }),
+        },
+    });
     let proof = match call
         .registry
         .catalog
-        .disclosure(call.account().with_preflight_taint(), source)
+        .disclosure(corpus::metadata_account(call, &scope), source)
         .await
     {
         Ok(proof) => proof,
         Err(error) if corpus::hidden(&error) => return Ok(None),
         Err(error) => {
-            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
+            if let Some(folder_scope) = err_folder_scope
+                && notarium_core::auth::PendingTaint::commits_on_error(&error)
+            {
+                call.record_folder_scope(folder_scope)?;
             }
             return Err(error);
         }
     };
-    admit_project_metadata_proof(
-        call,
-        scope,
-        proof,
-        selection,
-        record_origin,
-        foreign_space,
-        witness_kind,
-        failed_foreign,
-    )
+    admit_project_metadata_proof(call, scope, proof, selection)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn admit_project_metadata_proof(
     call: &ToolCallContext<'_>,
     scope: SpaceContext,
     proof: notarium_core::classes::CanonicalMetadataContent,
     selection: Option<notarium_core::ports::ProviderSelection>,
-    record_origin: bool,
-    foreign_space: bool,
-    witness_kind: super::ForeignSpaceWitnessKind,
-    failed_foreign: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
-) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
+) -> Result<Option<(Value, PendingMetadataTaint)>, PortError> {
     let preflight_auth = scope.auth().with_preflight_taint();
     let mut deferred_policy = None;
     if let Some(selection) = selection {
         if let Some(project) = &selection.project_only
-            && !matches!(proof.current(), ProviderCurrentContent::Folder { reference, ancestor_folders, .. }
-                if reference.space_id == project.space_id
-                    && (reference.folder_id == project.folder_id || ancestor_folders.contains(&project.folder_id)))
+            && !proof.in_project(project)
         {
             return Ok(None);
         }
@@ -727,49 +738,23 @@ fn admit_project_metadata_proof(
             ClassEgressFence::provider_metadata(proof.clone(), &preflight_auth, &selection.policy)
         {
             let error = PortError::from(error);
-            return if corpus::hidden(&error) {
-                Ok(None)
-            } else {
-                if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
-                }
-                Err(error)
-            };
-        }
-        if record_origin && let Err(error) = call.record_current(proof.current()) {
-            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
+            if corpus::hidden(&error) {
+                return Ok(None);
             }
             return Err(error);
         }
+        call.record_current(proof.current())?;
         deferred_policy = Some(selection.policy);
     }
-    let text = match ClassEgressFence::mcp_metadata(&proof, &preflight_auth) {
-        Ok(text) => text,
-        Err(error) => {
-            let error = PortError::from(error);
-            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
-            }
-            return Err(error);
-        }
-    };
-    let value = match serde_json::from_str(text) {
-        Ok(value) => value,
-        Err(_) => {
-            if foreign_space {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
-            }
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-    };
+    let text = ClassEgressFence::mcp_metadata(&proof, &preflight_auth).map_err(PortError::from)?;
+    let value = serde_json::from_str(text).map_err(|_| invalid(ValidationReason::InvalidState))?;
     Ok(Some((
         value,
-        Some(PendingMetadataTaint {
+        PendingMetadataTaint {
             scope,
             proof,
             policy: deferred_policy,
-        }),
+        },
     )))
 }
 
@@ -862,6 +847,11 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             })
         })
         .await?;
+    if plan.project.is_some() != args.project.is_some()
+        || plan.role.is_some() != args.role.is_some()
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     let sel = match sel {
         EpisodeSelector::New { name, .. } => EpisodeSelector::New {
             name,
@@ -890,7 +880,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             },
         )
         .await?;
-    call.mark_committed();
+    call.mark_write_outcome(opened.replayed);
     let (episode, state) = match opened.value {
         EpisodeStartResult::New(episode) => (episode, "new"),
         EpisodeStartResult::Resumed(episode) => (episode, "resumed"),
@@ -1018,7 +1008,13 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         Ok(output)
     }
     .await
-    .map_err(|error| super::note_tools::post_commit_error(SESSION_LABEL, error))
+    .map_err(|error| {
+        super::note_tools::finish_commit_receipt_error(
+            SESSION_LABEL,
+            !call.has_real_commit(),
+            error,
+        )
+    })
 }
 
 fn empty_profile(truncated: bool) -> Value {
@@ -1211,52 +1207,62 @@ async fn project_bundle(
     call: &ToolCallContext<'_>,
     reference: &FolderRef,
 ) -> Result<Value, PortError> {
-    let project = project_for_folder(call, reference).await?;
+    const CHILD_LIMIT: u16 = 50;
     let scope = space(call, &reference.space_id).await?;
-    let folder = call
+    let ProjectBootstrapSnapshot {
+        project,
+        folder,
+        children,
+        cover,
+        cut_seq,
+    } = call
         .registry
         .engine
-        .resolve_folder_path(
+        .project_bootstrap_snapshot(
             scope.clone(),
-            Some(reference.folder_id.clone()),
-            String::new(),
+            reference.clone(),
+            PageLimit::new(CHILD_LIMIT)?,
         )
-        .await?
-        .ok_or(DomainError::ResourceNotFound)?;
-    if folder.reference != *reference || folder.history != *scope.scope() {
+        .await?;
+    if project.folder != *reference
+        || folder.reference != *reference
+        || folder.history != *scope.scope()
+        || folder.revision != project.revision
+        || folder.project.as_ref() != Some(&reference.folder_id)
+        || folder.is_root != project.is_root
+        || folder.project_meta.as_ref().map(|meta| meta.slug.as_str())
+            != Some(project.project_slug.as_str())
+        || folder.path != project.path
+    {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let children = call
-        .registry
-        .engine
-        .list_child_folders(
-            scope.clone(),
-            Some(reference.folder_id.clone()),
-            None,
-            None,
-            PageLimit::new(50)?,
-        )
-        .await
-        .and_then(|children| {
-            use notarium_core::document::MAX_BATCH_METADATA_BYTES;
+    let rendered = children.map(|children| {
+        use notarium_core::document::MAX_BATCH_METADATA_BYTES;
 
-            if children.items.len() > 50 {
+        if children.cut_seq != cut_seq || children.items.len() > usize::from(CHILD_LIMIT) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        // Escaping can expand a page that fit in the catalog's raw budget.
+        let mut remaining = MAX_BATCH_METADATA_BYTES - 2; // JSON array brackets
+        let mut folders = Vec::with_capacity(children.items.len());
+        for child in children.items {
+            if child.history != folder.history
+                || child.parent.as_ref() != Some(&reference.folder_id)
+                || child.reference.space_id != reference.space_id
+            {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            // Escaping can expand a page that fit in the catalog's raw budget.
-            let mut remaining = MAX_BATCH_METADATA_BYTES - 2; // JSON array brackets
-            let mut folders = Vec::with_capacity(children.items.len());
-            for child in children.items {
-                let item = json!({
-                    "folderId": child.reference.folder_id, "path": child.path, "name": child.name,
-                });
-                push_session_item(&mut folders, &mut remaining, item)?;
-            }
-            Ok((folders, children.next.is_some()))
-        });
-    let (folders, truncated) = match children {
-        Err(error) if optional_catalog_overflow(call, &error) => (Vec::new(), true),
-        result => result?,
+            let item = json!({
+                "folderId": child.reference.folder_id, "path": child.path, "name": child.name,
+            });
+            push_session_item(&mut folders, &mut remaining, item)?;
+        }
+        Ok((folders, children.next.is_some()))
+    });
+    let (folders, truncated) = match rendered {
+        None => (Vec::new(), true),
+        Some(Err(error)) if optional_catalog_overflow(call, &error) => (Vec::new(), true),
+        Some(result) => result?,
     };
     let mut output = json!({
         "id": reference.folder_id,
@@ -1269,12 +1275,18 @@ async fn project_bundle(
     match call
         .registry
         .engine
-        .project_note_counts(scope.clone(), reference.clone(), causal())
+        .project_note_counts(
+            call.refresh_space(&scope)?,
+            reference.clone(),
+            CausalBasis::Await(AwaitWatermarks::at(scope.scope().clone(), cut_seq)),
+            Some(cut_seq),
+        )
         .await
     {
         Ok(counts) => {
             if counts.project != *reference
                 || counts.cut.scope != *scope.scope()
+                || counts.cut.projected_seq < cut_seq
                 || counts.known_tags.len() > MAX_PROJECT_BOOTSTRAP_VALUES
                 || counts.known_categories.len() > MAX_PROJECT_BOOTSTRAP_VALUES
             {
@@ -1287,7 +1299,7 @@ async fn project_bundle(
                 .try_fold(0_u64, |total, (_, count)| total.checked_add(count))
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             output["index"]["noteCount"] = json!(note_count);
-            if call.auth.can_access_space_wide(&reference.space_id) {
+            if scope.auth().can_access_space_wide(&reference.space_id) {
                 output["index"]["cut"] = json!(counts.cut.projected_seq);
             }
             output["knownValues"] = json!({
@@ -1314,20 +1326,23 @@ async fn project_bundle(
         }
         Err(error) => return Err(error),
     }
-    if let Some(note_id) = folder.cover_note {
-        let cover = NoteRef {
-            space_id: reference.space_id.clone(),
-            note_id,
-        };
-        if let Some(note) = bootstrap_note_metadata(call, &cover).await? {
-            output["folderPage"] = json!({
-                "status": "present",
-                "folderId": reference.folder_id,
-                "folderPath": folder.path,
-                "noteId": cover.note_id,
-                "title": note.provenance.as_ref().map(|facts| &facts.title),
-            });
+    if let Some(note) = cover {
+        let cover = note.metadata.reference();
+        if cover.space_id != reference.space_id
+            || folder.cover_note.as_ref() != Some(&cover.note_id)
+            || note.metadata.class() != DocClass::UserDoc
+            || !note.metadata.in_project(reference)
+        {
+            return Err(invalid(ValidationReason::InvalidState));
         }
+        ClassEgressFence::mcp_note_metadata(&note.metadata, scope.auth())?;
+        output["folderPage"] = json!({
+            "status": "present",
+            "folderId": reference.folder_id,
+            "folderPath": folder.path,
+            "noteId": cover.note_id,
+            "title": note.provenance.as_ref().map(|facts| &facts.title),
+        });
     }
     Ok(output)
 }

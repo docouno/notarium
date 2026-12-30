@@ -18,6 +18,8 @@ mod memory_writes;
 mod observations;
 #[path = "l5_domain_security_and_purge/preconditions.rs"]
 mod preconditions;
+#[path = "l5_domain_security_and_purge/projects.rs"]
+mod projects;
 #[path = "l5_domain_security_and_purge/staging.rs"]
 mod staging;
 mod support;
@@ -355,7 +357,7 @@ async fn check_folder_and_note_history(
     let scope = ctx.scope();
     let owner = ctx.auth().principal();
 
-    // 1. Folder & project invariants: root-child project check, depth <= 256, cycle check, O(1) subtree move.
+    // 1. Folder and project invariants: nesting, depth <= 256, cycles, and single-row moves.
     let proj_a = sample_folder_id(10);
     store
         .create_folder(CreateFolderSpec {
@@ -373,8 +375,8 @@ async fn check_folder_and_note_history(
         .await
         .expect("create root-child project");
 
-    // Non-root project creation must fail closed.
-    let bad_nested_proj = store
+    // Nested projects have their own logical address.
+    store
         .create_folder(CreateFolderSpec {
             scope: scope.clone(),
             active_epoch: epoch,
@@ -387,8 +389,8 @@ async fn check_folder_and_note_history(
             actor: owner.clone(),
             timestamp: None,
         })
-        .await;
-    assert_validation_err(&bad_nested_proj, ValidationReason::InvalidState);
+        .await
+        .expect("create nested project");
 
     let docs_folder = sample_folder_id(12);
     store
@@ -440,7 +442,7 @@ async fn check_folder_and_note_history(
         .await;
     assert_validation_err(&cycle_res, ValidationReason::InvalidState);
 
-    // Moving a project folder under a non-root parent must also fail.
+    // Move the branch with its nested project into a project and back.
     let archive_root = sample_folder_id(14);
     store
         .create_folder(CreateFolderSpec {
@@ -450,15 +452,15 @@ async fn check_folder_and_note_history(
             parent: None,
             slug: "archive".to_owned(),
             display_name: "Archive".to_owned(),
-            is_project: false,
-            project_slug: None,
+            is_project: true,
+            project_slug: Some("archive".into()),
             actor: owner.clone(),
             timestamp: None,
         })
         .await
         .expect("create archive root child");
 
-    let move_proj_nested = store
+    store
         .move_folder(
             ctx.clone(),
             next_mutation(
@@ -470,8 +472,22 @@ async fn check_folder_and_note_history(
                 },
             ),
         )
-        .await;
-    assert_validation_err(&move_proj_nested, ValidationReason::InvalidState);
+        .await
+        .expect("move project into another project");
+    store
+        .move_folder(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MoveFolder {
+                    folder: proj_a.clone(),
+                    new_parent: None,
+                },
+            ),
+        )
+        .await
+        .expect("return project to Space root");
 
     // Depth <= 256 check on create_folder and subtree move_folder:
     // Build a 255-deep chain under `archive_root` (total depth 256 below root), verify 257th fails!
@@ -498,6 +514,7 @@ async fn check_folder_and_note_history(
             .expect("create folder up to depth 256");
         tip = fid;
     }
+    projects::mark_at_depth_limit(store, ctx, &tip).await;
     let over_depth_create = store
         .create_folder(CreateFolderSpec {
             scope: scope.clone(),
@@ -540,7 +557,7 @@ async fn check_folder_and_note_history(
                 owner,
                 RenameProject {
                     folder: proj_a.clone(),
-                    name: "alpha-prime".to_owned(),
+                    project_slug: Some("alpha-prime".to_owned()),
                     display_name: Some("Alpha Prime".to_owned()),
                 },
             ),
@@ -556,7 +573,7 @@ async fn check_folder_and_note_history(
                 owner,
                 RenameProject {
                     folder: docs_folder.clone(),
-                    name: "not-a-proj".to_owned(),
+                    project_slug: Some("not-a-proj".to_owned()),
                     display_name: Some("Not A Project".to_owned()),
                 },
             ),
@@ -708,7 +725,7 @@ async fn check_folder_and_note_history(
         .unwrap();
     assert_eq!(
         historical[0].as_ref().unwrap().path,
-        "alpha-prime/docs/specs/arch-overview.md"
+        "alpha-proj/docs/specs/arch-overview.md"
     );
     let portable = store
         .get_note(
@@ -787,8 +804,29 @@ async fn check_folder_and_note_history(
             ClassEgressFence::search_metadata(portable_card.clone(), pinned.auth()),
             Err(DomainError::ResourceNotFound)
         ));
-        for doc in [&portable, &seeded] {
+        // A structural move changes the current head's project in place.
+        // An event snapshot still requires both historical and live access.
+        for (doc, current_head) in [(&portable, true), (&seeded, false)] {
             assert_eq!(doc.explicit_read(ctx.auth()).unwrap(), c1_carrier);
+            let project = FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: root.clone(),
+            };
+            assert_eq!(live_origin.in_project(&project), root == &archive_root);
+            if current_head && root == &archive_root {
+                assert_eq!(doc.explicit_read(pinned.auth()).unwrap(), c1_carrier);
+                doc.listing(pinned.auth()).unwrap();
+                ClassEgressFence::search_metadata(doc.metadata(), pinned.auth()).unwrap();
+                ClassEgressFence::projection(doc.clone(), pinned.auth()).unwrap();
+                ClassEgressFence::search(doc.clone(), pinned.auth()).unwrap();
+                let message = ProviderMessage::Document(
+                    ClassEgressFence::provider(doc.clone(), pinned.auth(), &policy).unwrap(),
+                );
+                assert!(message.in_project(&project));
+                ClassEgressFence::revalidate(&message, pinned.auth(), &policy, &live_origin)
+                    .unwrap();
+                continue;
+            }
             assert!(matches!(
                 doc.explicit_read(pinned.auth()),
                 Err(DomainError::ResourceNotFound)
@@ -816,12 +854,7 @@ async fn check_folder_and_note_history(
             let message = ProviderMessage::Document(
                 ClassEgressFence::provider(doc.clone(), ctx.auth(), &policy).unwrap(),
             );
-            let project = FolderRef {
-                space_id: scope.space_id.clone(),
-                folder_id: root.clone(),
-            };
             assert!(!message.in_project(&project));
-            assert_eq!(live_origin.in_project(&project), root == &archive_root);
             ClassEgressFence::revalidate(&message, ctx.auth(), &policy, &live_origin).unwrap();
             assert!(matches!(
                 ClassEgressFence::revalidate(&message, pinned.auth(), &policy, &live_origin),
@@ -1339,7 +1372,7 @@ async fn check_batch_and_document_mutations(
     );
 
     // 6. `append_memory`, `link` & `link_many`, `accept_external_observation`, `update_space_schema`.
-    let memory = notarium_core::ports::ControlCatalogPort::resolve_or_ensure_memory_target(
+    let memory = notarium_core::ports::ControlCatalogPort::inspect_memory_target(
         store,
         notarium_core::ports::AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
         MemoryTarget::Project {
@@ -1351,7 +1384,8 @@ async fn check_batch_and_document_mutations(
         "architecture".to_owned(),
     )
     .await
-    .expect("resolve project memory");
+    .expect("inspect project memory")
+    .resolved;
     store
         .append_memory(
             ctx.clone(),
@@ -1360,7 +1394,7 @@ async fn check_batch_and_document_mutations(
                 owner,
                 AppendMemory {
                     summary: None,
-                    mode: MemoryWriteMode::RequireExisting,
+                    mode: MemoryWriteMode::CreateIfMissing,
                     target: memory,
                     text: "Canonical store owns CAS references.".to_owned(),
                 },
@@ -1979,7 +2013,7 @@ async fn check_ability_notes_and_instance_space(
         .create_space(CreateSpaceSpec {
             space_id: instance_space_id.clone(),
             incarnation: instance_scope.incarnation,
-            root_folder_id: instance_root,
+            root_folder_id: instance_root.clone(),
             slug: "instance".into(),
             kind: SpaceKind::Instance,
             owner: owner.clone(),
@@ -2012,6 +2046,7 @@ async fn check_ability_notes_and_instance_space(
         make_budget(),
     )
     .expect("instance admin ctx");
+    projects::reject_instance(store, &inst_admin, &instance_root).await;
     let bad_user_doc = store
         .create_note(
             inst_admin.clone(),
@@ -2685,86 +2720,307 @@ async fn run_domain_and_security_suite(
                 .await
                 .unwrap();
         }
-        // Only the doomed note is visible to this reader. Its S3 bytes are already
-        // in memory when purge commits, so CAS read failure cannot satisfy this test.
-        let isolated = sample_folder_id(94);
-        store
-            .create_folder(CreateFolderSpec {
-                scope: scope.clone(),
-                active_epoch: epoch,
-                folder_id: isolated.clone(),
-                parent: None,
-                slug: "purge-read-race".into(),
-                display_name: "Purge read race".into(),
-                is_project: true,
-                project_slug: Some("purge-read-race".into()),
-                actor: owner.clone(),
-                timestamp: None,
-            })
-            .await
-            .unwrap();
-        let doomed = sample_note_id(94);
-        let created = store
-            .create_note(
-                ctx.clone(),
-                next_mutation(
-                    &scope,
-                    &owner,
-                    CreateNote {
-                        folder_page: false,
-                        note: doomed.clone(),
-                        parent: Some(isolated.clone()),
-                        slug: "purge-target".into(),
-                        class: DocClass::UserDoc,
-                        carrier: "# Purge during seed\n".into(),
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        let isolated_reader = make_human_ctx(
-            &scope,
-            owner.clone(),
-            SpaceGrant {
-                role: SpaceRole::Viewer,
-                read_classes: DocClass::all(),
-                write_classes: BTreeSet::new(),
-                project_root: Some(isolated),
-            },
-            false,
-            false,
-        );
-        gate.armed.store(true, Ordering::SeqCst);
-        let seed = store.read_changes(
-            isolated_reader,
-            ChangeRead::Seed {
-                scope: scope.clone(),
-                cutoff: Some(created.receipt.seq()),
-                limit: PageLimit::new(200).unwrap(),
-            },
-        );
-        let purge = async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), gate.received.notified())
+        // Record an ordinary note, then grant this project reader access to
+        // its current head by marking the containing folder.
+        enum RenameReader {
+            Seed,
+            Note,
+            Index,
+            Search,
+            Cards,
+            ExplicitMove,
+            ExplicitMark,
+        }
+        for (index, operation) in [
+            (94, RenameReader::Seed),
+            (96, RenameReader::Note),
+            (117, RenameReader::Index),
+            (118, RenameReader::Search),
+            (119, RenameReader::Cards),
+            (120, RenameReader::ExplicitMove),
+            (121, RenameReader::ExplicitMark),
+        ] {
+            let isolated = sample_folder_id(index);
+            let (_, revision, _) = store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch: epoch,
+                    folder_id: isolated.clone(),
+                    parent: None,
+                    slug: format!("purge-read-race-{index}"),
+                    display_name: "Purge read race".into(),
+                    is_project: false,
+                    project_slug: None,
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
                 .await
-                .expect("seed must load the note before purge");
-            store
-                .delete_note(
+                .unwrap();
+            let doomed = sample_note_id(index);
+            let created = store
+                .create_note(
                     ctx.clone(),
                     next_mutation(
                         &scope,
                         &owner,
-                        DeleteNote {
-                            note: doomed,
-                            disposition: DeleteDisposition::Purge,
+                        CreateNote {
+                            folder_page: false,
+                            note: doomed.clone(),
+                            parent: Some(isolated.clone()),
+                            slug: "purge-target".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "# Purge during seed\n".into(),
                         },
                     ),
                 )
                 .await
                 .unwrap();
-            gate.resume.notify_one();
-        };
-        let (result, ()) = tokio::join!(seed, purge);
-        assert_validation_err(&result, ValidationReason::CursorStale);
+            let mark = store.mark_project(
+                ctx.clone(),
+                next_mutation_rev(
+                    &scope,
+                    &owner,
+                    revision,
+                    notarium_core::ports::MarkProject {
+                        folder: isolated.clone(),
+                        project_slug: format!("purge-read-race-{index}"),
+                        display_name: None,
+                    },
+                ),
+            );
+            if matches!(operation, RenameReader::ExplicitMark) {
+                gate.armed.store(true, Ordering::SeqCst);
+                let fetch = store.get_note(
+                    ctx.clone(),
+                    GetNote {
+                        note: doomed.clone(),
+                        revision: Some(created.value.revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                );
+                let promote = async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        gate.received.notified(),
+                    )
+                    .await
+                    .expect("the explicit read must reach storage before the mark");
+                    mark.await.unwrap();
+                    gate.resume.notify_one();
+                };
+                let (result, ()) = tokio::join!(fetch, promote);
+                let document = result.unwrap().document;
+                assert_eq!(document.revision(), &created.value.revision);
+                assert!(document.explicit_read(ctx.auth()).is_ok());
+                continue;
+            }
+            let mark = mark.await.unwrap();
+            let isolated_reader = make_human_ctx(
+                &scope,
+                owner.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Viewer,
+                    read_classes: DocClass::all(),
+                    write_classes: BTreeSet::new(),
+                    project_root: Some(isolated),
+                },
+                false,
+                false,
+            );
+            // In both races, pause after S3 has returned the only visible carrier.
+            // A failed download cannot satisfy either check.
+            let read = |cutoff| {
+                store.read_changes(
+                    isolated_reader.clone(),
+                    ChangeRead::Seed {
+                        scope: scope.clone(),
+                        cutoff: Some(cutoff),
+                        limit: PageLimit::new(200).unwrap(),
+                    },
+                )
+            };
+            gate.armed.store(true, Ordering::SeqCst);
+            if matches!(operation, RenameReader::ExplicitMove) {
+                let fetch = store.get_note(
+                    ctx.clone(),
+                    GetNote {
+                        note: doomed.clone(),
+                        revision: Some(created.value.revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                );
+                let relocate = async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        gate.received.notified(),
+                    )
+                    .await
+                    .expect("the explicit read must reach storage before the move");
+                    store
+                        .move_note(
+                            ctx.clone(),
+                            next_mutation(
+                                &scope,
+                                &owner,
+                                MoveNote {
+                                    note: doomed.clone(),
+                                    parent: None,
+                                    slug: "moved-during-read".into(),
+                                },
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                    gate.resume.notify_one();
+                };
+                let (result, ()) = tokio::join!(fetch, relocate);
+                let document = result.unwrap().document;
+                assert_eq!(document.revision(), &created.value.revision);
+                assert!(document.explicit_read(isolated_reader.auth()).is_err());
+                continue;
+            }
+            let rename = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), gate.received.notified())
+                    .await
+                    .expect("seed must load the note before rename");
+                let renamed = store
+                    .rename_note(
+                        ctx.clone(),
+                        next_mutation_rev(
+                            &scope,
+                            &owner,
+                            created.value.revision.clone(),
+                            RenameNote {
+                                note: doomed.clone(),
+                                slug: "purge-renamed".into(),
+                                title: None,
+                                plan: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                gate.resume.notify_one();
+                renamed.receipt.seq()
+            };
+            // At delivery, the old head is historical and was recorded outside
+            // this reader's project. Reopening at the same cut must omit it.
+            if matches!(operation, RenameReader::Cards) {
+                let cut = SnapshotCut {
+                    scope: scope.clone(),
+                    generation: ProjectionGeneration::new(1).unwrap(),
+                    canonical_seq: mark.receipt.seq(),
+                    projected_seq: mark.receipt.seq(),
+                };
+                let fetch = store.hydrate_cards(ctx.clone(), cut, vec![doomed.clone()]);
+                let (result, _) = tokio::join!(fetch, rename);
+                let card = result
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .expect("owner retains the selected card");
+                let metadata = card.document.provenance();
+                assert_eq!(metadata.revision(), &created.value.revision);
+                assert!(metadata.can_view(isolated_reader.auth()).is_err());
+                continue;
+            }
+            if matches!(operation, RenameReader::Search) {
+                let fetch = store.read_authorized_documents_for_search_bounded(
+                    ctx.clone(),
+                    vec![notarium_canonical::changes::search::SearchDocumentTarget {
+                        note_id: doomed.clone(),
+                        revision: created.value.revision.clone(),
+                        projected_at: Some(mark.receipt.seq()),
+                    }],
+                    16 * 1024 * 1024,
+                );
+                let (result, _) = tokio::join!(fetch, rename);
+                let document = result
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .expect("owner retains access to the selected revision");
+                assert_eq!(document.revision(), &created.value.revision);
+                assert!(
+                    document
+                        .metadata()
+                        .can_view(isolated_reader.auth())
+                        .is_err()
+                );
+                continue;
+            }
+            if matches!(operation, RenameReader::Index) {
+                let search = support::maintenance_ctx(notarium_core::ports::ServicePurpose::Search);
+                let fetch = store.read_note_documents_at_cutoff(
+                    &search.authority,
+                    search.budget,
+                    scope.clone(),
+                    mark.receipt.seq(),
+                    vec![doomed.clone()],
+                );
+                let (result, _) = tokio::join!(fetch, rename);
+                // Indexing retains the immutable cut and must not signal a
+                // purge. The former head now needs its original placement.
+                let row = result.unwrap().pop().unwrap().1.unwrap();
+                assert_eq!(row.document.revision(), &created.value.revision);
+                assert!(
+                    row.document
+                        .metadata()
+                        .can_view(isolated_reader.auth())
+                        .is_err()
+                );
+                assert!(row.document.metadata().can_view(ctx.auth()).is_ok());
+                assert!(!row.remote_indexable);
+                continue;
+            }
+            if matches!(operation, RenameReader::Note) {
+                let fetch = store.get_note(
+                    isolated_reader.clone(),
+                    GetNote {
+                        note: doomed.clone(),
+                        revision: Some(created.value.revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                );
+                let (result, _) = tokio::join!(fetch, rename);
+                assert!(matches!(
+                    result,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ));
+                continue;
+            }
+            let (result, new_head) = tokio::join!(read(mark.receipt.seq()), rename);
+            assert_validation_err(&result, ValidationReason::CursorStale);
+            let ChangeReadResult::Seed(reopened) = read(mark.receipt.seq()).await.unwrap() else {
+                panic!("expected seed")
+            };
+            assert!(reopened.notes.is_empty());
+
+            gate.armed.store(true, Ordering::SeqCst);
+            let seed = read(new_head);
+            let purge = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), gate.received.notified())
+                    .await
+                    .expect("seed must load the note before purge");
+                store
+                    .delete_note(
+                        ctx.clone(),
+                        next_mutation(
+                            &scope,
+                            &owner,
+                            DeleteNote {
+                                note: doomed,
+                                disposition: DeleteDisposition::Purge,
+                            },
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                gate.resume.notify_one();
+            };
+            let (result, ()) = tokio::join!(seed, purge);
+            assert_validation_err(&result, ValidationReason::CursorStale);
+        }
     }
     folder_authority::check(store, &scope, &owner).await;
     Box::pin(folder_pages::check(
@@ -2932,7 +3188,7 @@ async fn run_purge_and_mint_suite(
         .await
         .expect("create note_keep");
 
-    let note_purge = notarium_core::ids::NoteId::parse("Legacy_A0001").unwrap();
+    let note_purge = sample_note_id(0xa0);
     let created_purge = store
         .create_note(
             ctx.clone(),
@@ -3031,10 +3287,17 @@ async fn run_purge_and_mint_suite(
         );
     }
 
-    // Rank membership uses both ends of view:key:target. Legacy IDs are case-sensitive
-    // and an underscore is part of the identifier.
-    let neighbor_keys = ["LegacyXA0001:view:other", "other:view:legacy_A0001"];
-    let owned_keys = ["Legacy_A0001:view:other", "other:view:Legacy_A0001"];
+    // Rank membership uses both ends of view:key:target, matching exact note IDs
+    // without confusing neighboring note IDs or underscore separators.
+    let neighbor_note = sample_note_id(0xa1);
+    let neighbor_keys = [
+        format!("{neighbor_note}:view:other"),
+        format!("other:view:{neighbor_note}"),
+    ];
+    let owned_keys = [
+        format!("{note_purge}:view:other"),
+        format!("other:view:{note_purge}"),
+    ];
     for (i, key) in neighbor_keys.iter().chain(&owned_keys).enumerate() {
         store
             .execute_diagnostic_write_sql_for_test(&format!(
@@ -3385,6 +3648,12 @@ async fn run_purge_and_mint_suite(
     assert!(!minted.replayed);
     assert!(minted_replay.replayed);
     assert_eq!(minted.receipt, minted_replay.receipt);
+    let mut invalid = mint_mut.clone();
+    invalid.preconditions.schema_revision = Some(None);
+    assert_validation_err(
+        &store.mint_and_purge(ctx.clone(), invalid).await,
+        ValidationReason::InvalidState,
+    );
 
     // Calling `mint_and_purge` with a read-only viewer context must fail uniformly with
     // `SpaceReadOnly` across live, already-purged, and nonexistent notes (no purge-existence

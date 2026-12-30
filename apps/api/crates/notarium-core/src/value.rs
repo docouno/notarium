@@ -229,7 +229,12 @@ impl From<Timestamp> for String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum ScalarValue {
     Null,
     String(String),
@@ -254,7 +259,12 @@ impl ScalarValue {
 
 /// Lossless authored tree for supported YAML values; schema interpretation is separate.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum YamlValue {
     Null,
     String(String),

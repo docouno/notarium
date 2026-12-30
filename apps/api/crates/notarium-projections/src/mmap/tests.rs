@@ -43,13 +43,20 @@ impl Fixture {
                 id: &NoteId::from_bytes([4; 16]),
                 header: NoteSortHeader::new(time, time, 0, DocClass::UserDoc, Lifecycle::Active),
                 ancestors: &[],
+                partition: crate::index::NotePartition::UnassignedOrdinary,
                 trashed_ancestor: false,
                 fields: &Default::default(),
                 tags: &["tag".to_owned()],
             })
             .unwrap();
         builder
-            .publish(&self.0.join("private").join("fast_index_6.mmap"), identity)
+            .publish(
+                &self
+                    .0
+                    .join("private")
+                    .join("fast_index_6_0123456789abcdef0123456789abcdef.mmap"),
+                identity,
+            )
             .unwrap()
     }
 }
@@ -289,6 +296,32 @@ fn unpublished_reclamation_defers_to_the_identity_and_live_lease() {
     assert!(BaseIndexHandle::discard_unleased_matching(&path, &identity).unwrap());
     assert!(!path.exists());
     assert!(BaseIndexHandle::discard_unleased_matching(&path, &identity).unwrap());
+}
+
+#[test]
+fn erasure_matches_an_obsolete_envelope_without_admitting_it_for_reads() {
+    let scratch = Fixture::new();
+    let (base, _) = scratch.publish();
+    let path = base.path().to_owned();
+    let identity = base.identity().clone();
+    drop(base);
+    let mut bytes = fs::read(&path).unwrap();
+    let through = identity.seq.checked_next().unwrap();
+    let range = CheckpointRange::exact(&identity.scope, through);
+    let erase = |range: &CheckpointRange| {
+        sweep_erased_checkpoint(&path, identity.generation, range, Some(identity.seq), false)
+            .unwrap()
+    };
+    for version in [0, FORMAT_VERSION + 1, FORMAT_VERSION - 1] {
+        bytes[10..12].copy_from_slice(&version.to_le_bytes());
+        assert!(!format::matches_header(&bytes, &identity));
+        overwrite_unmapped(&path, &bytes);
+        let mut foreign = identity.scope.clone();
+        foreign.incarnation = HistoryIncarnation::from_bytes([9; 16]);
+        assert!(!erase(&CheckpointRange::exact(&foreign, through)));
+        assert_eq!(erase(&range), version == FORMAT_VERSION - 1);
+    }
+    assert!(!path.exists());
 }
 
 #[test]

@@ -122,14 +122,45 @@ impl EmbeddingScheduler {
         .map(|batch| batch.rows)
     }
 
+    pub async fn submit_with_wait<F, R>(
+        &self,
+        priority: Priority,
+        budget: CallBudget,
+        execute: F,
+    ) -> Result<Vec<Option<Vec<f32>>>, EmbeddingError>
+    where
+        F: FnOnce(CallBudget, bool) -> R + Send + 'static,
+        R: Future<Output = Result<Vec<Option<Vec<f32>>>, EmbeddingError>> + Send + 'static,
+    {
+        self.submit_batch_inner(priority, budget, move |budget, waited| async move {
+            execute(budget, waited).await.map(EmbeddingBatch::complete)
+        })
+        .await
+        .map(|batch| batch.rows)
+    }
+
     pub(crate) async fn submit_batch<F, R>(
+        &self,
+        priority: Priority,
+        budget: CallBudget,
+        execute: F,
+    ) -> Output
+    where
+        F: FnOnce(CallBudget) -> R + Send + 'static,
+        R: Future<Output = Output> + Send + 'static,
+    {
+        self.submit_batch_inner(priority, budget, move |budget, _| execute(budget))
+            .await
+    }
+
+    async fn submit_batch_inner<F, R>(
         &self,
         priority: Priority,
         mut budget: CallBudget,
         execute: F,
     ) -> Output
     where
-        F: FnOnce(CallBudget) -> R + Send + 'static,
+        F: FnOnce(CallBudget, bool) -> R + Send + 'static,
         R: Future<Output = Output> + Send + 'static,
     {
         if budget.cancellation.is_cancelled() {
@@ -161,12 +192,13 @@ impl EmbeddingScheduler {
             if state.jobs[lane].len() >= CAPACITY[lane] {
                 return Err(EmbeddingError::BudgetExceeded);
             }
+            let waited = state.active.is_some() || state.jobs.iter().any(|lane| !lane.is_empty());
             state.jobs[lane].push_back(Job {
                 id,
                 deadline,
                 budget,
                 result,
-                execute: Box::new(move |budget| Box::pin(execute(budget))),
+                execute: Box::new(move |budget| Box::pin(execute(budget, waited))),
             });
         }
         self.shared.wake.notify_one();

@@ -973,11 +973,13 @@ impl S3BlobStore {
 
         // Re-verify Space epoch & zero backup holds before issuing S3 retirement I/O.
         let scope_pre = scope.clone();
+        let inner_pre = Arc::clone(&store.inner);
         let private_upload = retirement_id == target.publication_id;
         let reason = marker.reason;
         store
             .with_read_tx(|tx| {
                 Box::pin(async move {
+                    inner_pre.check_writer_epoch(&scope_pre.space_id, active_epoch)?;
                     let rec = crate::runtime::load_space_record(tx, &scope_pre.space_id).await?;
                     rec.scope.check(&scope_pre)?;
                     if rec.active_epoch != active_epoch {
@@ -1027,10 +1029,12 @@ impl S3BlobStore {
                 let ret_done = retirement_id.to_owned();
                 let pub_done = target.publication_id.clone();
                 let part_idx = target.part_index;
+                let inner_done = Arc::clone(&store.inner);
                 store
                     .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                         Box::pin(async move {
-                            lock_and_check_space_tx(tx, &scope_done, active_epoch).await?;
+                            lock_and_check_space_tx(&inner_done, tx, &scope_done, active_epoch)
+                                .await?;
                             mark_retirement_target_completed_tx(
                                 tx,
                                 &scope_done.space_id,
@@ -1125,10 +1129,12 @@ impl S3BlobStore {
                     let pub_save = target.publication_id.clone();
                     let part_idx = target.part_index;
                     let vids_save = data_vids.clone();
+                    let inner_save = Arc::clone(&store.inner);
                     store
                         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                             Box::pin(async move {
-                                lock_and_check_space_tx(tx, &scope_save, active_epoch).await?;
+                                lock_and_check_space_tx(&inner_save, tx, &scope_save, active_epoch)
+                                    .await?;
                                 persist_s3_target_version_ids_tx(
                                     tx,
                                     &scope_save.space_id,
@@ -1205,10 +1211,12 @@ impl S3BlobStore {
                 let ret_done = retirement_id.to_owned();
                 let pub_done = target.publication_id.clone();
                 let part_idx = target.part_index;
+                let inner_done = Arc::clone(&store.inner);
                 store
                     .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                         Box::pin(async move {
-                            lock_and_check_space_tx(tx, &scope_done, active_epoch).await?;
+                            lock_and_check_space_tx(&inner_done, tx, &scope_done, active_epoch)
+                                .await?;
                             mark_retirement_target_completed_tx(
                                 tx,
                                 &scope_done.space_id,

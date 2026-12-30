@@ -22,10 +22,11 @@ macro_rules! reject {
 impl NoteReadPort for RejectingPorts {
     reject! {
     fn resolve_folder_path(&self, ctx: SpaceContext, base: Option<FolderId>, path: String) -> PortFuture<'_, Option<FolderSnapshot>>;
-    fn list_child_folders(&self, ctx: SpaceContext, base: Option<FolderId>, after: Option<FolderId>, at_seq: Option<SpaceSeq>, limit: PageLimit) -> PortFuture<'_, ChildFolders>;
+    fn list_child_folders(&self, ctx: SpaceContext, request: ChildFoldersRequest) -> PortFuture<'_, ChildFolders>;
     fn note_claims_authored_link(&self, ctx: SpaceContext, note: NoteId, revision: Option<RevisionId>, authored_name: String) -> PortFuture<'_, bool>;
     fn space_schema_snapshot(&self, ctx: SpaceContext, revision: Option<RevisionId>) -> PortFuture<'_, SpaceSchemaSnapshot>;
-    fn project_note_counts(&self, ctx: SpaceContext, project: FolderRef, causal: CausalBasis) -> PortFuture<'_, ProjectNoteCounts>;
+    fn project_bootstrap_snapshot(&self, ctx: SpaceContext, project: FolderRef, children_limit: PageLimit) -> PortFuture<'_, ProjectBootstrapSnapshot>;
+    fn project_note_counts(&self, ctx: SpaceContext, project: FolderRef, causal: CausalBasis, expected_folder_cut: Option<SpaceSeq>) -> PortFuture<'_, ProjectNoteCounts>;
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot>;
     fn get_note_metadata(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteMetadataSnapshot>;
     fn list_notes(
@@ -58,6 +59,21 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<CreateNoteAt>,
         ) -> PortFuture<'_, Committed<NotePlacement>>;
+    fn replay_create_note_at(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<CreateNoteAtProof>,
+    ) -> PortFuture<'_, Option<Committed<NotePlacement>>>;
+    fn replay_note_placement_parent(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NotePlacementReplayProof>,
+    ) -> PortFuture<'_, Option<FolderRef>>;
+    fn replay_note_write(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NoteWriteProof>,
+    ) -> PortFuture<'_, Option<Committed<NoteRevision>>>;
     fn edit_note(
             &self,
             ctx: SpaceContext,
@@ -92,17 +108,19 @@ impl NoteWritePort for RejectingPorts {
             &self,
             ctx: SpaceContext,
             request: Mutation<MoveFolder>,
-        ) -> PortFuture<'_, Committed<FolderRevision>>;
+        ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_folder(
             &self,
             ctx: SpaceContext,
             request: Mutation<RenameFolder>,
-        ) -> PortFuture<'_, Committed<FolderRevision>>;
+        ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_project(
             &self,
             ctx: SpaceContext,
             request: Mutation<RenameProject>,
-        ) -> PortFuture<'_, Committed<FolderRevision>>;
+        ) -> PortFuture<'_, FolderWriteOutcome>;
+    fn mark_project(&self, ctx: SpaceContext, request: Mutation<MarkProject>) -> PortFuture<'_, Committed<FolderRevision>>;
+    fn set_project_archived(&self, ctx: SpaceContext, request: Mutation<SetProjectArchived>) -> PortFuture<'_, Committed<FolderRevision>>;
     fn accept_batch(
             &self,
             ctx: SpaceContext,
@@ -113,9 +131,9 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<AppendMemory>,
         ) -> PortFuture<'_, Committed<MemoryAppendResult>>;
-    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>>;
+    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<NoteRevision>>;
     fn link_many(&self, ctx: SpaceContext, request: LinkBatch)
-        -> PortFuture<'_, BatchResult<Link>>;
+        -> PortFuture<'_, BatchResult<NoteRevision>>;
     fn rollback_agent_run_by_id(
             &self,
             ctx: SpaceContext,
@@ -244,7 +262,7 @@ impl ControlPort for RejectingPorts {
     ) -> PortFuture<'_, EngineAuthContext>;
     fn whoami(&self, ctx: AccountContext) -> PortFuture<'_, PrincipalInfo>;
     fn list_spaces(&self, ctx: AccountContext, page: ControlPageRequest) -> PortFuture<'_, ControlPage<AccessibleSpace>>;
-    fn list_projects(&self, ctx: AccountContext, page: ControlPageRequest) -> PortFuture<'_, ControlPage<ProjectInfo>>;
+    fn list_projects(&self, ctx: AccountContext, visibility: ProjectVisibility, page: ControlPageRequest) -> PortFuture<'_, ControlPage<ProjectInfo>>;
     fn create_space(
             &self,
             ctx: AccountContext,
@@ -272,6 +290,11 @@ impl ControlPort for RejectingPorts {
             request: AccountMutation<StartEpisode>,
         ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>>;
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode>;
+    fn episode_project_hint(
+            &self,
+            ctx: AccountContext,
+            episode: EpisodeId,
+        ) -> PortFuture<'_, Option<FolderRef>>;
     fn get_episode_by_name(
             &self,
             ctx: AccountContext,
@@ -289,6 +312,7 @@ impl ControlPort for RejectingPorts {
             space: Option<SpaceId>,
             page: ControlPageRequest,
         ) -> PortFuture<'_, BootstrapContext>;
+    fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, AbilityMuteFilter>;
     fn list_ability_mutes(
             &self,
             ctx: AccountContext,
@@ -428,12 +452,13 @@ impl StructuralReadPort for RejectingPorts {
             notes: Vec<NoteId>,
         ) -> PortFuture<'_, Vec<Option<NoteCard>>>;
         }
-    fn is_live_visible<'a>(
+    fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
-        let _ = (ctx, note);
+        notes: &'a [NoteId],
+        _: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
+        let _ = (ctx, notes);
         Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
     }
 }

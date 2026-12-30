@@ -6,11 +6,11 @@ use notarium_core::{
     classes::DocClass,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{CommandKey, ContentDigest, FolderId, NoteId},
-    model::{FolderRef, HistoryScope, Lifecycle, PathTarget},
+    model::{FolderRef, Lifecycle, PathTarget},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
-        Committed, EditNote, FolderSnapshot, LinkTarget, Mutation, NoteRevision, Preconditions,
-        SpaceContext,
+        ClassEgressScope, Committed, EditNote, FolderEgressScope, FolderSnapshot, LinkTarget,
+        Mutation, NoteRevision, Preconditions, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
     span::ByteSpan,
@@ -22,12 +22,12 @@ use notarium_syntax::{
     markdown, patch,
     unicode::{PortableFilename, lookup_key},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::{command_actor, corpus, derive_digest, derive_key, organize};
 use super::{
-    EgressTarget, ToolCallContext, clean_path, decode, folder_base, generated_slug, invalid,
+    EgressTarget, ProjectRoute, ToolCallContext, clean_path, decode, generated_slug, invalid,
     receipt_result, separator_after, session, validated_title,
 };
 
@@ -41,9 +41,6 @@ struct CreateInput {
     draft: NoteDraft,
     #[serde(default)]
     folder_page: bool,
-    // Accepted for legacy callers. A create always requires an unused destination.
-    #[serde(rename = "versionToken")]
-    _version_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,19 +65,10 @@ struct NoteDraft {
     idempotency_key: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct CreateProject {
-    pub(super) reference: FolderRef,
-    pub(super) scope: HistoryScope,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) project_prefix_digest: Option<(u16, ContentDigest)>,
-}
-
 struct CreatePlacement {
-    project: CreateProject,
+    project: ProjectRoute,
     read_scope: SpaceContext,
     write_scope: SpaceContext,
-    path: String,
     replayed: bool,
 }
 
@@ -96,19 +84,17 @@ struct PreparedDraft {
     draft: NoteDraft,
 }
 
-pub(super) async fn observe_project(
+async fn observe_project(
     call: &ToolCallContext<'_>,
     handle: &str,
-) -> Result<CreateProject, PortError> {
-    let project = session::resolve_project_for_direct_write(call, handle).await?;
-    let scope = session::space(call, &project.folder.space_id).await?;
-    let base = folder_base(call, &scope, &project.folder.folder_id).await?;
-    let project_prefix_digest = super::project_prefix_digest(&base.path)?;
-    Ok(CreateProject {
-        reference: project.folder,
-        scope: scope.scope().clone(),
-        project_prefix_digest,
-    })
+) -> Result<ProjectRoute, PortError> {
+    let (scope, project) = session::resolve_project_for_direct_write(
+        call,
+        handle,
+        session::DirectWriteKind::Class(DocClass::UserDoc),
+    )
+    .await?;
+    super::new_project_route(&scope, project)
 }
 
 struct CreatePrecheck<'a> {
@@ -129,10 +115,7 @@ pub(super) fn check_cover_destination(
         return Err(DomainError::PathConflict {
             target: PathTarget {
                 space_id: anchor.reference.space_id.clone(),
-                parent: anchor
-                    .parent
-                    .as_ref()
-                    .map(|_| anchor.reference.folder_id.clone()),
+                parent: (!anchor.is_root).then(|| anchor.reference.folder_id.clone()),
                 component: "index".to_owned(),
             },
         }
@@ -146,29 +129,26 @@ async fn placement(
     handle: &str,
     precheck: Option<CreatePrecheck<'_>>,
 ) -> Result<CreatePlacement, PortError> {
-    let (project, replayed): (CreateProject, bool) = call
+    let (project, replayed): (ProjectRoute, bool) = call
         .journal_plan("create_project", || async {
-            let project = observe_project(call, handle).await?;
-            let read_scope = call.space(project.scope.clone())?;
+            let mut project = observe_project(call, handle).await?;
+            let read_scope = call.confined_space(project.scope.clone()).await?;
+            read_scope.auth().authorize_direct_class_write_static(
+                &project.scope.space_id,
+                DocClass::UserDoc,
+                false,
+            )?;
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
             let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
-                let project_path = folder_base(call, &write_scope, &project.reference.folder_id)
-                    .await?
-                    .path;
-                super::resolve_create_path_suffix(
-                    call,
-                    &write_scope,
-                    &project.reference.folder_id,
-                    &project_path,
-                    project.project_prefix_digest,
-                    &cleaned,
-                )
-                .await?
+                let (suffix, probed) =
+                    corpus::resolve_create_project_path_suffix(call, &project, &cleaned).await?;
+                project.space_metadata_probed |= probed;
+                suffix
             } else {
                 String::new()
             };
-            let (anchor, tail) = corpus::authorize_nearest_folder_write(
+            let (anchor, tail, anchor_drifted) = corpus::authorize_nearest_folder_write(
                 call,
                 &read_scope,
                 &write_scope,
@@ -177,12 +157,13 @@ async fn placement(
                 DocClass::UserDoc,
             )
             .await?;
+            project.space_metadata_probed |= anchor_drifted;
             if let Some(pre) = &precheck {
                 if pre.folder_page {
                     check_cover_destination(&anchor, &tail, None)?;
                 }
                 for link in pre.links {
-                    let _ = organize::resolve_target(
+                    organize::resolve_target(
                         call,
                         None,
                         &read_scope,
@@ -197,18 +178,39 @@ async fn placement(
             Ok(project)
         })
         .await?;
-    project_placement(call, project, replayed).await
+    if replayed {
+        let read_scope = call.confined_space(project.scope.clone()).await?;
+        call.authorize_space_write(&read_scope)?;
+        read_scope.auth().authorize_direct_class_write_static(
+            &project.scope.space_id,
+            DocClass::UserDoc,
+            false,
+        )?;
+        if project.space_metadata_probed {
+            corpus::witness_space_metadata(call, &read_scope)?;
+        }
+    }
+    project_placement(call, None, project, replayed).await
 }
 
 async fn project_placement(
     call: &ToolCallContext<'_>,
-    project: CreateProject,
+    provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
+    project: ProjectRoute,
     allow_trashed_replay: bool,
 ) -> Result<CreatePlacement, PortError> {
     if project.scope.space_id != project.reference.space_id {
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
-    let read_scope = call.space(project.scope.clone())?;
+    let read_scope = call.confined_space(project.scope.clone()).await?;
+    if provider_ctx.is_none() {
+        call.authorize_space_write(&read_scope)?;
+    }
+    read_scope.auth().authorize_direct_class_write_static(
+        &project.scope.space_id,
+        DocClass::UserDoc,
+        false,
+    )?;
     let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
     let live_opt = match call
         .registry
@@ -220,84 +222,106 @@ async fn project_placement(
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => None,
         Err(error) => return Err(error),
     };
-    let (space, ancestor_folders, write_locked, is_trashed_replay) = if let Some(folder) = live_opt
-    {
-        let lifecycle_hidden = if allow_trashed_replay {
-            folder.lifecycle == Lifecycle::Purged
+    let (space, active_project, ancestor_folders, write_locked, is_trashed_replay) =
+        if let Some(folder) = live_opt {
+            let lifecycle_hidden = if allow_trashed_replay {
+                folder.lifecycle == Lifecycle::Purged
+            } else {
+                folder.lifecycle != Lifecycle::Active
+            };
+            if folder.reference != project.reference
+                || folder.space.id != project.scope.space_id
+                || lifecycle_hidden
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let is_trashed_replay = allow_trashed_replay && folder.lifecycle == Lifecycle::Trashed;
+            (
+                folder.space,
+                folder.project,
+                folder.ancestor_folders,
+                folder.write_locked,
+                is_trashed_replay,
+            )
         } else {
-            folder.lifecycle != Lifecycle::Active
+            let trashed_account = corpus::metadata_account(call, &read_scope);
+            let trashed = call
+                .registry
+                .catalog
+                .trashed_folder_ancestry(trashed_account, project.reference.clone())
+                .await?;
+            if trashed.reference != project.reference {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let space = call
+                .registry
+                .catalog
+                .space(call.budget(), project.scope.space_id.clone())
+                .await?;
+            project.scope.check(&space.history)?;
+            (
+                space.space,
+                trashed.project,
+                trashed.ancestors,
+                trashed.write_locked,
+                true,
+            )
         };
-        if folder.reference != project.reference
-            || folder.space.id != project.scope.space_id
-            || lifecycle_hidden
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let is_trashed_replay = allow_trashed_replay && folder.lifecycle == Lifecycle::Trashed;
-        (
-            folder.space,
-            folder.ancestor_folders,
-            folder.write_locked,
-            is_trashed_replay,
-        )
-    } else {
-        let trashed_account =
-            notarium_core::ports::AccountContext::new(read_scope.auth().clone(), call.budget());
-        let trashed = call
-            .registry
-            .catalog
-            .trashed_folder_ancestry(trashed_account, project.reference.clone())
-            .await?;
-        if trashed.reference != project.reference {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let space = call
-            .registry
-            .catalog
-            .space(call.budget(), project.scope.space_id.clone())
-            .await?;
-        project.scope.check(&space.history)?;
-        (space.space, trashed.ancestors, trashed.write_locked, true)
-    };
+    if active_project.as_ref() != Some(&project.reference.folder_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     if !is_trashed_replay {
         let live = call
             .registry
             .catalog
-            .project(write_scope.clone(), project.reference.clone())
+            .project(read_scope.clone(), project.reference.clone())
             .await?;
         if live.folder != project.reference {
             return Err(invalid(ValidationReason::SourceMismatch));
         }
     }
+    let (witness_call, witness_scope) = provider_ctx.unwrap_or((call, &read_scope));
+    let live_witness_scope = if witness_call.is_in_app() {
+        witness_call.invalidate_provider_selection(&witness_scope.scope().space_id);
+        witness_call
+            .confine_scope(witness_scope.clone())
+            .await
+            .map_err(|err| witness_call.collapse_hidden(err))?
+    } else {
+        witness_scope.clone()
+    };
     corpus::admit_folder_write(
-        call,
-        &read_scope,
+        witness_call,
+        &live_witness_scope,
         &project.reference,
-        &ancestor_folders,
+        active_project.as_ref(),
         DocClass::UserDoc,
     )
-    .await?;
+    .await
+    .map_err(|err| witness_call.collapse_hidden(err))?;
+    witness_call.record_folder_scope(FolderEgressScope {
+        space_id: project.scope.space_id.clone(),
+        project: active_project.clone(),
+    })?;
+    witness_call.record_class_scope(ClassEgressScope {
+        space_id: project.scope.space_id.clone(),
+        project: active_project.clone(),
+        class: DocClass::UserDoc,
+    })?;
     let facts = ResourceFacts {
         space,
         class: DocClass::UserDoc,
-        project: Some(project.reference.folder_id.clone()),
+        project: active_project,
         ancestor_folders,
+        space_ability: false,
         folder_write_locked: write_locked,
         note: None,
     };
     write_scope.auth().authorize_direct_write(&facts, &facts)?;
-    let path = if is_trashed_replay {
-        String::new()
-    } else {
-        folder_base(call, &write_scope, &project.reference.folder_id)
-            .await?
-            .path
-    };
     Ok(CreatePlacement {
         project,
         read_scope,
         write_scope,
-        path,
         replayed: allow_trashed_replay,
     })
 }
@@ -405,7 +429,7 @@ impl PreparedDraft {
 
 fn item_command(
     call: &ToolCallContext<'_>,
-    project: &CreateProject,
+    project: &ProjectRoute,
     draft: &NoteDraft,
     position: u16,
     item_hash: Option<ContentDigest>,
@@ -505,17 +529,17 @@ struct PreparedLink {
     target: LinkTarget,
 }
 
-async fn prepare_links(
+async fn resolve_draft_targets(
     call: &ToolCallContext<'_>,
     provider: Option<&ToolCallContext<'_>>,
     scope: &SpaceContext,
     source_project: Option<&FolderId>,
     draft: &PreparedDraft,
-) -> Result<Vec<PreparedLink>, PortError> {
-    let mut links = Vec::with_capacity(draft.draft.links.len());
+) -> Result<Vec<(LinkTarget, Option<FolderId>, Option<DocClass>)>, PortError> {
+    let mut targets = Vec::with_capacity(draft.draft.links.len());
     for link in &draft.draft.links {
         let refreshed_scope = call.refresh_space(scope)?;
-        let (target, _) = organize::resolve_target(
+        let resolved = organize::resolve_target(
             call,
             provider,
             &refreshed_scope,
@@ -525,12 +549,9 @@ async fn prepare_links(
             link.to_title.as_deref(),
         )
         .await?;
-        links.push(PreparedLink {
-            relation: link.relation.clone(),
-            target,
-        });
+        targets.push(resolved);
     }
-    Ok(links)
+    Ok(targets)
 }
 
 fn link_lines(
@@ -586,6 +607,28 @@ fn carrier_with_links(
     Ok((carrier, Some(block)))
 }
 
+use notarium_core::ports::mcp_journal::{
+    CreateLinkTargetsPlan as JournaledCreateLinkTargets,
+    CreatePathSuffixPlan as JournaledCreatePath,
+};
+
+// A per-item key can outlive the request's project route. A new pin
+// may hide the ancestors used in the original prefix comparison.
+async fn witness_journaled_prefix(
+    call: &ToolCallContext<'_>,
+    project: &ProjectRoute,
+    path: &str,
+    previously_probed: bool,
+) -> Result<(), PortError> {
+    if previously_probed {
+        let scope = call.confined_space(project.scope.clone()).await?;
+        corpus::witness_space_metadata(call, &scope)?;
+        return Ok(());
+    }
+    let _ = corpus::witness_create_prefix_probe(call, project, path).await?;
+    Ok(())
+}
+
 async fn prepare_links_journaled(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
@@ -594,9 +637,17 @@ async fn prepare_links_journaled(
     let source_project = Some(&placement.project.reference.folder_id);
     if !draft.draft.links.iter().any(|link| link.to.is_some()) {
         let scope = call.refresh_space(&placement.read_scope)?;
-        return prepare_links(call, None, &scope, source_project, draft).await;
+        let targets = resolve_draft_targets(call, None, &scope, source_project, draft).await?;
+        return Ok(targets
+            .into_iter()
+            .zip(&draft.draft.links)
+            .map(|((target, _, _), link)| PreparedLink {
+                relation: link.relation.clone(),
+                target,
+            })
+            .collect());
     }
-    let (targets, replayed): (Vec<NoteId>, bool) = call
+    let (planned, replayed) = call
         .journal_plan_with_key(
             "create_link_targets",
             &draft.command.key,
@@ -604,16 +655,13 @@ async fn prepare_links_journaled(
             || async {
                 let read_scope = call.refresh_space(&placement.read_scope)?;
                 let write_scope = call.refresh_space(&placement.write_scope)?;
-                let suffix = super::resolve_create_path_suffix(
+                let (suffix, probed) = corpus::resolve_create_project_path_suffix(
                     call,
-                    &write_scope,
-                    &placement.project.reference.folder_id,
-                    &placement.path,
-                    placement.project.project_prefix_digest,
+                    &placement.project,
                     &draft.raw_path,
                 )
                 .await?;
-                corpus::authorize_nearest_folder_write(
+                let (_, _, anchor_drifted) = corpus::authorize_nearest_folder_write(
                     call,
                     &read_scope,
                     &write_scope,
@@ -623,25 +671,39 @@ async fn prepare_links_journaled(
                 )
                 .await?;
                 let resolved =
-                    prepare_links(call, None, &read_scope, source_project, draft).await?;
-                Ok(resolved
+                    resolve_draft_targets(call, None, &read_scope, source_project, draft).await?;
+                let targets = resolved
                     .into_iter()
-                    .filter_map(|link| match link.target {
-                        LinkTarget::Note(note) => Some(note),
-                        LinkTarget::AuthoredName(_) | LinkTarget::Folder(_) => None,
+                    .filter_map(|(target, project, class)| match (target, class) {
+                        (LinkTarget::Note(note), Some(class)) => Some((note, project, class)),
+                        _ => None,
                     })
-                    .collect())
+                    .collect();
+                Ok(JournaledCreateLinkTargets {
+                    targets,
+                    space_metadata_probed: probed || anchor_drifted,
+                })
             },
         )
         .await?;
-    let mut stable = targets.into_iter();
+    if replayed {
+        witness_journaled_prefix(
+            call,
+            &placement.project,
+            &draft.raw_path,
+            planned.space_metadata_probed,
+        )
+        .await?;
+    }
+    let mut stable = planned.targets.into_iter();
     let mut links = Vec::with_capacity(draft.draft.links.len());
+    let mut created_meta_verified = false;
     for link in &draft.draft.links {
         let scope = call.refresh_space(&placement.read_scope)?;
         let target = match (link.to.as_deref(), link.to_title.as_deref()) {
             (Some(raw), None) => {
                 let expected = NoteId::parse(raw)?;
-                let note = stable
+                let (note, _, _) = stable
                     .next()
                     .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
                 if note != expected {
@@ -659,37 +721,56 @@ async fn prepare_links_journaled(
                     )
                     .await
                     {
-                        Ok((target, _)) => target,
+                        Ok((target, _, _)) => target,
                         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                            let created_meta = super::metadata_snapshot(
-                                call,
-                                &scope,
-                                &draft.note,
-                                None,
-                                notarium_core::receipt::CausalBasis::Await(Default::default()),
-                            )
-                            .await?;
-                            if super::is_note_metadata_hidden(&created_meta.metadata, true) {
-                                return Err(DomainError::ResourceNotFound.into());
-                            }
-                            created_meta.metadata.listing(scope.auth())?;
-                            corpus::admit_note_metadata_write(call, &scope, &created_meta.metadata)
-                                .await?;
-                            super::authorize_metadata_note_write(&scope, &created_meta.metadata)?;
                             let observed = super::metadata_snapshot(
                                 call,
-                                &call.refresh_space(&scope)?,
+                                &scope,
                                 &note,
                                 None,
-                                notarium_core::receipt::CausalBasis::Await(Default::default()),
+                                CausalBasis::Await(Default::default()),
                             )
                             .await?;
-                            if observed.metadata.lifecycle() != Lifecycle::Trashed {
+                            if observed.metadata.lifecycle() != Lifecycle::Trashed
+                                || super::is_note_metadata_hidden(&observed.metadata, true)
+                            {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             observed.metadata.listing(scope.auth())?;
                             corpus::admit_note_metadata_write(call, &scope, &observed.metadata)
                                 .await?;
+                            call.record_note_metadata(&observed.metadata)?;
+                            if !created_meta_verified {
+                                let write_scope = if call.is_in_app() {
+                                    call.refresh_space(&placement.write_scope)?
+                                } else {
+                                    scope.clone()
+                                };
+                                let created_meta = super::metadata_snapshot(
+                                    call,
+                                    &write_scope,
+                                    &draft.note,
+                                    None,
+                                    CausalBasis::Await(Default::default()),
+                                )
+                                .await?;
+                                if super::is_note_metadata_hidden(&created_meta.metadata, true) {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                created_meta.metadata.listing(write_scope.auth())?;
+                                corpus::admit_note_metadata_write(
+                                    call,
+                                    &write_scope,
+                                    &created_meta.metadata,
+                                )
+                                .await?;
+                                call.record_note_metadata(&created_meta.metadata)?;
+                                super::authorize_metadata_note_write(
+                                    &write_scope,
+                                    &created_meta.metadata,
+                                )?;
+                                created_meta_verified = true;
+                            }
                             LinkTarget::Note(note)
                         }
                         Err(error) => return Err(error),
@@ -699,7 +780,7 @@ async fn prepare_links_journaled(
                 }
             }
             (None, Some(title)) => {
-                let (target, _) = organize::resolve_target(
+                let (target, _, _) = organize::resolve_target(
                     call,
                     None,
                     &scope,
@@ -724,18 +805,14 @@ async fn prepare_links_journaled(
     Ok(links)
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct JournaledCreatePath {
-    stripped_segments: u16,
-    raw_path_digest: ContentDigest,
-}
-
 async fn execute(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
-    prepared: &PreparedDraft,
-) -> Result<(Committed<NoteRevision>, FolderId), PortError> {
+    prepared: PreparedDraft,
+    links: Vec<PreparedLink>,
+    writer_error: Option<&mut Option<DomainError>>,
+    mut needs_reconfine: Option<&mut bool>,
+) -> Result<CreatedDraft, PortError> {
     let scope = call.refresh_space(&placement.write_scope)?;
     let project_id = placement.project.reference.folder_id.clone();
     let (suffix, suffix_replayed) = if !prepared.raw_path.is_empty()
@@ -752,12 +829,9 @@ async fn execute(
                 &prepared.command.key,
                 prepared.command.hash,
                 || async {
-                    let suffix = super::resolve_create_path_suffix(
+                    let (suffix, probed) = corpus::resolve_create_project_path_suffix(
                         call,
-                        &scope,
-                        &project_id,
-                        &placement.path,
-                        placement.project.project_prefix_digest,
+                        &placement.project,
                         &prepared.raw_path,
                     )
                     .await?;
@@ -768,6 +842,7 @@ async fn execute(
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                     Ok(JournaledCreatePath {
                         stripped_segments,
+                        space_metadata_probed: probed,
                         raw_path_digest,
                     })
                 },
@@ -776,21 +851,25 @@ async fn execute(
         if planned.raw_path_digest != raw_path_digest {
             return Err(DomainError::IdempotencyKeyReused.into());
         }
+        if replayed {
+            witness_journaled_prefix(
+                call,
+                &placement.project,
+                &prepared.raw_path,
+                planned.space_metadata_probed,
+            )
+            .await?;
+        }
         let suffix = super::strip_leading_segments(&prepared.raw_path, planned.stripped_segments)?;
         (suffix, replayed)
     } else {
-        (
-            super::resolve_create_path_suffix(
-                call,
-                &scope,
-                &project_id,
-                &placement.path,
-                placement.project.project_prefix_digest,
-                &prepared.raw_path,
-            )
-            .await?,
-            false,
+        let (suffix, _) = corpus::resolve_create_project_path_suffix(
+            call,
+            &placement.project,
+            &prepared.raw_path,
         )
+        .await?;
+        (suffix, false)
     };
     super::admit_destination_anchor_for_replay(
         call,
@@ -802,19 +881,31 @@ async fn execute(
     )
     .await?;
     let destination = if suffix.is_empty() {
-        notarium_core::ports::NoteDestination::Existing(Some(project_id))
+        notarium_core::ports::NoteDestination::Existing(Some(project_id.clone()))
     } else {
         notarium_core::ports::NoteDestination::EnsureSuffix {
-            base: Some(project_id),
-            suffix,
+            base: Some(project_id.clone()),
+            suffix: suffix.clone(),
         }
+    };
+    let proof = || Mutation {
+        identity: prepared.command.clone(),
+        preconditions: Preconditions::default(),
+        input: notarium_core::ports::CreateNoteAtProof {
+            note: prepared.note.clone(),
+            destination: destination.clone(),
+            slug: prepared.slug.clone(),
+            class: DocClass::UserDoc,
+            carrier_digest: notarium_syntax::content_digest(&prepared.carrier),
+            folder_page: prepared.folder_page,
+        },
     };
     let write = Mutation {
         identity: prepared.command.clone(),
         preconditions: Preconditions::default(),
         input: notarium_core::ports::CreateNoteAt {
             note: prepared.note.clone(),
-            destination,
+            destination: destination.clone(),
             slug: prepared.slug.clone(),
             class: DocClass::UserDoc,
             carrier: prepared.carrier.clone(),
@@ -829,46 +920,168 @@ async fn execute(
         CausalBasis::Await(Default::default()),
     )
     .await?;
-    let writer = call.corpus_writer(scope.clone()).await?;
-    let committed = call.registry.engine.create_note_at(writer, write).await?;
+    // A project may have been marked below the original destination since
+    // commit. Only a read-only receipt lookup may use the caller's live scope.
+    let mut unpinned_post_scope = call.refresh_space(&placement.read_scope)?;
+    let receipt = if (placement.replayed || suffix_replayed)
+        && matches!(call.target, EgressTarget::ExternalMcp)
+    {
+        if let Some(flag) = needs_reconfine.as_deref_mut() {
+            *flag = true;
+        }
+        let writer = call.corpus_writer(unpinned_post_scope.clone()).await?;
+        unpinned_post_scope = call.post_write_scope(&writer)?;
+        call.registry
+            .engine
+            .replay_create_note_at(writer, proof())
+            .await?
+    } else {
+        None
+    };
+    let is_batch = writer_error.is_some();
+    let committed = if let Some(committed) = receipt {
+        committed
+    } else {
+        let unpinned = call.refresh_space(&placement.read_scope)?;
+        let writer = if let Some(cached) = writer_error {
+            if let Some(err) = cached.as_ref() {
+                return Err(PortError::Domain(err.clone()));
+            }
+            if let Some(flag) = needs_reconfine.as_deref_mut() {
+                *flag = true;
+            }
+            match call.corpus_writer(unpinned).await {
+                Ok(writer) => {
+                    unpinned_post_scope = call.post_write_scope(&writer)?;
+                    writer
+                        .restrict_to_project(&placement.project.reference)
+                        .map_err(|err| call.collapse_hidden(err.into()))?
+                }
+                Err(PortError::Domain(err))
+                    if matches!(err, DomainError::SpaceReadOnly)
+                        || corpus::provider_hidden(&PortError::Domain(err.clone())) =>
+                {
+                    *cached = Some(err.clone());
+                    return Err(PortError::Domain(err));
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            if let Some(flag) = needs_reconfine {
+                *flag = true;
+            }
+            let writer = call.corpus_writer(unpinned).await?;
+            unpinned_post_scope = call.post_write_scope(&writer)?;
+            writer
+                .restrict_to_project(&placement.project.reference)
+                .map_err(|err| call.collapse_hidden(err.into()))?
+        };
+        call.registry.engine.create_note_at(writer, write).await?
+    };
+    const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
+    if is_batch {
+        let project_key = ToolCallContext::journal_key(&call.request_key, "create_project");
+        let link_targets_key =
+            ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
+        let path_suffix_key =
+            ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
+        call.mark_batch_item_outcomes(
+            &[&project_key, &link_targets_key, &path_suffix_key],
+            committed.replayed,
+        );
+    } else {
+        call.mark_write_outcome(committed.replayed);
+    }
+    super::check_note_receipt(
+        LABEL,
+        placement.write_scope.scope(),
+        &prepared.note,
+        committed.receipt.scope(),
+        &committed.value.note,
+    )?;
     if committed.replayed && !checked_before {
+        let receipt_error = |error| {
+            super::finish_commit_receipt_error(
+                LABEL,
+                !call.has_real_commit(),
+                call.collapse_hidden(error),
+            )
+        };
+        let wide = if call.is_in_app() {
+            call.confine_post_write_scope(unpinned_post_scope)
+                .await
+                .map_err(receipt_error)?
+        } else {
+            unpinned_post_scope
+        };
+        let replay_scope = if call.is_in_app() {
+            wide.clone()
+                .restrict_to_project(&placement.project.reference)
+                .map_err(|err| receipt_error(err.into()))?
+        } else {
+            wide.clone()
+        };
+        unpinned_post_scope = wide;
         super::verify_note_replay_write(
             call,
-            &scope,
+            &replay_scope,
             &prepared.note,
             false,
             CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
         )
-        .await?;
+        .await
+        .map_err(receipt_error)?;
     }
-    call.mark_committed();
     let parent = committed.value.parent.clone();
     let committed = Committed {
         value: committed.value.note_revision(),
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    Ok((committed, parent))
+    Ok(CreatedDraft {
+        prepared,
+        links,
+        committed,
+        parent,
+        post_scope: unpinned_post_scope,
+    })
 }
 
 async fn result(
-    call: &mut ToolCallContext<'_>,
+    call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
-    prepared: &PreparedDraft,
-    committed: Committed<NoteRevision>,
-    parent: FolderId,
+    draft: &CreatedDraft,
 ) -> Result<Value, PortError> {
+    const LABEL: &str = "notarium.mcp.note-receipt.v1";
+    let receipt_error = |error| {
+        super::finish_commit_receipt_error(
+            LABEL,
+            !call.has_real_commit(),
+            call.collapse_hidden(error),
+        )
+    };
+    let prepared = &draft.prepared;
     let note = &prepared.note;
-    let scope = call
-        .refresh_space(&placement.write_scope)
-        .map_err(|error| post_commit_error("notarium.mcp.note-receipt.v1", error))?;
-    let mut result = receipt_result(call, scope, note, committed, "created").await?;
+    let confined = if call.is_in_app() {
+        let wide = call
+            .confine_post_write_scope(draft.post_scope.clone())
+            .await
+            .map_err(receipt_error)?;
+        wide.restrict_to_project(&placement.project.reference)
+            .map_err(|err| receipt_error(err.into()))?
+    } else {
+        draft.post_scope.clone()
+    };
+    let mut result =
+        super::read_confined_note_receipt(call, &confined, note, &draft.committed, "created")
+            .await
+            .map_err(receipt_error)?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(prepared.draft.body.len());
         result["bodyHash"] = json!(notarium_syntax::content_digest(&prepared.draft.body));
         if prepared.folder_page && matches!(call.target, EgressTarget::ExternalMcp) {
             result["folderPage"] =
-                json!({ "status": "present", "folderId": parent, "noteId": note });
+                json!({ "status": "present", "folderId": draft.parent, "noteId": note });
         }
     }
     Ok(result)
@@ -880,43 +1093,20 @@ pub(super) async fn create_one(
 ) -> Result<Value, PortError> {
     let input: CreateInput = decode(raw)?;
     validate_draft_syntax(&input.draft, input.folder_page)?;
-    let pre_commit = call.egress_checkpoint();
-    let prepared_commit: Result<
-        (
-            CreatePlacement,
-            PreparedDraft,
-            Committed<NoteRevision>,
-            FolderId,
-        ),
-        PortError,
-    > = async {
-        let placement = placement(
-            call,
-            &input.project,
-            Some(CreatePrecheck {
-                draft_path: input.draft.path.as_deref(),
-                folder_page: input.folder_page,
-                links: &input.draft.links,
-            }),
-        )
-        .await?;
-        let prepared =
-            PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-        prepare_links_journaled(call, &placement, &prepared).await?;
-        let (committed, parent) = execute(call, &placement, &prepared).await?;
-        Ok((placement, prepared, committed, parent))
-    }
-    .await;
-    let (placement, prepared, committed, parent) = match prepared_commit {
-        Ok(ok) => ok,
-        Err(error) => {
-            if !call.has_committed() {
-                call.rollback_egress(pre_commit);
-            }
-            return Err(error);
-        }
-    };
-    result(call, &placement, &prepared, committed, parent).await
+    let placement = placement(
+        call,
+        &input.project,
+        Some(CreatePrecheck {
+            draft_path: input.draft.path.as_deref(),
+            folder_page: input.folder_page,
+            links: &input.draft.links,
+        }),
+    )
+    .await?;
+    let prepared = PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
+    let links = prepare_links_journaled(call, &placement, &prepared).await?;
+    let draft = execute(call, &placement, prepared, links, None, None).await?;
+    Box::pin(result(call, &placement, &draft)).await
 }
 
 struct CreatedDraft {
@@ -924,56 +1114,87 @@ struct CreatedDraft {
     links: Vec<PreparedLink>,
     committed: Committed<NoteRevision>,
     parent: FolderId,
+    post_scope: SpaceContext,
 }
 
-async fn create_draft(
+struct StagedDraft {
+    prepared: PreparedDraft,
+    links: Vec<PreparedLink>,
+}
+
+async fn prepare_batch_draft(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     index: u16,
     raw: Value,
-) -> Result<CreatedDraft, PortError> {
+) -> Result<StagedDraft, PortError> {
     let bytes = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
-    let prepared = PreparedDraft::new(call, placement, decode(raw)?, false, index, Some(hash))?;
+    let draft = decode(raw)?;
+    let prepared = PreparedDraft::new(call, placement, draft, false, index, Some(hash))?;
     let links = prepare_links_journaled(call, placement, &prepared).await?;
+    Ok(StagedDraft { prepared, links })
+}
+
+async fn commit_batch_draft(
+    call: &ToolCallContext<'_>,
+    placement: &mut CreatePlacement,
+    staged: StagedDraft,
+    writer_error: &mut Option<DomainError>,
+    needs_reconfine: &mut bool,
+) -> Result<CreatedDraft, PortError> {
+    let StagedDraft { prepared, links } = staged;
     let link_targets_key =
         ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
     let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
-    let (committed, parent) = match execute(call, placement, &prepared).await {
-        Ok(values) => values,
-        Err(error) => {
-            if crate::mcp::should_abort_tentative_plans(&error) {
+    if let Some(err) = writer_error.as_ref() {
+        let port_err = PortError::Domain(err.clone());
+        if crate::mcp::should_abort_tentative_plans(&port_err) {
+            call.abort_tentative_key(link_targets_key).await;
+            call.abort_tentative_key(path_suffix_key).await;
+        }
+        return Err(port_err);
+    }
+    if *needs_reconfine && call.is_in_app() {
+        // Re-confine only after a prior draft actually acquired a writer lease.
+        *needs_reconfine = false;
+        let reconfined: Result<(), PortError> = async {
+            placement.read_scope = call
+                .confine_post_write_scope(placement.read_scope.clone())
+                .await?;
+            placement.write_scope = call.confine_scope(placement.write_scope.clone()).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = reconfined {
+            if let PortError::Domain(domain) = &err
+                && (matches!(domain, DomainError::SpaceReadOnly) || corpus::provider_hidden(&err))
+            {
+                *writer_error = Some(domain.clone());
+            }
+            if crate::mcp::should_abort_tentative_plans(&err) {
                 call.abort_tentative_key(link_targets_key).await;
                 call.abort_tentative_key(path_suffix_key).await;
             }
-            return Err(error);
+            return Err(err);
         }
-    };
-    let post_commit_integrity = |reason: &str| {
-        PortError::Unavailable(
-            OperationalFailure::new(
-                derive_digest("notarium.mcp.create-notes-batch.v1", &[reason.as_bytes()]),
-                CommitEffect::Unknown,
-                RetryAdvice::RetrySameCommand,
-                true,
-            )
-            .expect("same-command retry has durable identity"),
-        )
-    };
-    placement
-        .write_scope
-        .scope()
-        .check(committed.receipt.scope())
-        .map_err(|_| post_commit_integrity("receipt_scope_mismatch"))?;
-    if committed.value.note != prepared.note {
-        return Err(post_commit_integrity("receipt_note_mismatch"));
     }
-    Ok(CreatedDraft {
+    let result = execute(
+        call,
+        placement,
         prepared,
         links,
-        committed,
-        parent,
-    })
+        Some(writer_error),
+        Some(needs_reconfine),
+    )
+    .await;
+    if let Err(error) = &result
+        && crate::mcp::should_abort_tentative_plans(error)
+    {
+        call.abort_tentative_key(link_targets_key).await;
+        call.abort_tentative_key(path_suffix_key).await;
+    }
+    result
 }
 
 async fn resolve_batch_links(
@@ -981,7 +1202,7 @@ async fn resolve_batch_links(
     placement: &CreatePlacement,
     draft: &CreatedDraft,
     titles: &BTreeMap<String, BTreeSet<NoteId>>,
-) -> Result<Option<Committed<NoteRevision>>, PortError> {
+) -> Result<Option<(Committed<NoteRevision>, SpaceContext)>, PortError> {
     let Some(block) = draft.prepared.link_block else {
         return Ok(None);
     };
@@ -1022,25 +1243,22 @@ async fn resolve_batch_links(
         )
         .await?;
     let bindings_key = ToolCallContext::journal_key(&command.key, "create_link_bindings");
-    let header = notarium_syntax::carrier::Carrier::scan(&draft.prepared.carrier)?;
-    let resolved = link_lines(&draft.links, &bindings)?;
-    let resolved = notarium_syntax::lines::convert_lf(&resolved, header.eol);
-    if resolved == block.slice(&draft.prepared.carrier)? {
-        call.mark_batch_item_committed(&bindings_key);
-        return Ok(None);
-    }
-    let mut identity = command.clone();
-    identity.key = derive_key(
-        "notarium.mcp.create-note-link-resolution.v1",
-        &[
-            identity.key.as_str().as_bytes(),
-            notarium_syntax::content_digest(&resolved).as_bytes(),
-        ],
-    );
-    let scope = call
-        .space(placement.project.scope.clone())?
-        .restrict_to_project(&placement.project.reference)?;
-    let edited = async {
+    let edited: Result<Option<(Committed<NoteRevision>, SpaceContext)>, PortError> = async {
+        let header = notarium_syntax::carrier::Carrier::scan(&draft.prepared.carrier)?;
+        let resolved = link_lines(&draft.links, &bindings)?;
+        let resolved = notarium_syntax::lines::convert_lf(&resolved, header.eol);
+        if resolved == block.slice(&draft.prepared.carrier)? {
+            return Ok(None);
+        }
+        let mut identity = command.clone();
+        identity.key = derive_key(
+            "notarium.mcp.create-note-link-resolution.v1",
+            &[
+                identity.key.as_str().as_bytes(),
+                notarium_syntax::content_digest(&resolved).as_bytes(),
+            ],
+        );
+        let unpinned_scope = call.confined_space(placement.project.scope.clone()).await?;
         let updated_block = ByteSpan::new(block.start(), block.start() + resolved.len())?;
         let plan = patch::plan(
             &draft.prepared.carrier,
@@ -1051,29 +1269,64 @@ async fn resolve_batch_links(
             &patch::apply(&draft.prepared.carrier, &plan)?,
             updated_block,
         )?;
-        call.registry
+        let preconditions = Preconditions {
+            revision: Some(draft.committed.value.revision.clone()),
+            ..Preconditions::default()
+        };
+        // The link upgrade has a separate receipt. Its acknowledgement can
+        // also be lost before the source directory becomes a project.
+        if draft.committed.replayed && matches!(call.target, EgressTarget::ExternalMcp) {
+            let current = call.refresh_space(&placement.read_scope)?;
+            let writer = call.corpus_writer(current).await?;
+            let post_scope = call.post_write_scope(&writer)?;
+            if let Some(committed) = call
+                .registry
+                .engine
+                .replay_note_write(
+                    writer,
+                    Mutation {
+                        identity: identity.clone(),
+                        preconditions: preconditions.clone(),
+                        input: notarium_core::ports::NoteWriteProof::Edit {
+                            note: draft.prepared.note.clone(),
+                            plan_digest: patch::plan_digest(&plan),
+                        },
+                    },
+                )
+                .await?
+            {
+                return Ok(Some((committed, post_scope)));
+            }
+        }
+        let writer = call.corpus_writer(unpinned_scope).await?;
+        let post_scope = call.post_write_scope(&writer)?;
+        let writer = writer.restrict_to_project(&placement.project.reference)?;
+        let committed = call
+            .registry
             .engine
             .edit_note(
-                call.corpus_writer(scope).await?,
+                writer,
                 Mutation {
                     identity,
-                    preconditions: Preconditions {
-                        revision: Some(draft.committed.value.revision.clone()),
-                        ..Preconditions::default()
-                    },
+                    preconditions,
                     input: EditNote {
                         note: draft.prepared.note.clone(),
                         plan,
                     },
                 },
             )
-            .await
+            .await?;
+        Ok(Some((committed, post_scope)))
     }
     .await;
     match edited {
-        Ok(committed) => {
-            call.mark_batch_item_committed(&bindings_key);
-            Ok(Some(committed))
+        Ok(Some((committed, post_scope))) => {
+            call.mark_batch_item_outcome(&bindings_key, committed.replayed);
+            Ok(Some((committed, post_scope)))
+        }
+        Ok(None) => {
+            call.mark_batch_item_outcome(&bindings_key, draft.committed.replayed);
+            Ok(None)
         }
         Err(error) => {
             if crate::mcp::should_abort_tentative_plans(&error) {
@@ -1158,26 +1411,189 @@ pub(in crate::mcp) fn batch_operational_error(
     }
 }
 
+async fn render_created_batch(
+    call: &ToolCallContext<'_>,
+    placement: &CreatePlacement,
+    items: Vec<(usize, CreatedDraft, Option<&'static str>)>,
+    results: &mut [Option<Value>],
+) -> Result<(), PortError> {
+    const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
+    if items.is_empty() {
+        return Ok(());
+    }
+    let receipt_error = |error| {
+        super::finish_commit_receipt_error(
+            LABEL,
+            !call.has_real_commit(),
+            call.collapse_hidden(error),
+        )
+    };
+    let mismatch = || post_commit_error(LABEL, invalid(ValidationReason::SourceMismatch));
+    for (_, draft, _) in &items {
+        super::check_note_receipt(
+            LABEL,
+            draft.post_scope.scope(),
+            &draft.prepared.note,
+            draft.committed.receipt.scope(),
+            &draft.committed.value.note,
+        )?;
+    }
+    if !call.is_in_app() {
+        for (index, draft, link_error) in items {
+            let mut value = json!({
+                "noteId": draft.committed.value.note,
+                "versionToken": draft.committed.value.revision,
+                "outcome": "created",
+                "bodyBytes": draft.prepared.draft.body.len(),
+                "bodyHash": notarium_syntax::content_digest(&draft.prepared.draft.body),
+                "index": index,
+                "ok": true,
+            });
+            if let Some(error) = link_error {
+                value["linkError"] = json!(error);
+            }
+            results[index] = Some(value);
+        }
+        return Ok(());
+    }
+    let batch_unpinned = items
+        .last()
+        .map(|(_, draft, _)| draft.post_scope.clone())
+        .unwrap_or_else(|| placement.read_scope.clone());
+    let wide = call
+        .confine_post_write_scope(batch_unpinned)
+        .await
+        .map_err(receipt_error)?;
+    let confined = wide
+        .restrict_to_project(&placement.project.reference)
+        .map_err(|err| receipt_error(err.into()))?;
+    let mut exact_requests = Vec::with_capacity(items.len());
+    for (_, draft, _) in &items {
+        let receipts = ReceiptSet::new([draft.committed.receipt.clone()])
+            .map_err(|err| post_commit_error(LABEL, err.into()))?;
+        exact_requests.push(notarium_core::ports::GetNote {
+            note: draft.prepared.note.clone(),
+            revision: Some(draft.committed.value.revision.clone()),
+            causal: CausalBasis::Exact(receipts),
+        });
+    }
+    let exact_metas = match call
+        .registry
+        .engine
+        .get_note_metadata_batch(confined.clone(), exact_requests)
+        .await
+    {
+        Ok(metas) if metas.len() == items.len() => metas,
+        Ok(_) => return Err(mismatch()),
+        Err(err) if corpus::hidden(&err) => vec![None; items.len()],
+        Err(err) => return Err(receipt_error(err)),
+    };
+    let confined = call
+        .confine_post_write_scope(confined)
+        .await
+        .map_err(receipt_error)?;
+    for ((index, draft, link_error), maybe_meta) in items.into_iter().zip(exact_metas) {
+        let note = draft.prepared.note;
+        if let Some(current) = maybe_meta {
+            if current.reference().space_id != confined.scope().space_id
+                || current.reference().note_id != note
+                || current.revision() != &draft.committed.value.revision
+            {
+                return Err(mismatch());
+            }
+            if super::is_note_metadata_hidden(&current, true) {
+                return Err(receipt_error(DomainError::ResourceNotFound.into()));
+            }
+            match corpus::note_metadata(call, &confined, &current).await {
+                Ok(()) => {
+                    let mut value = json!({
+                        "noteId": draft.committed.value.note,
+                        "versionToken": draft.committed.value.revision,
+                        "outcome": "created",
+                        "bodyBytes": draft.prepared.draft.body.len(),
+                        "bodyHash": notarium_syntax::content_digest(&draft.prepared.draft.body),
+                        "index": index,
+                        "ok": true,
+                    });
+                    if let Some(error) = link_error {
+                        value["linkError"] = json!(error);
+                    }
+                    results[index] = Some(value);
+                    continue;
+                }
+                Err(err) if corpus::hidden(&err) => {}
+                Err(err) => return Err(receipt_error(err)),
+            }
+        }
+        results[index] = Some(json!({
+            "outcome": "created",
+            "index": index,
+            "ok": true,
+        }));
+    }
+    Ok(())
+}
+
 pub(super) async fn create_many(
     call: &mut ToolCallContext<'_>,
     raw: Value,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
     let input: BatchInput = decode(raw)?;
-    let pre_placement = call.egress_checkpoint();
-    let placement = match placement(call, &input.project, None).await {
-        Ok(placement) => placement,
-        Err(error) => {
-            call.rollback_egress(pre_placement);
-            return Err(error);
+    let mut placement = placement(call, &input.project, None).await?;
+    let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
+    let abort_item = |call: &ToolCallContext<'_>, error: PortError| -> PortError {
+        if call.has_committed() {
+            super::finish_commit_receipt_error(
+                LABEL,
+                !call.has_real_commit(),
+                call.collapse_hidden(error),
+            )
+        } else {
+            call.collapse_hidden(error)
         }
     };
-    let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
-    let mut created = Vec::with_capacity(input.notes.len());
-    // Commit independently before treating any generated ID as a valid target.
+    // Pass 1: validate drafts and resolve all pre-existing link targets across
+    // the full batch before any irreversible canonical write, so an egress
+    // budget overflow aborts cleanly with `BudgetExceeded` and zero creates.
+    let mut staged = Vec::with_capacity(input.notes.len());
     for (index, raw) in input.notes.into_iter().enumerate() {
-        let item_checkpoint = call.egress_checkpoint();
-        match create_draft(call, &placement, index as u16, raw).await {
+        match Box::pin(prepare_batch_draft(call, &placement, index as u16, raw)).await {
+            Ok(item) => staged.push(Ok(item)),
+            Err(error) => {
+                if !call.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && let PortError::Domain(domain) = error
+                {
+                    staged.push(Err(domain));
+                } else {
+                    return Err(abort_item(call, error));
+                }
+            }
+        }
+    }
+    let mut created = Vec::with_capacity(staged.len());
+    let mut writer_error: Option<DomainError> = None;
+    let mut needs_reconfine = false;
+    // Pass 2: commit each prepared item independently before treating any
+    // generated ID as a valid intra-batch target.
+    for row in staged {
+        let item = match row {
+            Ok(item) => item,
+            Err(domain) => {
+                created.push(Err(domain));
+                continue;
+            }
+        };
+        match Box::pin(commit_batch_draft(
+            call,
+            &mut placement,
+            item,
+            &mut writer_error,
+            &mut needs_reconfine,
+        ))
+        .await
+        {
             Ok(item) => {
                 titles
                     .entry(lookup_key(&item.prepared.title))
@@ -1186,69 +1602,63 @@ pub(super) async fn create_many(
                 created.push(Ok(item));
             }
             Err(error) => {
-                call.rollback_egress(item_checkpoint);
-                if call.egress_overflowed() {
-                    return Err(if call.has_committed() {
-                        post_commit_error(LABEL, error)
-                    } else {
-                        error
-                    });
-                }
-                match batch_operational_error(LABEL, error, call.has_committed()) {
-                    PortError::Domain(domain)
-                        if !matches!(
-                            domain,
-                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                        ) =>
-                    {
-                        created.push(Err(domain));
-                    }
-                    operational => return Err(operational),
+                if !call.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && let PortError::Domain(domain) = error
+                {
+                    created.push(Err(domain));
+                } else {
+                    return Err(abort_item(call, error));
                 }
             }
         }
     }
-    let mut results = Vec::with_capacity(created.len());
+    let mut results = vec![None; created.len()];
+    let mut ready_to_render = Vec::with_capacity(created.len());
     for (index, row) in created.into_iter().enumerate() {
-        let draft = match row {
+        let mut draft = match row {
             Ok(draft) => draft,
             Err(error) => {
-                results.push(json!({ "index": index, "ok": false, "error": error.code() }));
+                let code = call.batch_domain_error_code(&error);
+                results[index] = Some(json!({ "index": index, "ok": false, "error": code }));
                 continue;
             }
         };
-        let link_checkpoint = call.egress_checkpoint();
-        let (committed, link_error) =
-            match resolve_batch_links(call, &placement, &draft, &titles).await {
-                Ok(Some(committed)) => (committed, None),
-                Ok(None) => (draft.committed, None),
-                Err(error) => {
-                    call.rollback_egress(link_checkpoint);
-                    if call.egress_overflowed() {
-                        return Err(post_commit_error(LABEL, error));
-                    }
-                    match batch_operational_error(LABEL, error, true) {
-                        PortError::Domain(domain)
-                            if !matches!(
-                                domain,
-                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                            ) =>
-                        {
-                            (draft.committed, Some(domain.code()))
-                        }
-                        operational => return Err(operational),
-                    }
+        let link_error = match resolve_batch_links(call, &placement, &draft, &titles).await {
+            Ok(Some((committed, post_scope))) => {
+                draft.committed = committed;
+                draft.post_scope = post_scope;
+                None
+            }
+            Ok(None) => None,
+            Err(error) => {
+                if !call.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && let PortError::Domain(ref domain) = error
+                {
+                    Some(call.batch_domain_error_code(domain))
+                } else {
+                    return Err(abort_item(call, error));
                 }
-            };
-        let mut value = result(call, &placement, &draft.prepared, committed, draft.parent).await?;
-        if let Some(error) = link_error {
-            value["linkError"] = json!(error);
-        }
-        value["index"] = json!(index);
-        value["ok"] = json!(true);
-        results.push(value);
+            }
+        };
+        ready_to_render.push((index, draft, link_error));
     }
-    if !call.has_real_commit() {
+    let any_succeeded = !ready_to_render.is_empty();
+    if any_succeeded {
+        Box::pin(render_created_batch(
+            call,
+            &placement,
+            ready_to_render,
+            &mut results,
+        ))
+        .await?;
+    }
+    let results = results
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    if !any_succeeded {
         call.abort_tentative_plans().await;
     }
     Ok(json!({ "results": results }))
@@ -1369,13 +1779,23 @@ mod tests {
             PortError::Unavailable(f)
                 if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
         ));
+        assert_eq!(
+            super::super::finish_commit_receipt_error(label, true, rate_limited.clone()),
+            rate_limited
+        );
         assert!(matches!(
             post_commit_error(label, rate_limited),
             PortError::Unavailable(f)
                 if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
         ));
+        let mismatch = invalid(ValidationReason::SourceMismatch);
+        let failure = post_commit_error(label, mismatch.clone());
+        assert_eq!(
+            super::super::finish_commit_receipt_error(label, true, mismatch),
+            failure
+        );
         assert!(matches!(
-            post_commit_error(label, invalid(ValidationReason::SourceMismatch)),
+            failure,
             PortError::Unavailable(f)
                 if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
         ));

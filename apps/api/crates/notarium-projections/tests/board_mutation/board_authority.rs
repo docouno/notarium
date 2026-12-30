@@ -25,13 +25,21 @@ use notarium_projections::ProjectionEngine;
 
 use super::{CanonicalStore, ProjectorRuntime, budget, mutation, open_space, random_bytes, sync};
 
+mod project_reads;
+
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    board_move_envelope_validates_before_receipts(store, runtime).await;
     implicit_root_source(store, runtime).await;
-    stale_board_aggregate(store, runtime).await;
+    for recursive in [false, true] {
+        stale_board_aggregate(store, runtime, recursive).await;
+    }
     hidden_stale_board_aggregate(store, runtime).await;
     hidden_board_overflow(store, runtime).await;
     graph_settlement_requires_full_space_access(store, runtime).await;
-    scoped_board_refresh(store, runtime).await;
+    for nested in [false, true] {
+        scoped_board_refresh(store, runtime, nested).await;
+    }
+    Box::pin(project_reads::exercise(store, runtime)).await;
     mixed_provider_ceiling_board_hides_unranked_cards(store, runtime).await;
     ack_retry_delivers_the_published_change(store, runtime).await;
     reopened_feed_refreshes_the_published_command(store, runtime).await;
@@ -44,6 +52,141 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     Box::pin(keeper_readonly_abilities_isolation_on_changes_events_and_graph(store, runtime)).await;
     Box::pin(hard_purge_of_current_schema_clears_without_resurrecting_superseded(store, runtime))
         .await;
+}
+
+async fn board_move_envelope_validates_before_receipts(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    use notarium_core::{
+        ids::{LineageEpoch, PrincipalId},
+        ports::{AbilityScope, Preconditions},
+    };
+
+    let (scope, owner) = open_space(store).await;
+    let project = folder(store, &owner, None, "envelope-project", true)
+        .await
+        .unwrap();
+    let (view, carrier) = create_view(
+        store,
+        &owner,
+        &project,
+        "envelope-board",
+        "board",
+        "{scope: project}",
+        "group_by: status\nfilter: {exists: status}\n",
+    )
+    .await;
+    let card = create_note(
+        store,
+        &owner,
+        Some(project),
+        "envelope-card",
+        "---\nstatus: todo\n---\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    let mut request = mutation(
+        &owner,
+        MoveBoardCard {
+            view,
+            note: card.note,
+            group: group("done"),
+            before: None,
+            after: None,
+            fields: BTreeMap::from([("status".into(), Some(YamlValue::String("done".into())))]),
+            expected_note: card.revision.clone(),
+            expected_view: carrier.revision.clone(),
+            expected_rank: RankExpectation::Absent,
+        },
+    );
+    request.preconditions = Preconditions {
+        revision: Some(card.revision),
+        lease: Some(LeaseEpoch::ZERO),
+        lineage: Some(LineageEpoch::ZERO),
+        ..Default::default()
+    };
+    let unsupported = [
+        Preconditions {
+            ability_scope: Some(AbilityScope::Space(scope.space_id.clone())),
+            ..request.preconditions.clone()
+        },
+        Preconditions {
+            schema_revision: Some(None),
+            ..request.preconditions.clone()
+        },
+        Preconditions {
+            schema_revision: Some(Some(carrier.revision)),
+            ..request.preconditions.clone()
+        },
+    ];
+    let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    for preconditions in &unsupported {
+        let mut invalid = request.clone();
+        invalid.preconditions = preconditions.clone();
+        let mut wrong_identity = invalid.clone();
+        wrong_identity.identity.actor = PrincipalId::from_bytes(random_bytes());
+        assert!(matches!(
+            store.move_board_card(owner.clone(), wrong_identity).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ));
+        for resources_exist in [true, false] {
+            if !resources_exist {
+                invalid.input.note = NoteId::from_bytes(random_bytes());
+                invalid.input.view.note = NoteId::from_bytes(random_bytes());
+            }
+            for _ in 0..2 {
+                let error = store
+                    .move_board_card(owner.clone(), invalid.clone())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if diagnostic.reason == ValidationReason::InvalidState),
+                    "unsupported board envelope must fail before resource lookup: {error:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        before
+    );
+
+    // The rejected attempts must leave the key available for a valid board move.
+    let committed = store
+        .move_board_card(owner.clone(), request.clone())
+        .await
+        .unwrap();
+    assert!(!committed.replayed);
+    let replayed = store
+        .move_board_card(owner.clone(), request.clone())
+        .await
+        .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.receipt, committed.receipt);
+    assert_eq!(
+        replayed.value.revision.revision,
+        committed.value.revision.revision
+    );
+    for preconditions in unsupported {
+        let mut invalid = request.clone();
+        invalid.preconditions = preconditions;
+        let error = store
+            .move_board_card(owner.clone(), invalid)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState),
+            "unsupported board envelope must fail before receipt lookup: {error:?}"
+        );
+    }
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        committed.receipt.seq()
+    );
 }
 
 async fn ack_retry_delivers_the_published_change(
@@ -400,7 +543,11 @@ async fn implicit_root_source(store: &CanonicalStore, runtime: &ProjectorRuntime
     }
 }
 
-async fn stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+async fn stale_board_aggregate(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+    recursive: bool,
+) {
     let (scope, owner) = open_space(store).await;
     let project = folder(store, &owner, None, "project", true).await.unwrap();
     let (view, _) = create_view(
@@ -409,7 +556,11 @@ async fn stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntim
         &project,
         "event-board",
         "board",
-        "{scope: project}",
+        if recursive {
+            "{scope: project}"
+        } else {
+            "{scope: project, recursive: false}"
+        },
         "group_by: status\n",
     )
     .await;
@@ -483,11 +634,16 @@ async fn stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntim
     );
     request.preconditions.revision = Some(card.revision);
     let moved = store.move_note(owner.clone(), request).await.unwrap();
-    assert!(
-        !engine
-            .is_live_visible(&subscriber, &card.note)
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &subscriber,
+                std::slice::from_ref(&card.note),
+                Default::default()
+            )
             .await
-            .unwrap()
+            .unwrap(),
+        vec![false]
     );
     {
         let held = tokio::time::timeout(Duration::from_secs(5), pause.reached())
@@ -549,10 +705,10 @@ async fn stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntim
     })
     .await
     .expect("receive the marker without a stale BoardDelta");
-    assert!(
-        resync,
-        "a new receive still yields the payload-free refresh"
-    );
+    // A project grant covers the whole direct source, so a cancelled
+    // receive must retain its refresh. A recursive source is scoped and
+    // the subscriber no longer has access to the affected card.
+    assert_eq!(resync, !recursive);
 }
 
 async fn hidden_stale_board_aggregate(store: &CanonicalStore, runtime: &ProjectorRuntime) {
@@ -609,17 +765,16 @@ async fn hidden_stale_board_aggregate(store: &CanonicalStore, runtime: &Projecto
     let engine = runtime.engine();
     let bus = engine.event_bus();
     let subscriber = project_pat(&owner, &project);
-    assert!(
-        !engine
-            .is_live_visible(&subscriber, &hidden_view.note)
-            .await
-            .unwrap()
-    );
-    assert!(
+    assert_eq!(
         engine
-            .is_live_visible(&subscriber, &cross_project.note)
+            .filter_live_visible(
+                &subscriber,
+                &[hidden_view.note.clone(), cross_project.note.clone()],
+                Default::default(),
+            )
             .await
-            .unwrap()
+            .unwrap(),
+        vec![false, true]
     );
     assert!(
         query(&engine, subscriber.clone(), retargeted.clone())
@@ -851,21 +1006,34 @@ async fn hidden_board_overflow(store: &CanonicalStore, runtime: &ProjectorRuntim
     .expect("another project receives no board refresh");
 }
 
-async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime, nested: bool) {
     let (scope, owner) = open_space(store).await;
     let project = folder(store, &owner, None, "visible-project", true)
         .await
         .unwrap();
-    let outside = folder(store, &owner, None, "hidden-project", true)
-        .await
-        .unwrap();
+    let outside = folder(
+        store,
+        &owner,
+        nested.then(|| project.clone()),
+        "hidden-project",
+        true,
+    )
+    .await
+    .unwrap();
+    // When the source classes exactly match the grant, only a nested
+    // project boundary prevents delivery of an unfiltered aggregate.
+    let source = if nested {
+        "{scope: project, classes: [user-doc]}"
+    } else {
+        "{scope: space, classes: [user-doc, profile]}"
+    };
     let (view, carrier) = create_view(
         store,
         &owner,
         &project,
         "space-board",
         "board",
-        "{scope: space, classes: [user-doc, profile]}",
+        source,
         "group_by: status\nfilter: {exists: status}\n",
     )
     .await;
@@ -885,10 +1053,38 @@ async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime
         "---\nstatus: todo\n---\n".into(),
     )
     .await;
+    let mut scoped_ids = BTreeSet::from([visible.note.clone()]);
+    if nested {
+        let loose = folder(store, &owner, Some(project.clone()), "loose", false)
+            .await
+            .unwrap();
+        let local = create_note(
+            store,
+            &owner,
+            Some(loose),
+            "loose-card",
+            "---\nstatus: todo\n---\n".into(),
+        )
+        .await;
+        scoped_ids.insert(local.note);
+    }
     sync(store, runtime, &scope).await;
 
     let engine = runtime.engine();
     let bus = engine.event_bus();
+    let ids = |page: ViewResult| {
+        page.rows
+            .items
+            .into_iter()
+            .map(|row| row.card.document.provenance().reference().note_id.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let mut all_ids = scoped_ids.clone();
+    all_ids.insert(hidden.note.clone());
+    assert_eq!(
+        ids(query(&engine, owner.clone(), view.clone()).await.unwrap()),
+        all_ids
+    );
     let mut grants = owner.auth().spaces().clone();
     let grant = grants.get_mut(&scope.space_id).unwrap();
     grant.project_root = Some(project);
@@ -899,16 +1095,7 @@ async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime
     let page = query(&engine, subscriber.clone(), view.clone())
         .await
         .unwrap();
-    assert_eq!(page.rows.items.len(), 1);
-    assert_eq!(
-        page.rows.items[0]
-            .card
-            .document
-            .provenance()
-            .reference()
-            .note_id,
-        visible.note
-    );
+    assert_eq!(ids(page), scoped_ids);
     let after = ChangeCursor {
         scope: scope.clone(),
         after: store.read_space(&scope.space_id).await.unwrap().last_seq,
@@ -1554,7 +1741,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         )
         .await
         .unwrap();
-    let _doc_note = create_note(
+    let active_doc = create_note(
         store,
         &ab_owner,
         Some(doc_proj.clone()),
@@ -1564,6 +1751,59 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     .await;
     sync(store, runtime, &ab_scope).await;
 
+    let candidates = [space_skill_id.clone(), active_doc.note.clone()];
+    for (folder, exclude_space_service, expected) in [
+        (None, false, [true, true]),
+        (None, true, [false, true]),
+        (Some(&doc_proj), false, [false, true]),
+    ] {
+        let placement = notarium_core::ports::NotePlacementFilter {
+            folder,
+            exclude_space_service,
+        };
+        assert_eq!(
+            engine
+                .filter_live_visible(&ab_owner, &candidates, placement)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let docs = folder(store, &ab_owner, Some(doc_proj.clone()), "inner-docs", true)
+        .await
+        .unwrap();
+    let nested = create_note(
+        store,
+        &ab_owner,
+        Some(docs.clone()),
+        "inside-docs",
+        "# Inside\n".into(),
+    )
+    .await;
+    sync(store, runtime, &ab_scope).await;
+    let exact = ab_owner
+        .clone()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: ab_scope.space_id.clone(),
+            folder_id: docs.clone(),
+        })
+        .unwrap();
+    for (filter, expected) in [(&doc_proj, false), (&docs, true)] {
+        assert_eq!(
+            engine
+                .filter_live_visible(
+                    &exact,
+                    std::slice::from_ref(&nested.note),
+                    notarium_core::ports::NotePlacementFilter {
+                        folder: Some(filter),
+                        exclude_space_service: false
+                    }
+                )
+                .await
+                .unwrap(),
+            [expected]
+        );
+    }
     let ab_provider_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),
@@ -1597,11 +1837,16 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     let ab_ctx = SpaceContext::new(ab_agent_auth.clone(), ab_scope.clone(), budget()).unwrap();
     // Strict project confinement: even while skill_proj is active, space-level
     // `.abilities/space-skill.md` MUST be hidden from projections AND canonical.
-    assert!(
-        !engine
-            .is_live_visible(&ab_ctx, &space_skill_id)
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &ab_ctx,
+                std::slice::from_ref(&space_skill_id),
+                Default::default()
+            )
             .await
             .unwrap(),
+        vec![false],
         "space-level .abilities Skill must stay hidden from project-confined provider"
     );
     assert!(
@@ -2489,7 +2734,7 @@ async fn graph_settlement_requires_full_space_access(
     let mut grants = owner.auth().spaces().clone();
     let limited = grants.get_mut(&scope.space_id).unwrap();
     limited.role = SpaceRole::Viewer;
-    limited.read_classes = BTreeSet::from([DocClass::Profile]);
+    limited.read_classes = BTreeSet::from([DocClass::AgentMemory]);
     let principal = owner.auth().for_pat(grants).unwrap();
     let ctx = SpaceContext::new(principal, scope.clone(), budget()).unwrap();
     let class_stream = bus.subscribe(ctx, after).await.unwrap();
@@ -2518,8 +2763,8 @@ async fn graph_settlement_requires_full_space_access(
                     note: visible.clone(),
                     parent: Some(project),
                     slug: "visible-graph-note".into(),
-                    class: DocClass::Profile,
-                    carrier: "# Visible".into(),
+                    class: DocClass::AgentMemory,
+                    carrier: "---\nclass: agent-memory\n---\n# Visible".into(),
                 },
             ),
         )
@@ -2672,6 +2917,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         auth::{EngineAuthContext, VerifiedHuman},
         ids::{GrantId, InstallationId, ProjectionGeneration},
         model::NoteRef,
+        ports::{MarkProject, NoteReadPort},
     };
     use notarium_projections::{NoteLinkDirection, ProjectionConfig};
 
@@ -2707,7 +2953,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     let shared = folder(&store, &author, None, ".abilities", false)
         .await
         .unwrap();
-    let private = folder(&store, &author, Some(sibling), ".abilities", false)
+    let private = folder(&store, &author, Some(sibling.clone()), ".abilities", false)
         .await
         .unwrap();
     let skill = NoteId::from_bytes(random_bytes());
@@ -2719,7 +2965,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
                 CreateNote {
                     folder_page: false,
                     note: skill.clone(),
-                    parent: Some(shared.clone()),
+                    parent: Some(private.clone()),
                     slug: "shared-skill".into(),
                     class: DocClass::Skill,
                     carrier: "---\nkind: skill\nname: shared-skill\n---\nShared skill.\n".into(),
@@ -2728,23 +2974,43 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         )
         .await
         .unwrap();
-    let keeper = SpaceContext::new(
-        owner
-            .auth()
-            .for_keeper(
-                AgentRunId::from_bytes(random_bytes()),
-                scope.space_id.clone(),
-                Some(project),
-                BTreeSet::from([NoteRef {
-                    space_id: scope.space_id.clone(),
-                    note_id: skill.clone(),
-                }]),
-            )
-            .unwrap(),
-        scope.clone(),
-        budget(),
-    )
-    .unwrap();
+    let keeper_for = |project| {
+        SpaceContext::new(
+            owner
+                .auth()
+                .for_keeper(
+                    AgentRunId::from_bytes(random_bytes()),
+                    scope.space_id.clone(),
+                    Some(project),
+                    BTreeSet::from([NoteRef {
+                        space_id: scope.space_id.clone(),
+                        note_id: skill.clone(),
+                    }]),
+                )
+                .unwrap(),
+            scope.clone(),
+            budget(),
+        )
+        .unwrap()
+    };
+    let keeper = keeper_for(sibling.clone());
+    let request = |revision| notarium_core::ports::GetNote {
+        note: skill.clone(),
+        revision,
+        causal: causal(),
+    };
+    // No root project yet. Moving the whole directory leaves the original
+    // Skill revision intact, but does not make it a Space ability.
+    assert!(store.get_note(keeper.clone(), request(None)).await.is_ok());
+    let ordinary = folder(&store, &author, None, "ordinary", false)
+        .await
+        .unwrap();
+    let mut revision = store
+        .resolve_folder_path(author.clone(), Some(sibling.clone()), ".abilities".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
     let runtime = ProjectorRuntime::start_sqlite(
         store.clone(),
         super::projection_context(),
@@ -2756,10 +3022,200 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     .unwrap();
     sync(&store, &runtime, &scope).await;
     let engine = runtime.engine();
+    for (parent, visible) in [(ordinary, false), (sibling, true)] {
+        sync(&store, &runtime, &scope).await;
+        let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+        let mut change = mutation(
+            &author,
+            notarium_core::ports::MoveFolder {
+                folder: private.clone(),
+                new_parent: Some(parent),
+            },
+        );
+        change.preconditions.revision = Some(revision);
+        revision = store
+            .move_folder(author.clone(), change)
+            .await
+            .unwrap()
+            .into_value()
+            .revision;
+        let meta = store.get_note_metadata(keeper.clone(), request(None)).await;
+        let body = store
+            .get_note(
+                keeper.clone(),
+                request(Some(created.value.revision.clone())),
+            )
+            .await;
+        let snapshot = engine
+            .acquire_snapshot(keeper.clone(), causal())
+            .await
+            .unwrap();
+        assert!(snapshot.lookup(&skill).unwrap().is_none());
+        assert!(matches!(
+            engine
+                .note_links(
+                    keeper.clone(),
+                    &skill,
+                    NoteLinkDirection::Outgoing,
+                    None,
+                    PageLimit::new(1).unwrap()
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        if visible {
+            meta.unwrap();
+            body.unwrap();
+        } else {
+            assert!(matches!(
+                meta,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ));
+            assert!(matches!(
+                body,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ));
+        }
+    }
+    let mut transfer = mutation(
+        &author,
+        MoveNote {
+            note: skill.clone(),
+            parent: Some(shared.clone()),
+            slug: "shared-skill".into(),
+        },
+    );
+    transfer.preconditions.revision = Some(created.value.revision);
+    let created = store.move_note(author.clone(), transfer).await.unwrap();
+    let keeper = keeper_for(project);
+    let home = store
+        .resolve_folder_path(author.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mark = mutation(
+        &author,
+        MarkProject {
+            folder: home.reference.folder_id.clone(),
+            project_slug: "keeper-home".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(home.revision);
+    store.mark_project(author.clone(), mark).await.unwrap();
+    let home_keeper = keeper_for(home.reference.folder_id.clone());
+    for reader in [&keeper, &home_keeper] {
+        let read = store.get_note(reader.clone(), request(None)).await.unwrap();
+        assert_eq!(read.parent, None);
+        assert_eq!(read.provenance.unwrap().path, ".abilities/shared-skill.md");
+        let meta = store
+            .get_note_metadata(
+                reader.clone(),
+                request(Some(created.value.revision.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.parent, None);
+        let seed = store
+            .read_changes(
+                reader.clone(),
+                ChangeRead::Seed {
+                    scope: scope.clone(),
+                    cutoff: None,
+                    limit: PageLimit::new(200).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let ChangeReadResult::Seed(seed) = seed else {
+            panic!("expected seed")
+        };
+        let row = seed
+            .notes
+            .iter()
+            .find(|row| row.document.reference().note_id == skill)
+            .unwrap();
+        assert_eq!(row.parent, None);
+    }
+    assert_eq!(
+        store
+            .get_note(author.clone(), request(None))
+            .await
+            .unwrap()
+            .parent,
+        Some(shared.clone())
+    );
+    sync(&store, &runtime, &scope).await;
     let snapshot = || engine.acquire_snapshot(keeper.clone(), causal());
     let initial = snapshot().await.unwrap();
     assert!(initial.lookup(&skill).unwrap().is_some());
+    // The individual Skill grant does not expand the root project's folder
+    // search mask or the project vocabulary.
+    let root_snapshot = engine
+        .acquire_snapshot(home_keeper.clone(), causal())
+        .await
+        .unwrap();
+    assert!(root_snapshot.lookup(&skill).unwrap().is_some());
+    for (folder, expected) in [(None, true), (Some(&home.reference.folder_id), false)] {
+        assert_eq!(
+            engine
+                .filter_live_visible(
+                    &home_keeper,
+                    std::slice::from_ref(&skill),
+                    notarium_core::ports::NotePlacementFilter {
+                        folder,
+                        exclude_space_service: false
+                    }
+                )
+                .await
+                .unwrap(),
+            [expected]
+        );
+    }
+    assert_eq!(
+        root_snapshot
+            .folder_subtree(&home.reference.folder_id)
+            .await
+            .unwrap()
+            .count(),
+        0
+    );
+    let counts = engine
+        .note_reads()
+        .project_note_counts(home_keeper.clone(), home.reference.clone(), causal(), None)
+        .await
+        .unwrap();
+    assert!(counts.counts.is_empty());
+    assert!(counts.known_tags.is_empty());
 
+    let (skills, _) = create_view(
+        &store,
+        &author,
+        &home.reference.folder_id,
+        "home-skills",
+        "table",
+        "{scope: folder, folder: '/', classes: [skill]}",
+        "",
+    )
+    .await;
+    sync(&store, &runtime, &scope).await;
+    assert_eq!(
+        query(&engine, author.clone(), skills.clone())
+            .await
+            .unwrap()
+            .rows
+            .items
+            .len(),
+        1
+    );
+    assert!(
+        query(&engine, home_keeper.clone(), skills)
+            .await
+            .unwrap()
+            .rows
+            .items
+            .is_empty()
+    );
     let relocate = |parent, revision| {
         let mut request = mutation(
             &author,
@@ -2774,17 +3230,31 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     };
     let moved = relocate(private, created.value.revision).await.unwrap();
     sync(&store, &runtime, &scope).await;
-    assert!(!engine.is_live_visible(&keeper, &skill).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(&keeper, std::slice::from_ref(&skill), Default::default())
+            .await
+            .unwrap(),
+        vec![false]
+    );
     assert!(initial.lookup(&skill).unwrap().is_none());
     let current = snapshot().await.unwrap();
     assert_eq!(current.cut().projected_seq, moved.receipt.seq());
     assert_eq!(current.cut().canonical_seq, current.cut().projected_seq);
     assert!(current.lookup(&skill).unwrap().is_none());
 
+    let returned_revision;
     {
         let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
         let returned = relocate(shared, moved.value.revision).await.unwrap();
-        assert!(engine.is_live_visible(&keeper, &skill).await.unwrap());
+        returned_revision = returned.value.revision;
+        assert_eq!(
+            engine
+                .filter_live_visible(&keeper, std::slice::from_ref(&skill), Default::default())
+                .await
+                .unwrap(),
+            vec![true]
+        );
         let lagging = snapshot().await.unwrap();
         assert_eq!(lagging.cut().canonical_seq, returned.receipt.seq());
         assert_eq!(lagging.cut().projected_seq, moved.receipt.seq());
@@ -2804,6 +3274,73 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     }
     sync(&store, &runtime, &scope).await;
     assert!(snapshot().await.unwrap().lookup(&skill).unwrap().is_some());
+
+    // A folder board excludes individually visible Space skills, including
+    // when deciding whether to deliver a resync notice to this subscriber.
+    let (board, view) = create_view(
+        &store,
+        &author,
+        &home.reference.folder_id,
+        "home-board",
+        "board",
+        "{scope: folder, folder: '/', classes: [skill]}",
+        "group_by: status\n",
+    )
+    .await;
+    sync(&store, &runtime, &scope).await;
+    let after = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let mut stream = engine
+        .event_bus()
+        .subscribe(
+            home_keeper,
+            ChangeCursor {
+                scope: scope.clone(),
+                after,
+            },
+        )
+        .await
+        .unwrap();
+    let moved = store
+        .move_board_card(
+            author.clone(),
+            mutation(
+                &author,
+                MoveBoardCard {
+                    view: board,
+                    note: skill.clone(),
+                    group: group("doing"),
+                    before: None,
+                    after: None,
+                    fields: BTreeMap::from([(
+                        "status".into(),
+                        Some(YamlValue::String("doing".into())),
+                    )]),
+                    expected_note: returned_revision,
+                    expected_view: view.revision,
+                    expected_rank: RankExpectation::Absent,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    create_note(&store, &author, None, "sentinel", "# Sentinel".into()).await;
+    sync(&store, &runtime, &scope).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = stream.next().await.unwrap().unwrap();
+            if event.seq > moved.receipt.seq() {
+                break;
+            }
+            assert!(!matches!(
+                event.kind,
+                SpaceEventKind::Board(_) | SpaceEventKind::ResyncRequired
+            ));
+        }
+    })
+    .await
+    .unwrap();
+    drop(stream);
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }

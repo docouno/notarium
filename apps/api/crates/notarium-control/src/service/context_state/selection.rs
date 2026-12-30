@@ -179,13 +179,14 @@ struct BootstrapFavCursor {
     space: SpaceId,
     note: NoteId,
 }
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BootstrapCursor {
     version: u8,
     scope: ContentDigest,
     after: i64,
-    #[serde(default)]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     fav_after: Option<BootstrapFavCursor>,
 }
 #[derive(sqlx::FromRow)]
@@ -1136,5 +1137,46 @@ impl ContextAdminPort for ControlService {
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<FavoriteInfo>> {
         Box::pin(Self::list_favorites(self, ctx, page))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_cursor_requires_explicit_fav_after_field() {
+        let scope = ContentDigest::from_bytes([7; 32]);
+        let missing = serde_json::json!({
+            "version": 1,
+            "scope": scope,
+            "after": 0,
+        });
+        assert!(
+            serde_json::from_value::<BootstrapCursor>(missing).is_err(),
+            "BootstrapCursor must reject JSON omitting fav_after"
+        );
+
+        let explicit_null = serde_json::json!({
+            "version": 1,
+            "scope": scope,
+            "after": 0,
+            "fav_after": null,
+        });
+        let parsed: BootstrapCursor = serde_json::from_value(explicit_null).unwrap();
+        assert!(parsed.fav_after.is_none());
+
+        let with_fav = serde_json::json!({
+            "version": 1,
+            "scope": scope,
+            "after": 2,
+            "fav_after": {
+                "rank": 5,
+                "space": SpaceId::from_bytes([1; 16]),
+                "note": NoteId::from_bytes([2; 16]),
+            },
+        });
+        let parsed_fav: BootstrapCursor = serde_json::from_value(with_fav).unwrap();
+        assert_eq!(parsed_fav.fav_after.unwrap().rank, 5);
     }
 }

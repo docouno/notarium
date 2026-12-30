@@ -19,8 +19,10 @@ struct Cursor {
     version: u8,
     owner: PrincipalId,
     kind: String,
+    #[serde(deserialize_with = "deserialize_required_option")]
     resource: Option<ProviderResourceId>,
     owner_revision: i64,
+    #[serde(deserialize_with = "deserialize_required_option")]
     resource_revision: Option<i64>,
     last: String,
 }
@@ -101,6 +103,13 @@ impl ProviderService {
                     } else {
                         None
                     };
+                    let last_valid = |last: &str| match kind {
+                        "credentials" => CredentialId::parse(last).is_ok(),
+                        "resources" => ProviderResourceId::parse(last).is_ok(),
+                        "models" => ModelProfileId::parse(last).is_ok(),
+                        "attachments" => RequestId::parse(last).is_ok(),
+                        _ => false,
+                    };
                     if old.as_ref().is_some_and(|old| {
                         old.version != 1
                             || old.owner != *ctx.auth().principal()
@@ -110,6 +119,7 @@ impl ProviderService {
                             || old.resource_revision != resource_revision
                             || old.last.is_empty()
                             || old.last.len() > 2048
+                            || !last_valid(&old.last)
                     }) {
                         return Err(invalid(ValidationReason::CursorStale));
                     }

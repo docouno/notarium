@@ -106,6 +106,299 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     assert_eq!(payload["viewRowsTruncated"], true);
     assert_eq!(payload["links"]["edges"][0]["from"], note);
 
+    // Real `get_note` path (concise and detailed) with a valid `nota` view
+    // strictly straddling the 32 KiB display cap must keep `content` present
+    // while dropping `[nota view]` atomically (never severing `viewRef`), and
+    // a slightly shorter note whose `[nota view]` fits must retain intact JSON
+    // and `viewRef` directly inside `content`.
+    let check_bounded_json_and_views = |label: &str, text: &str| -> Value {
+        let mut rest = text;
+        let mut merged = serde_json::Map::new();
+        let mut blocks = 0usize;
+        while let Some(start) = rest.find("```json\n") {
+            let after = &rest[start + "```json\n".len()..];
+            let end = after
+                .find("\n```")
+                .unwrap_or_else(|| panic!("{label}: unterminated json fence: {text}"));
+            let parsed: Value = serde_json::from_str(&after[..end])
+                .unwrap_or_else(|e| panic!("{label}: invalid json block ({e}): {}", &after[..end]));
+            if let Some(obj) = parsed.as_object() {
+                for (k, v) in obj {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            blocks += 1;
+            rest = &after[end + "\n```".len()..];
+        }
+        assert!(
+            blocks > 0,
+            "{label}: expected at least one valid json block"
+        );
+        let content = merged
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{label}: expected `content` field in bounded display"));
+        for line in content.lines() {
+            if let Some(raw_view) = line.strip_prefix("[nota view] ") {
+                let parsed: Value = serde_json::from_str(raw_view)
+                    .unwrap_or_else(|e| panic!("{label}: severed [nota view] line ({e}): {line}"));
+                assert!(
+                    parsed.get("viewRef").and_then(Value::as_str).is_some(),
+                    "{label}: missing intact viewRef in {line}"
+                );
+            } else {
+                assert!(
+                    !line.contains("[nota view]"),
+                    "{label}: partial [nota view] prefix survived truncation: {line}"
+                );
+            }
+        }
+        Value::Object(merged)
+    };
+
+    // First create a probe note so we measure the exact post-overhead `content`
+    // truncation cut independently for `concise` and `detailed`, then build
+    // notes whose `[nota view]` respectively straddles and fits under 32 KiB.
+    let probe_prefix = 34_000usize;
+    let make_view_body = |title: &str, prefix_len: usize| {
+        format!(
+            "# {title}\n\n{}\n\n```nota\nname: Boundary table\ntype: table\n```\n\n{}\n",
+            "A".repeat(prefix_len),
+            "B".repeat(1_200),
+        )
+    };
+    let probe_created = call(
+        fixture,
+        account,
+        143,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Probe", probe_prefix),
+        }),
+    )
+    .await
+    .unwrap();
+    let probe_note_id = probe_created.structured_content["noteId"].as_str().unwrap();
+    let probe_concise = call(
+        fixture,
+        account,
+        144,
+        "get_note",
+        json!({"ref": probe_note_id, "responseFormat": "concise"}),
+    )
+    .await
+    .unwrap();
+    let probe_detailed = call(
+        fixture,
+        account,
+        151,
+        "get_note",
+        json!({"ref": probe_note_id, "responseFormat": "detailed"}),
+    )
+    .await
+    .unwrap();
+    // Measure the exact post-overhead `content` cut offset and the serialized
+    // `"viewRef":"..."` value position independently for `concise` and
+    // `detailed` (`detailed` carries `outline`/`links`/`views` metadata and
+    // `"status":"incomplete"` inside the `[nota view]` JSON line).
+    let truncated_suffix_len = "…[truncated]".len();
+    let view_ref_key = "\"viewRef\":\"";
+    let measure_cut =
+        |label: &str, probe: &notarium_agents::mcp::McpToolResult| -> (usize, usize) {
+            let raw_parsed = check_bounded_json_and_views(label, &probe.content[0].text);
+            let raw_content = raw_parsed["content"].as_str().unwrap();
+            let raw_view_pos = raw_content
+                .find("[nota view] ")
+                .unwrap_or_else(|| panic!("{label} raw display must embed [nota view] line"));
+            let raw_view_ref_val_pos = raw_view_pos
+                + raw_content[raw_view_pos..]
+                    .find(view_ref_key)
+                    .unwrap_or_else(|| panic!("{label} [nota view] line must include viewRef"))
+                + view_ref_key.len();
+            let bounded = probe.bounded_display_for_test(32 * 1024, 16_384);
+            let bounded_parsed = check_bounded_json_and_views(label, &bounded);
+            assert_eq!(bounded_parsed["displayTruncated"], true);
+            let bounded_content = bounded_parsed["content"].as_str().unwrap();
+            assert!(bounded_content.ends_with("…[truncated]"));
+            let cut_pos = bounded_content.len() - truncated_suffix_len;
+            (raw_view_ref_val_pos, cut_pos)
+        };
+    let (concise_raw_ref_pos, concise_cut_pos) = measure_cut("concise", &probe_concise);
+    let (detailed_raw_ref_pos, detailed_cut_pos) = measure_cut("detailed", &probe_detailed);
+    // Place `[nota view]` so `cut_pos` lands ~18 bytes inside the actual
+    // `viewRef` value (accounting for JSON quote escaping inside the line) for
+    // BOTH `concise` and `detailed`.
+    let straddle_prefix = usize::try_from(
+        probe_prefix as isize + (concise_cut_pos as isize - (concise_raw_ref_pos as isize + 18)),
+    )
+    .expect("concise straddle prefix must stay positive");
+    let detailed_straddle_prefix = usize::try_from(
+        probe_prefix as isize + (detailed_cut_pos as isize - (detailed_raw_ref_pos as isize + 18)),
+    )
+    .expect("detailed straddle prefix must stay positive");
+    let fit_prefix = detailed_straddle_prefix.saturating_sub(400);
+
+    let assert_cut_inside_view_ref = |label: &str, raw_content: &str, cut_pos: usize| {
+        let view_start = raw_content.find("[nota view] ").unwrap();
+        let ref_val_start =
+            view_start + raw_content[view_start..].find(view_ref_key).unwrap() + view_ref_key.len();
+        let ref_val_end = ref_val_start + raw_content[ref_val_start..].find('"').unwrap();
+        assert!(
+            ref_val_start + 8 < cut_pos && cut_pos + 8 < ref_val_end,
+            "{label} fixture must land cut strictly inside viewRef value (ref={ref_val_start}..{ref_val_end}, cut={cut_pos})"
+        );
+    };
+
+    let straddle_created = call(
+        fixture,
+        account,
+        145,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Strad", straddle_prefix),
+        }),
+    )
+    .await
+    .unwrap();
+    let straddle_note_id = straddle_created.structured_content["noteId"]
+        .as_str()
+        .unwrap();
+    let concise_straddle = call(
+        fixture,
+        account,
+        146,
+        "get_note",
+        json!({"ref": straddle_note_id, "responseFormat": "concise"}),
+    )
+    .await
+    .unwrap();
+    let concise_raw_straddle =
+        check_bounded_json_and_views("concise raw straddle", &concise_straddle.content[0].text);
+    assert_cut_inside_view_ref(
+        "concise",
+        concise_raw_straddle["content"].as_str().unwrap(),
+        concise_cut_pos,
+    );
+    let bounded_concise = concise_straddle.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_concise.len() <= 32 * 1024);
+    let parsed_concise =
+        check_bounded_json_and_views("get_note concise straddle", &bounded_concise);
+    assert_eq!(parsed_concise["displayTruncated"], true);
+    let concise_content = parsed_concise["content"].as_str().unwrap();
+    assert!(concise_content.ends_with("…[truncated]"));
+    assert!(
+        !concise_content.contains("[nota view]"),
+        "straddling [nota view] must be dropped atomically rather than severed"
+    );
+
+    let detailed_straddle_created = call(
+        fixture,
+        account,
+        152,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Detal", detailed_straddle_prefix),
+        }),
+    )
+    .await
+    .unwrap();
+    let detailed_straddle_note_id = detailed_straddle_created.structured_content["noteId"]
+        .as_str()
+        .unwrap();
+    let detailed_straddle = call(
+        fixture,
+        account,
+        150,
+        "get_note",
+        json!({"ref": detailed_straddle_note_id, "responseFormat": "detailed"}),
+    )
+    .await
+    .unwrap();
+    let detailed_raw_straddle =
+        check_bounded_json_and_views("detailed raw straddle", &detailed_straddle.content[0].text);
+    assert_cut_inside_view_ref(
+        "detailed",
+        detailed_raw_straddle["content"].as_str().unwrap(),
+        detailed_cut_pos,
+    );
+    let bounded_detailed_straddle = detailed_straddle.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_detailed_straddle.len() <= 32 * 1024);
+    let parsed_detailed_straddle =
+        check_bounded_json_and_views("get_note detailed straddle", &bounded_detailed_straddle);
+    assert_eq!(parsed_detailed_straddle["displayTruncated"], true);
+    assert!(
+        !parsed_detailed_straddle["content"]
+            .as_str()
+            .unwrap()
+            .contains("[nota view]"),
+        "detailed get_note must also drop straddling inline [nota view] atomically"
+    );
+
+    let fit_created = call(
+        fixture,
+        account,
+        147,
+        "create_note",
+        json!({
+            "project": project,
+            "path": "guides",
+            "body": make_view_body("Boundary View Fits!", fit_prefix),
+        }),
+    )
+    .await
+    .unwrap();
+    let fit_note_id = fit_created.structured_content["noteId"].as_str().unwrap();
+    let detailed_fit = call(
+        fixture,
+        account,
+        148,
+        "get_note",
+        json!({"ref": fit_note_id, "responseFormat": "detailed"}),
+    )
+    .await
+    .unwrap();
+    let expected_view_ref = detailed_fit.structured_content["views"][0]["viewRef"]
+        .as_str()
+        .unwrap();
+    let concise_fit = call(
+        fixture,
+        account,
+        149,
+        "get_note",
+        json!({"ref": fit_note_id, "responseFormat": "concise"}),
+    )
+    .await
+    .unwrap();
+    let bounded_concise_fit = concise_fit.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_concise_fit.len() <= 32 * 1024);
+    let parsed_concise_fit =
+        check_bounded_json_and_views("get_note concise fit", &bounded_concise_fit);
+    assert_eq!(parsed_concise_fit["displayTruncated"], true);
+    assert!(
+        parsed_concise_fit["content"]
+            .as_str()
+            .unwrap()
+            .contains(expected_view_ref),
+        "concise get_note with fitting [nota view] must preserve intact viewRef inside content"
+    );
+    let bounded_detailed = detailed_fit.bounded_display_for_test(32 * 1024, 16_384);
+    assert!(bounded_detailed.len() <= 32 * 1024);
+    let parsed_detailed = check_bounded_json_and_views("get_note detailed fit", &bounded_detailed);
+    assert_eq!(parsed_detailed["displayTruncated"], true);
+    assert!(
+        parsed_detailed["content"]
+            .as_str()
+            .unwrap()
+            .contains(expected_view_ref),
+        "detailed get_note fit must retain intact viewRef directly inside content: {bounded_detailed}"
+    );
+
     let found = call(
         fixture,
         account,
@@ -367,11 +660,18 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         "validation_failed"
     );
 
-    let legacy_create = call(fixture, account, 161, "create_note", json!({
-        "project":project,"path":"archive","title":"Archived note","body":"Existing destination",
-        "versionToken":"v3:legacy-read-token",
-    })).await.unwrap();
-    let archived = &legacy_create.structured_content["noteId"];
+    let created = call(
+        fixture,
+        account,
+        161,
+        "create_note",
+        json!({
+            "project":project,"path":"archive","title":"Archived note","body":"Existing destination"
+        }),
+    )
+    .await
+    .unwrap();
+    let archived = &created.structured_content["noteId"];
     let conflict = call(
         fixture,
         account,
@@ -379,7 +679,6 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         "create_note",
         json!({
             "project":project,"path":"archive","title":"Archived note","body":"Would overwrite",
-            "versionToken":legacy_create.structured_content["versionToken"],
         }),
     )
     .await
@@ -391,7 +690,7 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         .unwrap();
     assert_eq!(
         original.structured_content["versionToken"],
-        legacy_create.structured_content["versionToken"]
+        created.structured_content["versionToken"]
     );
     assert!(
         original.structured_content["content"]
@@ -523,6 +822,20 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
             .await
             .unwrap();
     }
+    let replayed = call(
+        fixture,
+        account,
+        145,
+        "rename_note",
+        json!({"ref":note,"title":"Renamed guide"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replayed.structured_content["versionToken"],
+        renamed.structured_content["versionToken"]
+    );
+    assert_eq!(replayed.structured_content["noteId"], note);
     assert!(matches!(
         call(fixture, account, 153, "get_note", json!({"ref":note})).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -562,7 +875,7 @@ async fn replay_keeps_forward_link_receipt(
     let args = json!({
         "project":project,
         "notes":[
-            {"title":"Retry source", "body":"Links to the target.",
+            {"title":"Retry source", "path":"loose", "body":"Links to the target.",
                 "links":[{"relation":"related", "toTitle":"Retry target"}]},
             {"title":"Retry target", "fileName":"retry-target-a", "body":"First target."},
             {"title":"Retry target", "fileName":"retry-target-b", "body":"Second target."},
@@ -582,9 +895,16 @@ async fn replay_keeps_forward_link_receipt(
         ),
         "create_notes must surface Unknown/RetrySameCommand instead of swallowing lost link ack into linkError: {first_err:?}"
     );
+    let store = &fixture.canonical;
+    let loose = store
+        .resolve_folder_path(space.clone(), Some(project_folder.clone()), "loose".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .reference;
     let source = fixture
         .canonical
-        .resolve_note_alias(space.clone(), Some(project_folder.clone()), "Retry source")
+        .resolve_note_alias(space.clone(), Some(loose.folder_id.clone()), "Retry source")
         .await
         .unwrap()
         .expect("committed source note must resolve canonically")
@@ -625,6 +945,18 @@ async fn replay_keeps_forward_link_receipt(
     )
     .await
     .unwrap();
+    let mark = MarkProject {
+        folder: loose.folder_id.clone(),
+        project_slug: "retry-links".into(),
+        display_name: None,
+    };
+    store
+        .mark_project(
+            space.clone(),
+            super::project_tree::change(store, space, &loose, mark).await,
+        )
+        .await
+        .unwrap();
     let replay = call(fixture, account, 171, "create_notes", args.clone())
         .await
         .unwrap()

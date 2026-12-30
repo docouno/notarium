@@ -139,6 +139,7 @@ impl DerivedStore {
                     SELECT dense_id,
                         512 + octet_length(slug) + octet_length(slug_fold)
                         + octet_length(title) + octet_length(title_fold) + octet_length(preview)
+                        + coalesce(octet_length(memory_slot), 0)
                         + octet_length(tags_msgpack) + octet_length(view_blocks_msgpack)
                         + octet_length(raw_fields_msgpack) + octet_length(header_diagnostic_msgpack)
                         + octet_length(evaluated_fields_msgpack) + octet_length(diagnostics_msgpack)
@@ -187,9 +188,14 @@ impl DerivedStore {
         cut: SpaceSeq,
         folder: &FolderId,
         path: &str,
+        project: Option<&FolderId>,
     ) -> Result<Vec<FolderId>, PortError> {
         let mut filter = "norm_path_prefix IS NOT NULL AND folder_id <> ?".to_owned();
         let mut args = vec![value(folder)];
+        if let Some(project) = project {
+            filter.push_str(" AND project_folder_id IS NOT NULL AND project_folder_id = ?");
+            args.push(value(project));
+        }
         if !path.is_empty() {
             let lower = format!("{path}/");
             let upper = format!("{path}0");
@@ -199,9 +205,11 @@ impl DerivedStore {
             self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", "<=", &upper);
         }
         let rows = self
-            .at_cut::<FolderIdentity>(scope, cut, filter, args, "ORDER BY folder_id")
+            .at_cut::<FolderIdentity>(scope, cut, filter, args, "")
             .await?;
-        Ok(rows.into_iter().map(|row| row.folder_id).collect())
+        let mut ids: Vec<FolderId> = rows.into_iter().map(|row| row.folder_id).collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     pub async fn folder_alias_page(
@@ -837,20 +845,50 @@ mod query_plan_tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(&super::super::schema::sqlite_ddl())
             .unwrap();
-        let sql = "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
-            WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?
-              AND norm_path_prefix >= ? AND norm_path_prefix < ?
-            ORDER BY folder_id";
-        let mut stmt = db.prepare(sql).unwrap();
-        let mut rows = stmt.raw_query();
-        let mut plan = Vec::new();
-        while let Some(row) = rows.next().unwrap() {
-            plan.push(row.get::<_, String>(3).unwrap());
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
+             WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?",
+            "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
+             WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?
+               AND norm_path_prefix >= ? AND norm_path_prefix < ?",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            let mut rows = stmt.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("COVERING INDEX projected_folder_paths")),
+                "{sql}\nplan={plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{sql}\nplan={plan:?}"
+            );
         }
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("projected_folder_paths")),
-            "{plan:?}"
-        );
+
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
+             WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?
+               AND project_folder_id IS NOT NULL AND project_folder_id = ?",
+            "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
+             WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?
+               AND project_folder_id IS NOT NULL AND project_folder_id = ?
+               AND norm_path_prefix >= ? AND norm_path_prefix < ?",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            let mut rows = stmt.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("COVERING INDEX projected_folder_project")),
+                "{sql}\nplan={plan:?}"
+            );
+        }
     }
 }

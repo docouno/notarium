@@ -23,6 +23,7 @@ use tantivy::{
     query::{Bm25StatisticsProvider, EnableScoring, Query},
 };
 
+const EAGER_NOTE_MASK_LIMIT: u64 = 32;
 const SELECTIVE_NOTE_MASK_LIMIT: u64 = 4_096;
 
 #[cfg(test)]
@@ -61,6 +62,20 @@ pub(super) fn check_budget(budget: Option<SearchBudget<'_>>) -> Result<(), Lexic
 }
 
 impl LexicalFilter<'_> {
+    fn is_empty_match(&self) -> bool {
+        if self.classes == 0 && !self.include_chats {
+            return true;
+        }
+        if self
+            .folders
+            .as_ref()
+            .is_some_and(|folders| folders.is_empty())
+        {
+            return true;
+        }
+        !self.include_chats && self.notes.is_some_and(Bitmap::is_empty)
+    }
+
     fn admits_note(&self, raw: &[u8]) -> Result<bool, LexicalError> {
         let Ok(raw) = std::str::from_utf8(raw) else {
             return Ok(false);
@@ -97,6 +112,122 @@ enum SegmentChatMode {
     },
 }
 
+#[derive(Default)]
+struct NoteMaskState {
+    mask: Option<Bitmap>,
+    rejections: u64,
+    attempted: bool,
+}
+
+impl NoteMaskState {
+    fn admits_ord(&self, ord: u64) -> Option<bool> {
+        self.mask
+            .as_ref()
+            .map(|mask| u32::try_from(ord).is_ok_and(|ord| mask.contains(ord)))
+    }
+
+    fn is_empty_mask(&self) -> bool {
+        self.mask.as_ref().is_some_and(Bitmap::is_empty)
+    }
+
+    fn build_mask(
+        column: &BytesColumn,
+        filter: &LexicalFilter<'_>,
+        allowed: &Bitmap,
+    ) -> Result<Bitmap, LexicalError> {
+        let mut mask = Bitmap::new();
+        let generation = filter.snapshot.cut().generation;
+        for (position, dense_idx) in allowed.iter().enumerate() {
+            if position.is_multiple_of(64) {
+                check_budget(filter.budget)?;
+            }
+            let node = DenseNodeId::new(generation, dense_idx);
+            let note_id = match filter.snapshot.note_id(node) {
+                Ok(id) => id,
+                Err(DomainError::ResourceNotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if filter.excluded.is_some_and(|ids| ids.contains(&note_id)) {
+                continue;
+            }
+            let class = match filter.snapshot.doc_class(node) {
+                Ok(class) => class,
+                Err(DomainError::ResourceNotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if filter.classes & (1 << class_ord(class)) == 0 {
+                continue;
+            }
+            if let Some(ord) = column.dictionary().term_ord(note_id.as_str().as_bytes())?
+                && let Ok(ord) = u32::try_from(ord)
+            {
+                mask.add(ord);
+            }
+        }
+        Ok(mask)
+    }
+
+    fn open(
+        column: Option<&BytesColumn>,
+        filter: &LexicalFilter<'_>,
+    ) -> Result<Self, LexicalError> {
+        let Some((column, allowed)) = column.zip(filter.notes) else {
+            return Ok(Self {
+                mask: None,
+                rejections: 0,
+                attempted: true,
+            });
+        };
+        let cardinality = allowed.cardinality();
+        if cardinality <= EAGER_NOTE_MASK_LIMIT {
+            return Ok(Self {
+                mask: Some(Self::build_mask(column, filter, allowed)?),
+                rejections: 0,
+                attempted: true,
+            });
+        }
+        Ok(Self {
+            mask: None,
+            rejections: 0,
+            attempted: cardinality > SELECTIVE_NOTE_MASK_LIMIT,
+        })
+    }
+
+    /// Materialize the per-segment ordinal bitmap lazily once rejected
+    /// candidates prove this segment is scanning past excluded notes.
+    fn record_rejection(
+        &mut self,
+        column: &BytesColumn,
+        filter: &LexicalFilter<'_>,
+        remaining_docs: Option<u64>,
+    ) -> Result<(), LexicalError> {
+        if self.attempted || self.mask.is_some() {
+            return Ok(());
+        }
+        let Some(allowed) = filter.notes else {
+            self.attempted = true;
+            return Ok(());
+        };
+        let cardinality = allowed.cardinality();
+        if cardinality > SELECTIVE_NOTE_MASK_LIMIT {
+            self.attempted = true;
+            return Ok(());
+        }
+        self.rejections += 1;
+        let threshold = (cardinality / 4).clamp(16, 256);
+        if self.rejections < threshold {
+            return Ok(());
+        }
+        if remaining_docs.is_some_and(|remaining| remaining <= cardinality) {
+            self.attempted = true;
+            return Ok(());
+        }
+        self.attempted = true;
+        self.mask = Some(Self::build_mask(column, filter, allowed)?);
+        Ok(())
+    }
+}
+
 struct SegmentFilter {
     kind: Column<u64>,
     class: Column<u64>,
@@ -106,7 +237,7 @@ struct SegmentFilter {
     chat_locators: Option<Column<u64>>,
     chat_mode: SegmentChatMode,
     note_bytes: Vec<u8>,
-    note_mask: Option<Bitmap>,
+    note_mask: NoteMaskState,
     scored_note_floor: Option<(DocAddress, u64)>,
 }
 
@@ -168,41 +299,7 @@ impl SegmentFilter {
                 }
             }
         };
-        let note_mask = match (&notes, filter.notes) {
-            (Some(column), Some(allowed)) if allowed.cardinality() <= SELECTIVE_NOTE_MASK_LIMIT => {
-                let mut mask = Bitmap::new();
-                let generation = filter.snapshot.cut().generation;
-                for (position, dense_idx) in allowed.iter().enumerate() {
-                    if position.is_multiple_of(64) {
-                        check_budget(filter.budget)?;
-                    }
-                    let node = DenseNodeId::new(generation, dense_idx);
-                    let note_id = match filter.snapshot.note_id(node) {
-                        Ok(id) => id,
-                        Err(DomainError::ResourceNotFound) => continue,
-                        Err(error) => return Err(error.into()),
-                    };
-                    if filter.excluded.is_some_and(|ids| ids.contains(&note_id)) {
-                        continue;
-                    }
-                    let class = match filter.snapshot.doc_class(node) {
-                        Ok(class) => class,
-                        Err(DomainError::ResourceNotFound) => continue,
-                        Err(error) => return Err(error.into()),
-                    };
-                    if filter.classes & (1 << class_ord(class)) == 0 {
-                        continue;
-                    }
-                    if let Some(ord) = column.dictionary().term_ord(note_id.as_str().as_bytes())?
-                        && let Ok(ord) = u32::try_from(ord)
-                    {
-                        mask.add(ord);
-                    }
-                }
-                Some(mask)
-            }
-            _ => None,
-        };
+        let note_mask = NoteMaskState::open(notes.as_ref(), filter)?;
         Ok(Self {
             kind: fields.u64("doc_kind")?,
             class: fields.u64("doc_class_ord")?,
@@ -295,9 +392,7 @@ impl SegmentFilter {
                 let Some(ord) = column.ords().first(doc) else {
                     return Ok(None);
                 };
-                if let Some(mask) = &self.note_mask
-                    && !u32::try_from(ord).is_ok_and(|ord| mask.contains(ord))
-                {
+                if self.note_mask.admits_ord(ord) == Some(false) {
                     return Ok(None);
                 }
                 if !filter.include_chats
@@ -326,14 +421,16 @@ impl SegmentFilter {
                         return Ok(None);
                     }
                 }
-                if !filter.include_chats || self.note_mask.is_none() {
+                let masked = self.note_mask.mask.is_some();
+                if !filter.include_chats || !masked {
                     #[cfg(test)]
                     SCORED_NOTE_DECODES.set(SCORED_NOTE_DECODES.get() + 1);
                     if !column.ord_to_bytes(ord, &mut self.note_bytes)? {
                         return Ok(None);
                     }
                 }
-                if self.note_mask.is_none() && !filter.admits_note(&self.note_bytes)? {
+                if !masked && !filter.admits_note(&self.note_bytes)? {
+                    self.note_mask.record_rejection(column, filter, None)?;
                     return Ok(None);
                 }
                 if !filter.include_chats {
@@ -387,7 +484,7 @@ pub(super) fn collect_top_scored(
     after: Option<(Score, DocAddress)>,
 ) -> Result<Vec<(Score, DocAddress)>, LexicalError> {
     check_budget(filter.budget)?;
-    if limit == 0 {
+    if limit == 0 || filter.is_empty_match() {
         return Ok(Vec::new());
     }
     let weight = query.weight(EnableScoring::enabled_from_statistics_provider(
@@ -420,17 +517,20 @@ pub(super) fn collect_top_scored(
                 let floor = heap.peek().filter(|_| heap.len() == limit);
                 if after_cursor
                     && floor.is_none_or(|worst| score.total_cmp(&worst.score) != Ordering::Less)
-                    && let Some(candidate) = fields.scored_hit(
+                {
+                    if let Some(candidate) = fields.scored_hit(
                         filter,
                         score,
                         address,
                         floor.filter(|worst| score.total_cmp(&worst.score) == Ordering::Equal),
-                    )?
-                {
-                    if heap.len() < limit {
-                        heap.push(candidate);
-                    } else if let Some(mut worst) = heap.peek_mut() {
-                        *worst = candidate;
+                    )? {
+                        if heap.len() < limit {
+                            heap.push(candidate);
+                        } else if let Some(mut worst) = heap.peek_mut() {
+                            *worst = candidate;
+                        }
+                    } else if !filter.include_chats && fields.note_mask.is_empty_mask() {
+                        break;
                     }
                 }
             }
@@ -451,7 +551,7 @@ pub(super) fn collect_browse(
     limit: usize,
 ) -> Result<Vec<LexicalHit>, LexicalError> {
     check_budget(filter.budget)?;
-    if limit == 0 || filter.classes == 0 {
+    if limit == 0 || filter.classes == 0 || filter.is_empty_match() {
         return Ok(Vec::new());
     }
     // The first dictionary term bounds every note, including when its own
@@ -472,25 +572,116 @@ pub(super) fn collect_browse(
     }
     segments.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let mut candidates: Vec<Vec<u8>> = Vec::new();
+    let mut lower_bound: Option<Vec<u8>> = None;
+    let mut remaining_limit = limit;
+
+    // When browsing across multiple overlapping segments without a pre-built
+    // note bitmap, find the global top-`limit` fast-field candidates first so
+    // `snapshot.lookup` is paid once per global winner instead of per segment.
+    if segments.len() > 1 && filter.notes.is_none() {
+        let mut fast_candidates: Vec<Vec<u8>> = Vec::new();
+        let mut overflowed = false;
+        for (first, reader) in &segments {
+            check_budget(filter.budget)?;
+            let worst = fast_candidates
+                .last()
+                .filter(|_| fast_candidates.len() == limit);
+            if worst.is_some_and(|worst| first >= worst) {
+                overflowed = true;
+                break;
+            }
+            let mut fields = SegmentFilter::open(reader, filter)?;
+            let notes = fields.notes.take().ok_or(LexicalError::CorruptIndex)?;
+            let ords = notes.ords();
+            let ord_range = match worst {
+                Some(worst) => notes
+                    .dictionary()
+                    .term_bounds_to_ord(Bound::Unbounded, Bound::Excluded(worst.as_slice()))?,
+                None => (Bound::Unbounded, Bound::Unbounded),
+            };
+            let mut segment_best = BinaryHeap::<u64>::with_capacity(limit);
+            for doc in 0..reader.max_doc() {
+                if doc.is_multiple_of(64) {
+                    check_budget(filter.budget)?;
+                }
+                if reader.is_deleted(doc) || !fields.admits_note_fast_fields(filter, doc) {
+                    continue;
+                }
+                let Some(ord) = ords.first(doc) else {
+                    continue;
+                };
+                if !ord_range.contains(&ord) {
+                    overflowed = true;
+                    continue;
+                }
+                if segment_best.len() == limit {
+                    overflowed = true;
+                    if segment_best.peek().is_some_and(|worst| ord >= *worst) {
+                        continue;
+                    }
+                    if let Some(mut worst) = segment_best.peek_mut() {
+                        *worst = ord;
+                    }
+                } else {
+                    segment_best.push(ord);
+                }
+            }
+            for ord in segment_best {
+                let mut bytes = Vec::new();
+                if !notes.ord_to_bytes(ord, &mut bytes)? {
+                    return Err(LexicalError::CorruptIndex);
+                }
+                fast_candidates.push(bytes);
+            }
+            fast_candidates.sort_unstable();
+            fast_candidates.dedup();
+            if fast_candidates.len() > limit {
+                fast_candidates.truncate(limit);
+                overflowed = true;
+            }
+        }
+        let cutoff = fast_candidates.last().cloned();
+        for (idx, bytes) in fast_candidates.into_iter().enumerate() {
+            if idx.is_multiple_of(64) {
+                check_budget(filter.budget)?;
+            }
+            if filter.admits_note(&bytes)? {
+                candidates.push(bytes);
+            }
+        }
+        if candidates.len() == limit || !overflowed {
+            return decode_browse_hits(candidates, filter.budget);
+        }
+        remaining_limit = limit - candidates.len();
+        lower_bound = cutoff;
+    }
+
+    let mut tail: Vec<Vec<u8>> = Vec::new();
     let mut scratch = Vec::new();
     for (first, reader) in segments {
         check_budget(filter.budget)?;
-        let worst = candidates.last().filter(|_| candidates.len() == limit);
+        let worst = tail.last().filter(|_| tail.len() == remaining_limit);
         if worst.is_some_and(|worst| &first >= worst) {
             break;
         }
-        let fields = SegmentFilter::open(reader, filter)?;
-        let notes = fields.notes.as_ref().ok_or(LexicalError::CorruptIndex)?;
+        let mut fields = SegmentFilter::open(reader, filter)?;
+        let notes = fields.notes.take().ok_or(LexicalError::CorruptIndex)?;
         let ords = notes.ords();
         // Translate the global cutoff once. The local heap can narrow it
         // further using ordinals without decoding IDs or probing the snapshot.
-        let ord_range = match worst {
-            Some(worst) => notes
-                .dictionary()
-                .term_bounds_to_ord(Bound::Unbounded, Bound::Excluded(worst.as_slice()))?,
-            None => (Bound::Unbounded, Bound::Unbounded),
+        let lower = match lower_bound.as_deref() {
+            Some(bound) => Bound::Excluded(bound),
+            None => Bound::Unbounded,
         };
-        let mut segment_best = BinaryHeap::<u64>::with_capacity(limit);
+        let upper = match worst {
+            Some(worst) => Bound::Excluded(worst.as_slice()),
+            None => Bound::Unbounded,
+        };
+        let ord_range = notes.dictionary().term_bounds_to_ord(lower, upper)?;
+        if matches!(ord_range.0, Bound::Included(lo) if lo >= notes.num_terms() as u64) {
+            continue;
+        }
+        let mut segment_best = BinaryHeap::<u64>::with_capacity(remaining_limit);
         for doc in 0..reader.max_doc() {
             if doc.is_multiple_of(64) {
                 check_budget(filter.budget)?;
@@ -502,20 +693,30 @@ pub(super) fn collect_browse(
                 continue;
             };
             if !ord_range.contains(&ord)
-                || (segment_best.len() == limit
+                || (segment_best.len() == remaining_limit
                     && segment_best.peek().is_some_and(|worst| ord >= *worst))
             {
                 continue;
             }
-            let admitted = if let Some(mask) = &fields.note_mask {
-                u32::try_from(ord).is_ok_and(|ord| mask.contains(ord))
+            let admitted = if let Some(admitted) = fields.note_mask.admits_ord(ord) {
+                admitted
             } else {
-                notes.ord_to_bytes(ord, &mut scratch)? && filter.admits_note(&scratch)?
+                let ok = notes.ord_to_bytes(ord, &mut scratch)? && filter.admits_note(&scratch)?;
+                if !ok {
+                    let remaining = u64::from(reader.max_doc().saturating_sub(doc + 1));
+                    fields
+                        .note_mask
+                        .record_rejection(&notes, filter, Some(remaining))?;
+                    if fields.note_mask.is_empty_mask() {
+                        break;
+                    }
+                }
+                ok
             };
             if !admitted {
                 continue;
             }
-            if segment_best.len() < limit {
+            if segment_best.len() < remaining_limit {
                 segment_best.push(ord);
             } else if let Some(mut worst) = segment_best.peek_mut() {
                 *worst = ord;
@@ -526,12 +727,21 @@ pub(super) fn collect_browse(
             if !notes.ord_to_bytes(ord, &mut bytes)? {
                 return Err(LexicalError::CorruptIndex);
             }
-            candidates.push(bytes);
+            tail.push(bytes);
         }
-        candidates.sort_unstable();
-        candidates.truncate(limit);
+        tail.sort_unstable();
+        tail.dedup();
+        tail.truncate(remaining_limit);
     }
-    check_budget(filter.budget)?;
+    candidates.extend(tail);
+    decode_browse_hits(candidates, filter.budget)
+}
+
+fn decode_browse_hits(
+    candidates: Vec<Vec<u8>>,
+    budget: Option<SearchBudget<'_>>,
+) -> Result<Vec<LexicalHit>, LexicalError> {
+    check_budget(budget)?;
     candidates
         .into_iter()
         .map(|bytes| {

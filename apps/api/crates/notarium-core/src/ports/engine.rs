@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceSchemaSnapshot {
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub revision: Option<RevisionId>,
     pub fields: BTreeMap<String, FieldSchema>,
 }
@@ -21,10 +23,7 @@ pub trait NoteReadPort: Send + Sync {
     fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: ChildFoldersRequest,
     ) -> PortFuture<'_, ChildFolders>;
     /// Returns `true` when `authored_name` matches any of `note`'s own wikilink
     /// keys (live filename slug, live title, frontmatter `slug`/`aliases`, or
@@ -48,13 +47,21 @@ pub trait NoteReadPort: Send + Sync {
         ctx: SpaceContext,
         revision: Option<RevisionId>,
     ) -> PortFuture<'_, SpaceSchemaSnapshot>;
-    /// Aggregate only visible notes from the exact project and requested history.
-    /// Counts and the source cut use the caller's live class and project grants.
+    fn project_bootstrap_snapshot(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        children_limit: PageLimit,
+    ) -> PortFuture<'_, ProjectBootstrapSnapshot>;
+    /// Count visible notes in the selected project's subtree, excluding covers
+    /// and Space services. A project grant admits only its exact assignment.
+    /// When a bootstrap cut is supplied, reject structure or cover changes with CursorStale.
     fn project_note_counts(
         &self,
         ctx: SpaceContext,
         project: FolderRef,
         causal: crate::receipt::CausalBasis,
+        expected_folder_cut: Option<SpaceSeq>,
     ) -> PortFuture<'_, ProjectNoteCounts>;
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot>;
     fn get_note_metadata(
@@ -116,6 +123,23 @@ pub trait NoteWritePort: Send + Sync {
         ctx: SpaceContext,
         request: Mutation<CreateNoteAt>,
     ) -> PortFuture<'_, Committed<NotePlacement>>;
+    fn replay_create_note_at(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<CreateNoteAtProof>,
+    ) -> PortFuture<'_, Option<Committed<NotePlacement>>>;
+    /// Look up the committed destination without applying a mutation. Verify
+    /// write authority even when the destination folder is now write-locked.
+    fn replay_note_placement_parent(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NotePlacementReplayProof>,
+    ) -> PortFuture<'_, Option<FolderRef>>;
+    fn replay_note_write(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NoteWriteProof>,
+    ) -> PortFuture<'_, Option<Committed<NoteRevision>>>;
     fn edit_note(
         &self,
         ctx: SpaceContext,
@@ -150,16 +174,26 @@ pub trait NoteWritePort: Send + Sync {
         &self,
         ctx: SpaceContext,
         request: Mutation<MoveFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_folder(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    ) -> PortFuture<'_, FolderWriteOutcome>;
     fn rename_project(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameProject>,
+    ) -> PortFuture<'_, FolderWriteOutcome>;
+    fn mark_project(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MarkProject>,
+    ) -> PortFuture<'_, Committed<FolderRevision>>;
+    fn set_project_archived(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<SetProjectArchived>,
     ) -> PortFuture<'_, Committed<FolderRevision>>;
     fn accept_batch(
         &self,
@@ -171,9 +205,16 @@ pub trait NoteWritePort: Send + Sync {
         ctx: SpaceContext,
         request: Mutation<AppendMemory>,
     ) -> PortFuture<'_, Committed<MemoryAppendResult>>;
-    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>>;
-    fn link_many(&self, ctx: SpaceContext, request: LinkBatch)
-    -> PortFuture<'_, BatchResult<Link>>;
+    fn link(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<Link>,
+    ) -> PortFuture<'_, Committed<NoteRevision>>;
+    fn link_many(
+        &self,
+        ctx: SpaceContext,
+        request: LinkBatch,
+    ) -> PortFuture<'_, BatchResult<NoteRevision>>;
     /// Resolve the current rollback plan internally. The durable command is
     /// identified by the run, even after a successful rollback changes the plan.
     fn rollback_agent_run_by_id(
@@ -331,6 +372,12 @@ pub trait SearchRecipient: Send + Sync {
     /// A recipient that supplies only recall framing can skip metadata preflight.
     fn filters_notes(&self) -> bool {
         true
+    }
+    /// True when `admit` enforces policy beyond the query's structural
+    /// placement and class filters, requiring canonical metadata preflight even
+    /// when the projection cut matches the live canonical head.
+    fn requires_steady_state_preflight(&self) -> bool {
+        self.filters_notes()
     }
     fn admit<'a>(&'a self, card: &'a crate::classes::ClassifiedMetadata) -> PortFuture<'a, bool>;
     /// Additional context tokens charged by recall for a delivered chunk.

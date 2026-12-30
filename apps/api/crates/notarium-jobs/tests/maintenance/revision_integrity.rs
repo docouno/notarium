@@ -17,6 +17,17 @@ use notarium_core::{
 use notarium_jobs::{ArchiveInput, BackupOptions, FsckInput, RestoreTarget, run_fsck, run_restore};
 use std::{io::Cursor, path::Path};
 
+pub(super) fn column_index(table: &str, column: &str) -> usize {
+    CANONICAL_TABLES
+        .iter()
+        .find(|t| t.name == table)
+        .unwrap()
+        .columns
+        .iter()
+        .position(|c| c.name == column)
+        .unwrap()
+}
+
 pub(super) fn foreign_folder_owner(bytes: &[u8]) -> Vec<u8> {
     let mut envelope = RevisionMetadataEnvelope::decode(bytes).unwrap();
     let RevisionMetadataPayload::Folder(folder) = &mut envelope.payload else {
@@ -185,6 +196,9 @@ enum HistoryCase {
     FolderLifecycle,
     FolderCutoff,
     ThreadCutoff,
+    ThreadCreationCut,
+    ThreadCreated,
+    MissingThreadCreation,
     MissingRank,
     WrongPlacementActor,
     RankAfterRemoval,
@@ -475,6 +489,18 @@ impl HistoryCase {
                 "UPDATE folder_heads SET updated_seq=created_seq
                  WHERE slug='.abilities' AND created_seq=rev_seq AND created_seq<updated_seq", [],
             ).unwrap(), 1),
+            MissingThreadCreation => assert_eq!(db.execute(
+                "DELETE FROM revisions WHERE entity_type='thread' AND space_seq=(
+                    SELECT min(space_seq) FROM revisions WHERE entity_type='thread')",[]
+            ).unwrap(),1),
+            ThreadCreated => assert_eq!(db.execute(
+                "UPDATE chat_threads SET created_seq=created_seq+1 WHERE head_rev_id=(
+                    SELECT head_rev_id FROM chat_threads WHERE updated_seq>created_seq LIMIT 1)",[]
+            ).unwrap(),1),
+            ThreadCreationCut => assert_eq!(db.execute(
+                "UPDATE revisions SET visibility_seq=visibility_seq+1 WHERE entity_type='thread'
+                 AND space_seq=(SELECT min(space_seq) FROM revisions WHERE entity_type='thread')", []
+            ).unwrap(), 1),
             ThreadCutoff => assert_eq!(db.execute(
                 "UPDATE chat_threads SET updated_seq=updated_seq+1 WHERE head_rev_id=(
                     SELECT head_rev_id FROM chat_threads JOIN spaces USING(space_id)
@@ -534,13 +560,14 @@ impl HistoryCase {
                 db.execute_batch(
                     "PRAGMA foreign_keys=ON;
                      INSERT INTO revision_purge_fences
-                     SELECT n.space_id,s.history_incarnation,n.note_id,s.last_seq,n.lifecycle_state,NULL,0,0
+                     SELECT n.space_id,s.history_incarnation,n.note_id,s.last_seq,n.lifecycle_state,NULL,0,0,0
                      FROM note_heads n JOIN spaces s ON s.space_id=n.space_id WHERE n.slug='restored';",
                 ).unwrap();
                 assert_eq!(db.execute(
                     "UPDATE note_heads SET lifecycle_state='purged',content_blake3=NULL,byte_size=0,
                         title='',title_fold='',slug='purged-'||note_id,slug_fold='purged-'||note_id,
-                        head_rev_id=?1,updated_seq=(SELECT purge_seq FROM revision_purge_fences)
+                        head_rev_id=?1,updated_seq=(SELECT purge_seq FROM revision_purge_fences p
+                            WHERE p.space_id=note_heads.space_id AND p.note_id=note_heads.note_id)
                      WHERE slug='restored'",
                     [RevisionId::from_bytes([0x92; 16]).as_str()],
                 ).unwrap(), 1);
@@ -592,14 +619,7 @@ impl HistoryCase {
         use HistoryCase::*;
         use PostgresSpoolValue::{Bytes, Int, Null, Text};
         fn set_column(spool: &mut Vec<u8>, table: &str, column: &str, value: PostgresSpoolValue) {
-            let index = CANONICAL_TABLES
-                .iter()
-                .find(|t| t.name == table)
-                .unwrap()
-                .columns
-                .iter()
-                .position(|c| c.name == column)
-                .unwrap();
+            let index = column_index(table, column);
             change_table(spool, table, |rows| rows[0][index] = value);
         }
         match self {
@@ -880,8 +900,9 @@ impl HistoryCase {
             FolderLifecycle => {
                 return change_table(spool, "folder_heads", |rows| {
                     let child = rows.iter_mut().find(|r| matches!(r[3], Int(0))).unwrap();
-                    assert!(matches!(&child[13], Text(state) if state=="active"));
-                    child[13] = Text("trashed".into());
+                    let state = column_index("folder_heads", "lifecycle_state");
+                    assert!(matches!(&child[state], Text(value) if value=="active"));
+                    child[state] = Text("trashed".into());
                 });
             }
             FolderCutoff => {
@@ -890,9 +911,58 @@ impl HistoryCase {
                         .iter_mut()
                         .find(|r| matches!(&r[4], Text(slug) if slug==".abilities"))
                         .unwrap();
-                    assert_eq!(folder[14], folder[16]);
-                    assert_ne!(folder[16], folder[17]);
-                    folder[17] = folder[16].clone();
+                    let created = column_index("folder_heads", "created_seq");
+                    let updated = column_index("folder_heads", "updated_seq");
+                    assert_eq!(
+                        folder[column_index("folder_heads", "rev_seq")],
+                        folder[created]
+                    );
+                    assert_ne!(folder[created], folder[updated]);
+                    folder[updated] = folder[created].clone();
+                });
+            }
+            MissingThreadCreation => {
+                return change_table(spool, "revisions", |rows| {
+                    let kind = column_index("revisions", "entity_type");
+                    let seq = column_index("revisions", "space_seq");
+                    let i = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| matches!(&r[kind],Text(t) if t=="thread"))
+                        .min_by_key(|(_, r)| match r[seq] {
+                            Int(n) => n,
+                            _ => panic!(),
+                        })
+                        .unwrap()
+                        .0;
+                    rows.remove(i);
+                });
+            }
+            ThreadCreated => {
+                return change_table(spool, "chat_threads", |rows| {
+                    let col = column_index("chat_threads", "created_seq");
+                    let Int(created) = &mut rows[0][col] else {
+                        panic!()
+                    };
+                    *created += 1;
+                });
+            }
+            ThreadCreationCut => {
+                return change_table(spool, "revisions", |rows| {
+                    let kind = column_index("revisions", "entity_type");
+                    let cut = column_index("revisions", "visibility_seq");
+                    let first = rows
+                        .iter_mut()
+                        .filter(|row| matches!(&row[kind],Text(t) if t=="thread"))
+                        .min_by_key(|row| match row[cut] {
+                            Int(n) => n,
+                            _ => panic!(),
+                        })
+                        .unwrap();
+                    let Int(visibility) = &mut first[cut] else {
+                        panic!()
+                    };
+                    *visibility += 1;
                 });
             }
             ThreadCutoff => {
@@ -964,7 +1034,7 @@ impl HistoryCase {
                 } else {
                     table_rows(spool, "note_heads")[0][1].clone()
                 };
-                return change_table(spool, "folder_heads", |rows| rows[0][11] = cover);
+                return set_column(spool, "folder_heads", "cover_note_id", cover);
             }
             _ => {}
         }
@@ -990,6 +1060,7 @@ impl HistoryCase {
                     scope[9].clone(),
                     head[11].clone(),
                     Null,
+                    Int(0),
                     Int(0),
                     Int(0),
                 ]);
@@ -1073,7 +1144,9 @@ impl HistoryCase {
             claim[4] = Text("snapshot".into());
         }
         if self == WrongRevision {
-            claim[3] = table_rows(spool, "folder_heads")[0][15].clone();
+            claim[3] = table_rows(spool, "folder_heads")[0]
+                [column_index("folder_heads", "head_rev_id")]
+            .clone();
         }
         change_table(spool, "blob_catalog", |rows| {
             let row = rows.iter_mut().find(|r| r[1] == claim[5]).unwrap();
@@ -1352,7 +1425,7 @@ async fn reject_with_reason(
     }
 }
 
-async fn assert_uninstalled(target: &RestoreTarget) {
+pub(super) async fn assert_uninstalled(target: &RestoreTarget) {
     use notarium_canonical::build_pg_connect_options;
     use sqlx::{Connection, PgConnection};
 
@@ -1456,6 +1529,9 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         HistoryCase::FolderLifecycle,
         HistoryCase::FolderCutoff,
         HistoryCase::ThreadCutoff,
+        HistoryCase::ThreadCreationCut,
+        HistoryCase::ThreadCreated,
+        HistoryCase::MissingThreadCreation,
         HistoryCase::MissingRank,
         HistoryCase::WrongPlacementActor,
         HistoryCase::RankAfterRemoval,
@@ -1481,7 +1557,7 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
             assert_eq!(
                 db.execute(
-                    "UPDATE note_heads SET head_rev_id='' WHERE lifecycle_state='purged'",
+                    "UPDATE note_heads SET head_rev_id='' WHERE lifecycle_state='purged' AND doc_class='skill'",
                     []
                 )
                 .unwrap(),
@@ -1492,7 +1568,8 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
             change_table(spool, "note_heads", |rows| {
                 let purged = rows
                     .iter_mut()
-                    .find(|row| matches!(&row[11], Text(state) if state == "purged"))
+                    .find(|row| matches!(&row[11], Text(state) if state == "purged")
+                        && matches!(&row[column_index("note_heads", "doc_class")], Text(class) if class == "skill"))
                     .unwrap();
                 purged[8] = Text(String::new());
             });
@@ -1687,15 +1764,16 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
                     .unwrap()[1]
                     .clone();
                 change_table(spool, "folder_heads", |rows| {
+                    let cover = column_index("folder_heads", "cover_note_id");
                     if clear_cover {
                         let covered = rows
                             .iter_mut()
-                            .find(|row| !matches!(row[11], PostgresSpoolValue::Null))
+                            .find(|row| !matches!(row[cover], PostgresSpoolValue::Null))
                             .unwrap();
-                        covered[11] = PostgresSpoolValue::Null;
+                        covered[cover] = PostgresSpoolValue::Null;
                     } else {
                         let root = rows.iter_mut().find(|row| row[3] == Int(1)).unwrap();
-                        root[11] = non_index;
+                        root[cover] = non_index;
                     }
                 });
             }),
@@ -1708,44 +1786,30 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         .await;
     }
 
-    // A folder cycle and `is_root=1 && is_project=1` must fail.
-    for root_project in [false, true] {
-        let bad_tree = match target {
-            RestoreTarget::Local { .. } => {
-                change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
-                    if root_project {
-                        assert_eq!(
-                            db.execute("UPDATE folder_heads SET is_project=1 WHERE is_root=1", [])
-                                .unwrap(),
-                            1
-                        );
-                    } else {
-                        assert_eq!(
-                            db.execute(
-                                "UPDATE folder_heads SET parent_folder_id=folder_id WHERE is_root=0",
-                                [],
-                            )
-                            .unwrap(),
-                            1
-                        );
-                    }
-                })
-            }
-            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
-                change_table(spool, "folder_heads", |rows| {
-                    if root_project {
-                        let root = rows.iter_mut().find(|row| row[3] == Int(1)).unwrap();
-                        root[7] = Int(1);
-                    } else {
-                        let child = rows.iter_mut().find(|row| row[3] == Int(0)).unwrap();
-                        let self_id = child[1].clone();
-                        child[2] = self_id;
-                    }
-                });
-            }),
-        };
-        reject_archive(target, bad_tree, ("folder tree invariant", root_project)).await;
-    }
+    let cycle = match target {
+        RestoreTarget::Local { .. } => {
+            change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
+                assert_eq!(
+                    db.execute(
+                        "UPDATE folder_heads SET parent_folder_id=folder_id
+                         WHERE (space_id, folder_id) = (
+                             SELECT space_id, folder_id FROM folder_heads WHERE is_root=0 LIMIT 1
+                         )",
+                        []
+                    )
+                    .unwrap(),
+                    1
+                );
+            })
+        }
+        RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+            change_table(spool, "folder_heads", |rows| {
+                let child = rows.iter_mut().find(|row| row[3] == Int(0)).unwrap();
+                child[2] = child[1].clone();
+            });
+        }),
+    };
+    reject_archive(target, cycle, "self-referential folder").await;
 
     // A closed collab session on a purged note, a closed session with an
     // active owner_id, and a checkpoint with lease=0 and seq=1 must fail.

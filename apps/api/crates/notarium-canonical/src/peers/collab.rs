@@ -316,6 +316,23 @@ async fn load_collab_session_opt_tx(
     space_id: &SpaceId,
     note_id: &NoteId,
 ) -> Result<Option<CollabSessionRecord>, PortError> {
+    load_collab_session_opt_tx_inner(tx, space_id, note_id, true).await
+}
+
+async fn load_collab_session_meta_opt_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    note_id: &NoteId,
+) -> Result<Option<CollabSessionRecord>, PortError> {
+    load_collab_session_opt_tx_inner(tx, space_id, note_id, false).await
+}
+
+async fn load_collab_session_opt_tx_inner(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    note_id: &NoteId,
+    include_blob: bool,
+) -> Result<Option<CollabSessionRecord>, PortError> {
     #[allow(clippy::type_complexity)]
     let raw: Option<(
         i64,
@@ -331,20 +348,32 @@ async fn load_collab_session_opt_tx(
         i64,
     )> = match tx {
         BackendConn::Sqlite(conn) => {
-            let r = sqlx::query(
+            let query = if include_blob {
                 "SELECT lease_epoch, lineage_epoch, carrier_rev_id, yrs_snapshot_blob,
                         yrs_snapshot_blake3, room_state, owner_id, updated_seq,
                         COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
                         COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
                         COALESCE(carrier_dirty, 0) AS carrier_dirty
                  FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
-                 WHERE space_id = ? AND note_id = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(note_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_load_collab_sess", err.to_string()))?;
+                 WHERE space_id = ? AND note_id = ?"
+            } else {
+                "SELECT lease_epoch, lineage_epoch, carrier_rev_id,
+                        CASE WHEN yrs_snapshot_blob IS NULL THEN NULL ELSE X'' END AS yrs_snapshot_blob,
+                        yrs_snapshot_blake3, room_state, owner_id, updated_seq,
+                        COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
+                        COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
+                        COALESCE(carrier_dirty, 0) AS carrier_dirty
+                 FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
+                 WHERE space_id = ? AND note_id = ?"
+            };
+            let r = sqlx::query(query)
+                .bind(space_id.as_str())
+                .bind(note_id.as_str())
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_load_collab_sess", err.to_string())
+                })?;
             r.map(|row| {
                 (
                     row.get("lease_epoch"),
@@ -362,20 +391,30 @@ async fn load_collab_session_opt_tx(
             })
         }
         BackendConn::Postgres(conn) => {
-            let r = sqlx::query(
+            let query = if include_blob {
                 "SELECT lease_epoch, lineage_epoch, carrier_rev_id, yrs_snapshot_blob,
                         yrs_snapshot_blake3, room_state, owner_id, updated_seq,
                         COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
                         COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
                         COALESCE(carrier_dirty, 0) AS carrier_dirty
                  FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
-                 WHERE space_id = $1 AND note_id = $2",
-            )
-            .bind(space_id.as_str())
-            .bind(note_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_load_collab_sess", err))?;
+                 WHERE space_id = $1 AND note_id = $2"
+            } else {
+                "SELECT lease_epoch, lineage_epoch, carrier_rev_id,
+                        CASE WHEN yrs_snapshot_blob IS NULL THEN NULL ELSE ''::bytea END AS yrs_snapshot_blob,
+                        yrs_snapshot_blake3, room_state, owner_id, updated_seq,
+                        COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
+                        COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
+                        COALESCE(carrier_dirty, 0) AS carrier_dirty
+                 FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
+                 WHERE space_id = $1 AND note_id = $2"
+            };
+            let r = sqlx::query(query)
+                .bind(space_id.as_str())
+                .bind(note_id.as_str())
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_load_collab_sess", err))?;
             r.map(|row| {
                 (
                     row.get("lease_epoch"),
@@ -802,16 +841,19 @@ pub(super) async fn open_collab_session_impl(
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCollabSessionV1 {
     note: NoteId,
     lease_epoch: LeaseEpoch,
     lineage_epoch: LineageEpoch,
     carrier_rev_id: RevisionId,
-    yrs_snapshot_blob: Option<Vec<u8>>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     yrs_snapshot_digest: Option<ContentDigest>,
     room_state: String,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     owner_id: Option<String>,
     updated_seq: SpaceSeq,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     snapshot_coverage: Option<(LeaseEpoch, u64)>,
     carrier_dirty: bool,
 }
@@ -823,7 +865,6 @@ impl From<&CollabSessionRecord> for StoredCollabSessionV1 {
             lease_epoch: r.lease_epoch,
             lineage_epoch: r.lineage_epoch,
             carrier_rev_id: r.carrier_rev_id.clone(),
-            yrs_snapshot_blob: r.yrs_snapshot_blob.clone(),
             yrs_snapshot_digest: r.yrs_snapshot_digest,
             room_state: r.room_state.as_db().to_owned(),
             owner_id: r.owner_id.clone(),
@@ -834,21 +875,23 @@ impl From<&CollabSessionRecord> for StoredCollabSessionV1 {
     }
 }
 
-impl TryFrom<StoredCollabSessionV1> for CollabSessionRecord {
-    type Error = PortError;
-    fn try_from(w: StoredCollabSessionV1) -> Result<Self, Self::Error> {
-        Ok(Self {
-            note: w.note,
-            lease_epoch: w.lease_epoch,
-            lineage_epoch: w.lineage_epoch,
-            carrier_rev_id: w.carrier_rev_id,
-            yrs_snapshot_blob: w.yrs_snapshot_blob,
-            yrs_snapshot_digest: w.yrs_snapshot_digest,
-            room_state: CollabRoomState::from_db(&w.room_state)?,
-            owner_id: w.owner_id,
-            updated_seq: w.updated_seq,
-            snapshot_coverage: w.snapshot_coverage,
-            carrier_dirty: w.carrier_dirty,
+impl StoredCollabSessionV1 {
+    fn into_record(
+        self,
+        yrs_snapshot_blob: Option<Vec<u8>>,
+    ) -> Result<CollabSessionRecord, PortError> {
+        Ok(CollabSessionRecord {
+            note: self.note,
+            lease_epoch: self.lease_epoch,
+            lineage_epoch: self.lineage_epoch,
+            carrier_rev_id: self.carrier_rev_id,
+            yrs_snapshot_blob,
+            yrs_snapshot_digest: self.yrs_snapshot_digest,
+            room_state: CollabRoomState::from_db(&self.room_state)?,
+            owner_id: self.owner_id,
+            updated_seq: self.updated_seq,
+            snapshot_coverage: self.snapshot_coverage,
+            carrier_dirty: self.carrier_dirty,
         })
     }
 }
@@ -1665,12 +1708,16 @@ async fn settle_and_update_collab_session(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
+                None,
             )
         })
         .await?;
     let staged_bytes = ticket.compressed_size;
     let room_store = store.clone();
     let scope_cl = space_rec.scope.clone();
+    let snapshot_slot: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let snapshot_slot_tx = std::sync::Arc::clone(&snapshot_slot);
 
     let intent = PreparedWriteIntent {
         scope: space_rec.scope.clone(),
@@ -1689,15 +1736,14 @@ async fn settle_and_update_collab_session(
 
                 let require_active_folders =
                     !matches!(settlement.actor, CollabSettlementActor::Recovery { .. });
-                let (facts, anc) = build_resource_facts_tx(
-                    tx,
-                    &item_ctx.space,
-                    &head.parent_folder_id,
-                    head.doc_class,
-                    Some(head.note_id.clone()),
-                    require_active_folders,
-                )
-                .await?;
+                let (facts, anc) = head
+                    .resource_facts_tx(
+                        tx,
+                        &item_ctx.space,
+                        &item_ctx.root_folder_id,
+                        require_active_folders,
+                    )
+                    .await?;
                 settlement.actor.authorize_resource(&facts)?;
                 if head.head_rev_id != base_head.head_rev_id {
                     return Err(DomainError::RevisionConflict {
@@ -1834,6 +1880,7 @@ async fn settle_and_update_collab_session(
                         slug_fold: head.slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
+                        memory_slot: head.memory_slot,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -1874,10 +1921,12 @@ async fn settle_and_update_collab_session(
                         &base_head.head_rev_id,
                         &new_rev,
                         seq,
+                        Some(room),
                     )
                     .await?;
                 let stored_wire = StoredCollabSessionV1::from(&out_rec);
                 let resp_bytes = CanonicalStore::encode_command_outcome(&stored_wire)?;
+                *snapshot_slot_tx.lock().expect("collab snapshot slot") = out_rec.yrs_snapshot_blob;
 
                 let cmd_id = new_prefixed_hex_id("cmd_")?;
                 let payload_id = format!("eff:{cmd_id}");
@@ -1911,19 +1960,110 @@ async fn settle_and_update_collab_session(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: vec![note],
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
     };
 
     let stored: StoredCollabSessionV1 = deadline.submit(store, budget, intent).await?;
-    stored.try_into()
+    let snapshot = snapshot_slot.lock().expect("collab snapshot slot").take();
+    stored.into_record(snapshot)
+}
+
+/// Updates the collaborative state in the transaction that owns the carrier revision.
+/// Lightweight preflight descriptor extracted from `RoomCarrierTransition` so
+/// read-transaction prechecks never clone the potentially multi-megabyte
+/// `yrs_snapshot` buffer.
+#[derive(Clone)]
+pub(crate) struct RoomPreflightCheck {
+    expected_owner: Option<String>,
+    expected_lease: LeaseEpoch,
+    expected_lineage: LineageEpoch,
+    has_snapshot: bool,
+    has_compacted_through: bool,
+    close_room: bool,
+    client_command: bool,
+}
+
+impl RoomPreflightCheck {
+    pub(crate) async fn check_before_staging_writer_tx(
+        &self,
+        tx: &mut BackendConn<'_>,
+        srec: SpaceRecord,
+        scope: &HistoryScope,
+        note: &NoteId,
+        auth: &EngineAuthContext,
+        base: Option<&RevisionId>,
+    ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
+        let actor = CollabSettlementActor::writer(auth.clone());
+        self.check_before_staging_tx(tx, srec, scope, note, &actor, base)
+            .await
+    }
+
+    async fn check_before_staging_tx(
+        &self,
+        tx: &mut BackendConn<'_>,
+        srec: SpaceRecord,
+        scope: &HistoryScope,
+        note: &NoteId,
+        actor: &CollabSettlementActor,
+        base: Option<&RevisionId>,
+    ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
+        if !self.has_snapshot && self.has_compacted_through {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        let allow_fenced = self.close_room && !self.client_command;
+        let needs_empty_snapshot = self.client_command && !self.has_snapshot;
+        srec.scope.check(scope)?;
+        actor.authorize_space(&srec.space)?;
+        let head = load_note_head_row_tx(tx, &scope.space_id, note).await?;
+        if head.lifecycle != Lifecycle::Active
+            || is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await?
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let require_active_folders = !matches!(actor, CollabSettlementActor::Recovery { .. });
+        let (facts, _) = head
+            .resource_facts_tx(
+                tx,
+                &srec.space,
+                &srec.root_folder_id,
+                require_active_folders,
+            )
+            .await?;
+        actor.authorize_resource(&facts)?;
+        if base.is_some_and(|expected| head.head_rev_id != *expected) {
+            return Err(DomainError::RevisionConflict {
+                current: head.head_rev_id,
+                lineage: None,
+            }
+            .into());
+        }
+        let room = load_collab_session_meta_opt_tx(tx, &scope.space_id, note)
+            .await?
+            .ok_or(DomainError::ResourceNotFound)?;
+        validate_settlement_room(
+            &room,
+            &head.head_rev_id,
+            self.expected_owner.as_deref(),
+            self.expected_lease,
+            self.expected_lineage,
+            allow_fenced,
+        )?;
+        actor.authorize_pending(tx, scope, &room).await?;
+        if needs_empty_snapshot && (room.yrs_snapshot_blob.is_some() || room.carrier_dirty) {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        Ok((srec, head))
+    }
 }
 
 /// Updates the collaborative state in the transaction that owns the carrier revision.
@@ -1960,24 +2100,16 @@ impl RoomCarrierTransition {
         }
     }
 
-    pub(crate) async fn check_before_staging(
-        &self,
-        store: &CanonicalStore,
-        budget: &CallBudget,
-        scope: &HistoryScope,
-        note: &NoteId,
-        auth: &EngineAuthContext,
-        base: Option<&RevisionId>,
-    ) -> Result<(SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
-        self.check_before_staging_for_actor(
-            store,
-            budget,
-            scope,
-            note,
-            CollabSettlementActor::writer(auth.clone()),
-            base,
-        )
-        .await
+    pub(crate) fn preflight_check(&self) -> RoomPreflightCheck {
+        RoomPreflightCheck {
+            expected_owner: self.expected_owner.clone(),
+            expected_lease: self.expected_lease,
+            expected_lineage: self.expected_lineage,
+            has_snapshot: self.yrs_snapshot.is_some(),
+            has_compacted_through: self.compacted_through.is_some(),
+            close_room: self.close_room,
+            client_command: self.client_command,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1990,66 +2122,21 @@ impl RoomCarrierTransition {
         actor: CollabSettlementActor,
         base: Option<&RevisionId>,
     ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
-        if self.yrs_snapshot.is_none() && self.compacted_through.is_some() {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
-        }
+        let preflight = self.preflight_check();
+        let inner = store.inner.clone();
         let scope = scope.clone();
         let note = note.clone();
         let base = base.cloned();
-        let owner = self.expected_owner.clone();
-        let lease = self.expected_lease;
-        let lineage = self.expected_lineage;
-        let allow_fenced = self.close_room && !self.client_command;
-        let needs_empty_snapshot = self.client_command && self.yrs_snapshot.is_none();
         store
-            .with_read_tx_budget(Some(budget), |tx| {
+            .with_read_tx_budget(Some(budget), move |tx| {
                 Box::pin(async move {
+                    let actor = actor;
                     let srec = load_space_record(tx, &scope.space_id).await?;
                     srec.scope.check(&scope)?;
-                    actor.authorize_space(&srec.space)?;
-                    let head = load_note_head_row_tx(tx, &scope.space_id, &note).await?;
-                    if head.lifecycle != Lifecycle::Active
-                        || is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await?
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let require_active_folders =
-                        !matches!(actor, CollabSettlementActor::Recovery { .. });
-                    let (facts, _) = build_resource_facts_tx(
-                        tx,
-                        &srec.space,
-                        &head.parent_folder_id,
-                        head.doc_class,
-                        Some(head.note_id.clone()),
-                        require_active_folders,
-                    )
-                    .await?;
-                    actor.authorize_resource(&facts)?;
-                    if base.is_some_and(|expected| head.head_rev_id != expected) {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    let room = load_collab_session_opt_tx(tx, &scope.space_id, &note)
-                        .await?
-                        .ok_or(DomainError::ResourceNotFound)?;
-                    validate_settlement_room(
-                        &room,
-                        &head.head_rev_id,
-                        owner.as_deref(),
-                        lease,
-                        lineage,
-                        allow_fenced,
-                    )?;
-                    actor.authorize_pending(tx, &scope, &room).await?;
-                    if needs_empty_snapshot
-                        && (room.yrs_snapshot_blob.is_some() || room.carrier_dirty)
-                    {
-                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                    }
-                    Ok((srec, head))
+                    inner.check_writer_epoch(&scope.space_id, srec.active_epoch)?;
+                    preflight
+                        .check_before_staging_tx(tx, srec, &scope, &note, &actor, base.as_ref())
+                        .await
                 })
             })
             .await
@@ -2065,6 +2152,7 @@ impl RoomCarrierTransition {
         base_revision: &RevisionId,
         new_rev: &RevisionId,
         seq: SpaceSeq,
+        loaded_room: Option<CollabSessionRecord>,
     ) -> Result<CollabSessionRecord, PortError> {
         let Self {
             expected_owner,
@@ -2087,8 +2175,11 @@ impl RoomCarrierTransition {
             None
         };
 
-        let Some(mut cur) = load_collab_session_opt_tx(tx, &scope_cl.space_id, note).await? else {
-            return Err(DomainError::ResourceNotFound.into());
+        let mut cur = match loaded_room {
+            Some(room) => room,
+            None => load_collab_session_opt_tx(tx, &scope_cl.space_id, note)
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?,
         };
         validate_settlement_room(
             &cur,

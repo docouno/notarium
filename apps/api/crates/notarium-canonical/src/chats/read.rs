@@ -3,19 +3,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, Space, SpaceKind, SpaceLifecycle},
+    classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
         AgentRunId, ChatThreadId, ContentDigest, FolderId, HistoryIncarnation, NoteId, PrincipalId,
         SpaceId, ThreadEntrySeq,
     },
     model::{HistoryScope, NoteRef},
-    ports::{ChatBody, ChatBranch, ChatEntry, ChatEntryKind, ChatRead, ChatThread, SpaceContext},
+    ports::{
+        BranchEgressScope, ChatBody, ChatBranch, ChatEntry, ChatEntryKind, ChatRead, ChatThread,
+        MemorySlotBinding, SpaceContext,
+    },
 };
 use sqlx::Row;
 
 use super::{
     ThreadHeadRow, build_ancestors_vec, entry_kind_from_db, jump_to_ancestor_at_depth_tx,
-    load_entry_depth_tx, load_thread_head_tx, parse_thread_head_row, queue, require_leaf_exists_tx,
+    load_entry_depth_tx, load_thread_head_tx, parse_thread_head_row, queue,
 };
 use crate::{
     codec::internal_not_committed,
@@ -139,6 +143,7 @@ fn handle_zero_leaf(
         thread,
         entries: Vec::new(),
         next_ancestor: None,
+        leaf_egress: None,
     }))
 }
 
@@ -238,6 +243,7 @@ fn finalize_branch(
     thread: ChatThread,
     entries: Vec<ChatEntry>,
     after: Option<ThreadEntrySeq>,
+    leaf_egress: Option<BranchEgressScope>,
 ) -> ChatBranch {
     let next_ancestor = entries
         .first()
@@ -247,7 +253,50 @@ fn finalize_branch(
         thread,
         entries,
         next_ancestor,
+        leaf_egress,
     }
+}
+
+pub(super) async fn load_leaf_egress_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    leaf: ThreadEntrySeq,
+) -> Result<Option<BranchEgressScope>, PortError> {
+    if leaf == ThreadEntrySeq::ZERO {
+        return Ok(None);
+    }
+    let anchor_seq: Option<i64> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT egress_anchor_seq FROM chat_entries
+             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(leaf.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_chat_leaf_egress", err.to_string()))?
+        .ok_or(DomainError::ResourceNotFound)?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT egress_anchor_seq FROM chat_entries
+             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(leaf.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_chat_leaf_egress", err))?
+        .ok_or(DomainError::ResourceNotFound)?,
+    };
+    let Some(anchor_seq) = anchor_seq else {
+        return Ok(None);
+    };
+    let anchor_seq = queue::seq_from_db(anchor_seq)?;
+    let anchor =
+        super::content::load_egress_anchor_by_seq_tx(tx, space_id, thread_id, anchor_seq).await?;
+    Ok(Some((*anchor).clone()))
 }
 
 fn collect_referenced_notes_by_space(entries: &[ChatEntry]) -> BTreeMap<SpaceId, Vec<NoteId>> {
@@ -277,6 +326,34 @@ fn retain_readable_referenced_notes(
                 .retain(|nref| readable.contains(&(nref.space_id.clone(), nref.note_id.clone())));
         }
     }
+}
+
+type RawChatReference = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+struct ChatReference {
+    note_id: NoteId,
+    parent: FolderId,
+    class: DocClass,
+    memory_slot: Option<MemorySlotBinding>,
+}
+
+fn chat_reference(space: &SpaceId, row: RawChatReference) -> Result<ChatReference, PortError> {
+    let (note, parent, class, kind, owner, category) = row;
+    Ok(ChatReference {
+        note_id: NoteId::parse(&note)
+            .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?,
+        parent: FolderId::parse(&parent)
+            .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?,
+        class: crate::codec::doc_class_from_db(&class)?,
+        memory_slot: crate::domain::common::decode_memory_slot(space, kind, owner, category)?,
+    })
 }
 
 pub(super) async fn filter_branch_referenced_notes_tx(
@@ -312,10 +389,11 @@ pub(super) async fn filter_branch_referenced_notes_tx(
         };
 
         for chunk in note_ids.chunks(200) {
-            let rows: Vec<(String, String, String)> = match tx {
+            let rows: Vec<RawChatReference> = match tx {
                 BackendConn::Sqlite(conn) => {
                     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
+                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class,
+                                nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
                          FROM note_heads nh
                          WHERE nh.space_id = ",
                     );
@@ -331,26 +409,18 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                             WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
                          )",
                     );
-                    qb.build()
+                    qb.build_query_as()
                         .fetch_all(&mut **conn)
                         .await
                         .map_err(|err| {
                             internal_not_committed("sqlite_batch_chat_refs", err.to_string())
                         })?
-                        .into_iter()
-                        .map(|r| {
-                            (
-                                r.get("note_id"),
-                                r.get("parent_folder_id"),
-                                r.get("doc_class"),
-                            )
-                        })
-                        .collect()
                 }
                 BackendConn::Postgres(conn) => {
                     let ids: Vec<&str> = chunk.iter().map(|n| n.as_str()).collect();
-                    sqlx::query(
-                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
+                    sqlx::query_as(
+                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class,
+                                nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
                          FROM note_heads nh
                          WHERE nh.space_id = $1
                            AND nh.lifecycle_state = 'active'
@@ -365,46 +435,34 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                     .fetch_all(&mut **conn)
                     .await
                     .map_err(|err| crate::runtime::pg_read_error("pg_batch_chat_refs", err))?
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get("note_id"),
-                            r.get("parent_folder_id"),
-                            r.get("doc_class"),
-                        )
-                    })
-                    .collect()
                 }
             };
             let mut parsed = Vec::with_capacity(rows.len());
             let mut parent_ids = Vec::with_capacity(rows.len());
-            for (nid_raw, parent_raw, class_raw) in rows {
-                let note_id = NoteId::parse(&nid_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?;
-                let parent_id = FolderId::parse(&parent_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
-                let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
-                parent_ids.push(parent_id.clone());
-                parsed.push((note_id, parent_id, doc_class));
+            for row in rows {
+                let reference = chat_reference(&target_space.id, row)?;
+                parent_ids.push(reference.parent.clone());
+                parsed.push(reference);
             }
             folder_cache
                 .preload_batch_tx(tx, &target_space.id, &parent_ids)
                 .await?;
-            for (note_id, parent_id, doc_class) in parsed {
+            for reference in parsed {
                 if let Some((facts, _)) = crate::domain::common::optional_read(
                     folder_cache
                         .build_resource_facts_tx(
                             tx,
                             &target_space,
-                            &parent_id,
-                            doc_class,
-                            Some(note_id.clone()),
+                            &reference.parent,
+                            reference.class,
+                            reference.memory_slot.as_ref(),
+                            Some(reference.note_id.clone()),
                             true,
                         )
                         .await,
                 )? && auth.can_view_resource(&facts).is_ok()
                 {
-                    readable.insert((target_space.id.clone(), note_id));
+                    readable.insert((target_space.id.clone(), reference.note_id));
                 }
             }
         }
@@ -426,10 +484,6 @@ fn filter_branch_referenced_notes_rusqlite(
     }
 
     let mut readable: HashSet<(SpaceId, NoteId)> = HashSet::new();
-    let mut placement_cache: HashMap<
-        (SpaceId, FolderId, notarium_core::classes::DocClass, bool),
-        bool,
-    > = HashMap::new();
 
     for (target_space_id, note_ids) in by_space {
         let target_space: Option<Space> = if target_space_id == space.id {
@@ -452,9 +506,11 @@ fn filter_branch_referenced_notes_rusqlite(
             continue;
         };
 
+        let mut placement_cache = HashMap::new();
         for chunk in note_ids.chunks(200) {
             let mut sql = String::from(
-                "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
+                "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class,
+                        nh.memory_slot_kind, nh.memory_slot_owner, nh.memory_slot_category
                  FROM note_heads nh
                  WHERE nh.space_id = ?1 AND nh.lifecycle_state = 'active' AND nh.note_id IN (",
             );
@@ -487,29 +543,36 @@ fn filter_branch_referenced_notes_rusqlite(
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })
                 .map_err(|err| {
                     internal_not_committed("rusqlite_batch_chat_refs_query", err.to_string())
                 })?;
             for row in rows {
-                let (nid_raw, parent_raw, class_raw) = row.map_err(|err| {
-                    internal_not_committed("rusqlite_batch_chat_refs_row", err.to_string())
-                })?;
-                let note_id = NoteId::parse(&nid_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?;
-                let parent_id = FolderId::parse(&parent_raw)
-                    .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
-                let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
+                let reference = chat_reference(
+                    &target_space.id,
+                    row.map_err(|err| {
+                        internal_not_committed("rusqlite_batch_chat_refs_row", err.to_string())
+                    })?,
+                )?;
                 let in_keeper_abilities = auth.readonly_abilities().contains(&NoteRef {
                     space_id: target_space.id.clone(),
-                    note_id: note_id.clone(),
+                    note_id: reference.note_id.clone(),
                 });
+                // A project slot and personal memory can share both the root
+                // folder and the document class without sharing their grant.
+                let project_slot = reference
+                    .memory_slot
+                    .as_ref()
+                    .is_some_and(MemorySlotBinding::is_project);
                 let pkey = (
-                    target_space.id.clone(),
-                    parent_id.clone(),
-                    doc_class,
+                    reference.parent.clone(),
+                    reference.class,
                     in_keeper_abilities,
+                    project_slot,
                 );
                 let ok = if let Some(&cached) = placement_cache.get(&pkey) {
                     cached
@@ -518,9 +581,10 @@ fn filter_branch_referenced_notes_rusqlite(
                         crate::sqlite_fast::build_resource_facts_rusqlite(
                             conn,
                             &target_space,
-                            &parent_id,
-                            doc_class,
-                            Some(note_id.clone()),
+                            &reference.parent,
+                            reference.class,
+                            reference.memory_slot.as_ref(),
+                            Some(reference.note_id.clone()),
                             true,
                         ),
                     )? {
@@ -531,7 +595,7 @@ fn filter_branch_referenced_notes_rusqlite(
                     allowed
                 };
                 if ok {
-                    readable.insert((target_space.id.clone(), note_id));
+                    readable.insert((target_space.id.clone(), reference.note_id));
                 }
             }
         }
@@ -623,14 +687,24 @@ pub(super) async fn read_chat_impl(
                         let (thread_out, header_taint) =
                             authorize_chat_thread_header(&auth, &srec.space, th)?;
                         taint.stage(header_taint);
-                        require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
-                            .await?;
+                        let leaf_egress = load_leaf_egress_tx(
+                            tx,
+                            &scope.space_id,
+                            &request.thread,
+                            request.leaf,
+                        )
+                        .await?;
 
                         if let Some(empty) = handle_zero_leaf(&request, thread_out.clone())? {
                             return Ok(empty);
                         }
                         if request.before.is_none() && request.after == Some(request.leaf) {
-                            return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+                            return Ok(finalize_branch(
+                                thread_out,
+                                Vec::new(),
+                                request.after,
+                                leaf_egress,
+                            ));
                         }
 
                     let window_tip = match request.before {
@@ -768,7 +842,12 @@ pub(super) async fn read_chat_impl(
                     )?;
                         filter_branch_referenced_notes_tx(tx, &srec.space, &auth, &mut entries)
                             .await?;
-                        Ok(finalize_branch(thread_out, entries, request.after))
+                        Ok(finalize_branch(
+                            thread_out,
+                            entries,
+                            request.after,
+                            leaf_egress,
+                        ))
                     }
                     .await;
                     Ok((inner, taint.into_pending()))
@@ -825,7 +904,8 @@ async fn read_chat_pg_single_query(
             CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.title ELSE NULL END,
             CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.active_run_id ELSE NULL END,
             w.compacts_through,
-            CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.updated_seq ELSE NULL END
+            CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.updated_seq ELSE NULL END,
+            CASE WHEN COALESCE(w.n, 1) = 1 THEN anchor.branch_egress_json ELSE NULL END
          FROM spaces s
          LEFT JOIN chat_threads ct
            ON ct.space_id = s.space_id AND ct.thread_id = $2
@@ -837,6 +917,7 @@ async fn read_chat_pg_single_query(
                         e.payload_blake3, e.referenced_notes_json, e.ext_space_tainted,
                         e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq,
                         CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
+                        e.egress_anchor_seq,
                         1::BIGINT AS n
                  FROM chat_entries e
                  WHERE e.space_id = ct.space_id AND e.thread_id = ct.thread_id AND e.entry_seq = $3
@@ -849,7 +930,8 @@ async fn read_chat_pg_single_query(
                             e.tool_call_id, e.author_id, e.agent_run_id, e.inline_text,
                             e.payload_blake3, e.referenced_notes_json, e.ext_space_tainted,
                             e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq,
-                            CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through
+                            CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
+                            NULL::BIGINT AS egress_anchor_seq
                      FROM chat_entries e
                      WHERE e.space_id = ct.space_id AND e.thread_id = ct.thread_id AND e.entry_seq = w.parent_seq
                      LIMIT 1
@@ -858,6 +940,12 @@ async fn read_chat_pg_single_query(
              )
              SELECT * FROM win
          ) w ON ct.thread_id IS NOT NULL
+         LEFT JOIN chat_entries anchor
+           ON w.n = 1
+          AND w.egress_anchor_seq IS NOT NULL
+          AND anchor.space_id = ct.space_id
+          AND anchor.thread_id = ct.thread_id
+          AND anchor.entry_seq = w.egress_anchor_seq
          WHERE s.space_id = $1
          ORDER BY w.n DESC",
     )
@@ -935,8 +1023,17 @@ async fn read_chat_pg_single_query(
         if hdr.get::<Option<i64>, usize>(10) != Some(tip_i64) {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let leaf_egress = hdr
+            .get::<Option<&str>, usize>(28)
+            .map(|raw| super::content::decode_egress_scope(&scope.space_id, raw))
+            .transpose()?;
         if request.after == Some(request.leaf) {
-            return Ok(Some(finalize_branch(thread_out, Vec::new(), request.after)));
+            return Ok(Some(finalize_branch(
+                thread_out,
+                Vec::new(),
+                request.after,
+                leaf_egress,
+            )));
         }
 
         let raw_rows: Vec<_> = rows
@@ -965,7 +1062,12 @@ async fn read_chat_pg_single_query(
         }
         let entries =
             decode_and_authorize_branch_entries(auth, &space, &thread_out, raw_rows, &mut taint)?;
-        Ok(Some(finalize_branch(thread_out, entries, request.after)))
+        Ok(Some(finalize_branch(
+            thread_out,
+            entries,
+            request.after,
+            leaf_egress,
+        )))
     })();
     Ok((inner, taint.into_pending()))
 }
@@ -1074,33 +1176,69 @@ fn read_chat_rusqlite(
         )?;
         let (thread_out, header_taint) = authorize_chat_thread_header(auth, &srec.space, th)?;
         taint.stage(header_taint);
-        if request.leaf != ThreadEntrySeq::ZERO {
-            conn.prepare_cached(
-                "SELECT 1 FROM chat_entries
-                    WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
-            )
-            .and_then(|mut statement| {
-                statement.query_row(
-                    params![
-                        scope.space_id.as_str(),
-                        request.thread.as_str(),
-                        request.leaf.get() as i64
-                    ],
-                    |row| row.get::<_, i64>(0),
+        let leaf_egress = if request.leaf != ThreadEntrySeq::ZERO {
+            let anchor_seq: Option<i64> = conn
+                .prepare_cached(
+                    "SELECT egress_anchor_seq FROM chat_entries
+                     WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
                 )
-            })
-            .optional()
-            .map_err(|err| {
-                crate::sqlite_fast::map_interrupt_or_internal(err, "sqlite_chat_leaf_exists")
-            })?
-            .ok_or(DomainError::ResourceNotFound)?;
-        }
+                .and_then(|mut statement| {
+                    statement.query_row(
+                        params![
+                            scope.space_id.as_str(),
+                            request.thread.as_str(),
+                            request.leaf.get() as i64
+                        ],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )
+                })
+                .optional()
+                .map_err(|err| {
+                    crate::sqlite_fast::map_interrupt_or_internal(err, "sqlite_chat_leaf_exists")
+                })?
+                .ok_or(DomainError::ResourceNotFound)?;
+            match anchor_seq {
+                Some(seq) => {
+                    let raw_json: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT branch_egress_json FROM chat_entries
+                             WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+                        )
+                        .and_then(|mut statement| {
+                            statement.query_row(
+                                params![scope.space_id.as_str(), request.thread.as_str(), seq],
+                                |row| row.get::<_, Option<String>>(0),
+                            )
+                        })
+                        .optional()
+                        .map_err(|err| {
+                            crate::sqlite_fast::map_interrupt_or_internal(
+                                err,
+                                "sqlite_chat_leaf_egress",
+                            )
+                        })?
+                        .flatten();
+                    raw_json
+                        .as_deref()
+                        .map(|raw| super::content::decode_egress_scope(&scope.space_id, raw))
+                        .transpose()?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
 
         if let Some(empty) = handle_zero_leaf(request, thread_out.clone())? {
             return Ok(empty);
         }
         if request.before.is_none() && request.after == Some(request.leaf) {
-            return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+            return Ok(finalize_branch(
+                thread_out,
+                Vec::new(),
+                request.after,
+                leaf_egress,
+            ));
         }
 
         let load_depth_rusqlite = |seq: ThreadEntrySeq| -> Result<Option<u32>, PortError> {
@@ -1242,7 +1380,12 @@ fn read_chat_rusqlite(
             &mut taint,
         )?;
         filter_branch_referenced_notes_rusqlite(conn, &srec.space, auth, &mut entries)?;
-        Ok(finalize_branch(thread_out, entries, request.after))
+        Ok(finalize_branch(
+            thread_out,
+            entries,
+            request.after,
+            leaf_egress,
+        ))
     })();
     Ok((inner, taint.into_pending()))
 }

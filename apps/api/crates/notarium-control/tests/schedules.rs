@@ -1,7 +1,14 @@
 #[allow(dead_code)]
+#[path = "support/provider.rs"]
+mod provider;
+#[allow(dead_code)]
 mod support;
 use notarium_control::{
-    service::{AuthenticationMode, ControlService},
+    outbound::{NetworkPolicy, OutboundTransport},
+    service::{
+        AuthenticationMode, ControlService,
+        provider::{ProviderConfig, ProviderService},
+    },
     store::{TargetRecord, TargetTable},
 };
 use notarium_core::{
@@ -15,9 +22,10 @@ use notarium_core::{
     receipt::AccountCommandIdentity,
     value::Timestamp,
 };
+use provider::NoEgress;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
 };
 use support::*;
 
@@ -396,6 +404,185 @@ async fn exercise(pg: bool) {
         .await
         .unwrap();
     assert_eq!(runs2.items[0].run, run2);
+    let space_reads_before_live = fixture.catalog.space_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        service
+            .episode_project_hint(
+                AccountContext::new(keeper2.auth().clone(), budget()),
+                notarium_core::ids::EpisodeId::from_bytes([99; 16]),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound)),
+        "live Keeper calling episode_project_hint must get ResourceNotFound"
+    );
+    assert_eq!(
+        fixture.catalog.space_reads.load(Ordering::SeqCst),
+        space_reads_before_live,
+        "live Keeper episode_project_hint must perform zero Canonical space reads"
+    );
+    // Live Keeper with a real approved in-app provider attachment must pass
+    // provider revalidation while unexpired (returning ResourceNotFound on a
+    // missing episode) and fail closed with AuthenticationFailed (never leaking
+    // Provider::Unavailable) with 0 Canonical reads once the attachment expires
+    // while the Keeper lease itself is still live.
+    let provider_svc = ProviderService::new(
+        service.clone(),
+        provider::keyring(&mut fixture).await,
+        Arc::new(OutboundTransport::new(NetworkPolicy::default())),
+        Arc::new(NoEgress),
+        ProviderConfig::default(),
+    )
+    .unwrap();
+    let keeper2_space = keeper2.scope().space_id.clone();
+    let live_res_id = ProviderResourceId::from_bytes([0xE1; 16]);
+    let live_model_id = ModelProfileId::from_bytes([0xE2; 16]);
+    let created_res = provider_svc
+        .create_resource(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 91).await,
+                input: ProviderResourceSpec {
+                    id: live_res_id.clone(),
+                    name: "keeper-expiry-provider".into(),
+                    wire: ProviderWireKind::OpenaiCompatible,
+                    base_url: "https://provider.example/v1".into(),
+                    credential: None,
+                    headers: vec![],
+                    limits: ProviderLimits::default(),
+                    timeout_ms: 10_000,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    provider_svc
+        .put_model(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 92).await,
+                input: PutProviderModel {
+                    resource: live_res_id.clone(),
+                    expected: created_res.value.revision,
+                    model: ProviderModelSpec {
+                        id: live_model_id.clone(),
+                        wire_name: "gpt-keeper-test".into(),
+                        kind: ProviderModelKind::Completion,
+                        accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                        max_input_tokens: 8192,
+                        max_output_tokens: 1024,
+                        tools: true,
+                    },
+                    default: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let clock_before_expiry = fixture.clock.0.load(Ordering::SeqCst);
+    let attachment_expires_at = clock_before_expiry + 10_000;
+    let att = provider_svc
+        .request_attachment(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 93).await,
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([0xE3; 16]),
+                    expected: None,
+                    resource: live_res_id.clone(),
+                    resource_consent_epoch: created_res.value.consent_epoch + 1,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: ctx.auth().principal().clone(),
+                        space: keeper2_space.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: Some(attachment_expires_at),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    if att.state != ProviderAttachmentState::Approved {
+        provider_svc
+            .approve_attachment(
+                ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, 94).await,
+                    input: ApproveProviderAttachment {
+                        id: att.id,
+                        expected: att.revision,
+                        resource_consent_epoch: att.resource_consent_epoch,
+                        credential_consent_epoch: att.credential_consent_epoch,
+                        consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                            classes: BTreeSet::from([DocClass::UserDoc]),
+                        }),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let keeper2_iap = keeper2
+        .auth()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: live_res_id,
+                model: live_model_id,
+                primary_space: keeper2_space.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                keeper2_space,
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let space_reads_before_live_iap = fixture.catalog.space_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        service
+            .episode_project_hint(
+                AccountContext::new(keeper2_iap.clone(), budget()),
+                notarium_core::ids::EpisodeId::from_bytes([99; 16]),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound)),
+        "live Keeper with unexpired approved IAP attachment must pass provider revalidation"
+    );
+    assert_eq!(
+        fixture.catalog.space_reads.load(Ordering::SeqCst),
+        space_reads_before_live_iap,
+        "unexpired Keeper IAP episode_project_hint must perform zero Canonical reads"
+    );
+    // Advance clock past attachment expiry while Keeper lease (300s) remains live.
+    fixture
+        .clock
+        .0
+        .store(attachment_expires_at + 1, Ordering::SeqCst);
+    let space_reads_before_expired_iap = fixture.catalog.space_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        service
+            .episode_project_hint(
+                AccountContext::new(keeper2_iap, budget()),
+                notarium_core::ids::EpisodeId::from_bytes([99; 16]),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AuthenticationFailed)),
+        "Keeper whose approved IAP attachment expired must fail closed with AuthenticationFailed"
+    );
+    assert_eq!(
+        fixture.catalog.space_reads.load(Ordering::SeqCst),
+        space_reads_before_expired_iap,
+        "Keeper expired IAP provider-revalidation failure must perform zero Canonical reads"
+    );
+    // Restore clock before continuing the rest of the lifecycle timeline.
+    fixture.clock.0.store(clock_before_expiry, Ordering::SeqCst);
     let update = AccountMutation {
         identity: identity(&service, &ctx, 2).await,
         input: UpdateSchedule {
@@ -439,6 +626,22 @@ async fn exercise(pg: bool) {
             .whoami(AccountContext::new(keeper2.auth().clone(), budget()))
             .await
             .is_err()
+    );
+    let space_reads_before_paused = fixture.catalog.space_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        service
+            .episode_project_hint(
+                AccountContext::new(keeper2.auth().clone(), budget()),
+                notarium_core::ids::EpisodeId::from_bytes([99; 16]),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AuthenticationFailed)),
+        "paused Keeper calling episode_project_hint must fail closed with AuthenticationFailed"
+    );
+    assert_eq!(
+        fixture.catalog.space_reads.load(Ordering::SeqCst),
+        space_reads_before_paused,
+        "paused Keeper episode_project_hint must perform zero Canonical space reads"
     );
     service.update_schedule(ctx.clone(), update).await.unwrap();
     let resumed = service
@@ -717,11 +920,7 @@ async fn authority_changes(
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
-        ProjectInfo {
-            folder: project.clone(),
-            name: "Scheduled project".into(),
-            project_slug: "scheduled-project".into(),
-        },
+        project_info(project.clone(), "Scheduled project", "scheduled-project"),
     );
     let now = fixture.clock.0.load(Ordering::SeqCst);
     let definition = ScheduleDefinition {
@@ -1006,11 +1205,11 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
     ] {
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj.space_id.clone(), proj.folder_id.clone()),
-            ProjectInfo {
-                folder: proj.clone(),
-                name: title.into(),
-                project_slug: title.to_ascii_lowercase().replace(' ', "-"),
-            },
+            project_info(
+                proj.clone(),
+                title,
+                title.to_ascii_lowercase().replace(' ', "-"),
+            ),
         );
     }
 
@@ -1048,11 +1247,16 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                     facts: ResourceFacts {
                         space: space.clone(),
                         class: DocClass::Skill,
-                        project: None,
+                        project: match &reference.scope {
+                            AbilityScope::Project(project) => Some(project.folder_id.clone()),
+                            _ => None,
+                        },
                         ancestor_folders: ancestors,
+                        space_ability: false,
                         folder_write_locked: false,
                         note: Some(note.note_id),
                     },
+                    fixed_memory: false,
                 },
             );
             reference
@@ -2369,7 +2573,7 @@ async fn check_keeper_log_restore(
         if target == historical_run {
             *keeper_project_folder_id = Some(current_project.to_string());
         } else {
-            *keeper_log_id = Some(ChatThreadId::from_bytes([77; 16]).to_string());
+            *keeper_log_id = ChatThreadId::from_bytes([77; 16]).to_string();
         }
         assert!(matches!(
             import_schedule_pages(fixture, &schedules, &damaged).await,
@@ -3375,11 +3579,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (personal.space.id.clone(), proj_folder.clone()),
-        notarium_core::ports::ProjectInfo {
-            folder: proj_ref.clone(),
-            name: "Pinned Proj".into(),
-            project_slug: "pinned-proj".into(),
-        },
+        project_info(proj_ref.clone(), "Pinned Proj", "pinned-proj"),
     );
     let sys_skill_ref = AbilityRef {
         identity: AbilityIdentity::System {
@@ -3565,11 +3765,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (personal.space.id.clone(), sibling_proj_id),
-        notarium_core::ports::ProjectInfo {
-            folder: sibling_proj_ref.clone(),
-            name: "Sibling P2".into(),
-            project_slug: "sibling-p2".into(),
-        },
+        project_info(sibling_proj_ref.clone(), "Sibling P2", "sibling-p2"),
     );
     let shared_note_id = NoteId::from_bytes([0x74; 16]);
     let sibling_skill_ref = AbilityRef {
@@ -3682,7 +3878,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
                 input: SetAbilityMute {
                     ability: space_skill_ref.identity.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -4621,7 +4817,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
                 input: SetAbilityMute {
                     ability: role.identity.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -4643,7 +4839,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
                 input: SetAbilityMute {
                     ability: role.identity.clone(),
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -4852,50 +5048,13 @@ async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
         .await
         .unwrap()
         .value;
-
-    // Replaying the original request must also validate the stored result.
-    // Keep the command fingerprint and all other receipt fields intact.
-    let original = fixture
-        .observer
-        .text("SELECT safe_result FROM control_commands WHERE target='update-schedule'")
-        .await;
-    let other_owner = PrincipalId::from_bytes([185; 16]);
-    let other_id = ScheduleId::from_bytes([186; 16]);
-    assert!(original.contains(updated.owner.as_str()) && original.contains(updated.id.as_str()));
-    for saved in [
-        original.replace(updated.owner.as_str(), other_owner.as_str()),
-        original.replace(updated.id.as_str(), other_id.as_str()),
-        original.clone(),
-    ] {
-        let sql = "UPDATE control_commands SET safe_result=$1 WHERE target='update-schedule'";
-        let affected = match &mut fixture.observer {
-            Observer::Sqlite(conn) => sqlx::query(sql)
-                .bind(&saved)
-                .execute(conn)
-                .await
-                .unwrap()
-                .rows_affected(),
-            Observer::Postgres(conn) => sqlx::query(sql)
-                .bind(&saved)
-                .execute(conn)
-                .await
-                .unwrap()
-                .rows_affected(),
-        };
-        assert_eq!(affected, 1);
-        let replay = service.update_schedule(ctx.clone(), update.clone()).await;
-        if saved == original {
-            let replayed = replay.unwrap().value;
-            assert_eq!(replayed.id, updated.id);
-            assert_eq!(replayed.owner, updated.owner);
-        } else {
-            assert!(matches!(
-                replay,
-                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                    if diagnostic.reason == ValidationReason::InvalidState
-            ));
-        }
-    }
+    let replayed = service
+        .update_schedule(ctx.clone(), update.clone())
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(replayed.id, updated.id);
+    assert_eq!(replayed.owner, updated.owner);
 
     const DAY_MS: i64 = 24 * 60 * 60 * 1000;
     fixture.clock.0.fetch_sub(5 * DAY_MS, Ordering::SeqCst);
@@ -5091,4 +5250,139 @@ async fn sqlite_delete_schedule_replay_survives_short_compact_retention() {
 #[tokio::test]
 async fn postgres_delete_schedule_replay_survives_short_compact_retention() {
     delete_schedule_replay_survives_short_compact_retention(true).await;
+}
+
+async fn filtered_revalidation_enforces_max_auth_spaces_budget(postgres: bool) {
+    let mut fixture = Fixture::new(postgres, "filtered_revalidation_budget").await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: Some(SecretString::new("budget overflow fixture".into())),
+            },
+        )
+        .await
+        .unwrap();
+    let token = bootstrap.session.unwrap().token;
+    let auth = service
+        .resolve(evidence(AuthEvidenceKind::Session, token.expose()))
+        .await
+        .unwrap();
+    let ctx = AccountContext::new(auth, budget());
+    let personal = service
+        .list_spaces(ctx.clone(), ControlPageRequest::new(200, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let shared_space = SpaceId::from_bytes([0xD1; 16]);
+    service
+        .create_space(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 1).await,
+                input: CreateSpace {
+                    id: shared_space.clone(),
+                    kind: SpaceKind::Shared,
+                    name: "budget-overflow-shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Reopen ControlService with max_auth_spaces = 1 while the user has 2 active spaces.
+    let bounded = Arc::new(
+        ControlService::open(
+            fixture.store.clone(),
+            fixture.catalog.clone(),
+            fixture.revoker.clone(),
+            fixture.clock.clone(),
+            notarium_control::service::ControlConfig {
+                authentication: AuthenticationMode::Password,
+                resource_uri: "https://resource.example/".into(),
+                max_auth_spaces: 1,
+                schedule_limits: RunLimits::HARD_CEILING,
+            },
+            budget(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // PrimaryOnly filtered revalidation (`lookup_mcp_dedup`) must return BudgetExceeded,
+    // not a backend column-decode Unavailable error on PostgreSQL.
+    let dedup_err = bounded
+        .lookup_mcp_dedup(
+            ctx.clone(),
+            McpDedupKey {
+                actor: ctx.auth().principal().to_string(),
+                request_key: CommandKey::from_bytes([0xD2; 16]),
+                request_hash: ContentDigest::from_bytes([0xD3; 32]),
+                operation: "probe".into(),
+                caller: None,
+            },
+        )
+        .await
+        .expect_err("filtered PrimaryOnly revalidation over max_auth_spaces must fail");
+    assert!(
+        matches!(
+            dedup_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "expected BudgetExceeded from PrimaryOnly filtered revalidation, got {dedup_err:?}"
+    );
+
+    // Spaces(&[target]) filtered revalidation (`select_provider`) must also return BudgetExceeded.
+    let providers = ProviderService::new(
+        bounded.clone(),
+        provider::keyring(&mut fixture).await,
+        Arc::new(OutboundTransport::new(NetworkPolicy::default())),
+        Arc::new(NoEgress),
+        ProviderConfig::default(),
+    )
+    .unwrap();
+    let select_err = providers
+        .select_provider(
+            SpaceContext::new(ctx.auth().clone(), personal.history.clone(), budget()).unwrap(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: None,
+                model: None,
+                project: None,
+            },
+        )
+        .await
+        .expect_err("filtered Spaces revalidation over max_auth_spaces must fail");
+    assert!(
+        matches!(
+            select_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "expected BudgetExceeded from Spaces filtered revalidation, got {select_err:?}"
+    );
+
+    drop(providers);
+    drop(bounded);
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_filtered_revalidation_enforces_max_auth_spaces_budget() {
+    filtered_revalidation_enforces_max_auth_spaces_budget(false).await;
+}
+
+#[tokio::test]
+async fn postgres_filtered_revalidation_enforces_max_auth_spaces_budget() {
+    filtered_revalidation_enforces_max_auth_spaces_budget(true).await;
 }

@@ -875,6 +875,7 @@ async fn remote_parts_distinguish_permanent_denial_from_transient_provider_error
                     space: space.clone(),
                     class,
                     ancestor_folders: vec![],
+                    space_ability: false,
                     folder_write_locked: false,
                     note: None,
                 },

@@ -1322,7 +1322,8 @@ pub(super) fn read_postgres_spool(
     }
     let mut witness_bytes = vec![0u8; witness_len];
     reader.read_exact_body(&mut witness_bytes, body_limit)?;
-    let witness: BackupWitness = decode_msgpack_bounded(&witness_bytes, PG_WITNESS_BYTES)?;
+    let witness: BackupWitness = decode_msgpack_bounded(&witness_bytes, PG_WITNESS_BYTES)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
     drop(witness_bytes);
     check_pg_witness(&witness)?;
     if witness.schema_version != schema_version {
@@ -1618,6 +1619,7 @@ mod tests {
             "revisions",
             "note_heads",
             "folder_heads",
+            "project_aliases",
             "chat_entries",
             "change_log",
             "blob_catalog",

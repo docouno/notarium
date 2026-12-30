@@ -26,6 +26,7 @@ impl FenceCensusFixture {
             lifecycle: Lifecycle::Active,
             write_locked: false,
             is_project: false,
+            named_abilities: false,
         })
     }
 
@@ -40,6 +41,7 @@ impl FenceCensusFixture {
             parent: Some(parent),
             class,
             lifecycle: Lifecycle::Active,
+            project_memory: false,
         })
     }
 

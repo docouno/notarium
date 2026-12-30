@@ -248,7 +248,7 @@ fn index_zip<R: Read + Seek>(
             {
                 return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
             }
-            if lookup_key(components[0]) == ".notarium" {
+            if lookup_key(components[0]) == notarium_syntax::ability::NOTARIUM_FOLDER_SLUG {
                 return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
             }
             let (parent, slug) = if directory {
@@ -259,7 +259,7 @@ fn index_zip<R: Read + Seek>(
                     .rsplit_once('.')
                     .filter(|(_, extension)| extension.eq_ignore_ascii_case("md"))
                     .ok_or_else(|| invalid(ValidationReason::UnsupportedArchiveEntry))?;
-                if lookup_key(slug) == "index" {
+                if notarium_syntax::ability::is_folder_cover_slug(slug) {
                     return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
                 }
                 (parent, Some(slug))
@@ -488,7 +488,7 @@ fn insert_note(
 ) -> Result<DocClass, PortError> {
     PortableFilename::note_slug(slug)?;
     let class = frontmatter::declared_class(&carrier)?;
-    if class == DocClass::Skill {
+    if !matches!(class, DocClass::UserDoc | DocClass::EncryptedNote) {
         return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
     }
     let (filename_key, title_key, slug_key, aliases) = if class == DocClass::EncryptedNote {
@@ -1690,6 +1690,11 @@ mod tests {
                 ValidationReason::UnsupportedArchiveEntry,
             ),
             (
+                "root-project",
+                ".Project-Abilities/a.md",
+                ValidationReason::UnsupportedArchiveEntry,
+            ),
+            (
                 "note",
                 "chats/large.jsonl.MD",
                 ValidationReason::BudgetExceeded,
@@ -1728,7 +1733,10 @@ mod tests {
         );
         for (name, entry, carrier) in [
             ("skill", "policy.md", "---\nclass: skill\n---\n# Policy"),
-            ("ability", "project/.AbiLities/note.md", "# Policy"),
+            ("memory", "note.md", "---\nclass: agent-memory\n---\n# Note"),
+            ("profile", "note.md", "---\nclass: profile\n---\n# Note"),
+            ("ability", "team/project/.AbiLities/note.md", "# Policy"),
+            ("root-project", ".Project-Abilities/note.md", "# Policy"),
         ] {
             assert_eq!(
                 prepare(
@@ -1739,6 +1747,19 @@ mod tests {
                 invalid(ValidationReason::UnsupportedArchiveEntry),
             );
         }
+        assert_eq!(
+            prepare(
+                zip(&[("ok/\u{a0}/note.md", "# Note")]),
+                &scratch.0.join("blank-folder"),
+            )
+            .unwrap_err(),
+            invalid(ValidationReason::InvalidPathComponent),
+        );
+        prepare(
+            zip(&[("team/.project-abilities/note.md", "# Note")]),
+            &scratch.0.join("ordinary-nested-folder"),
+        )
+        .unwrap();
         for (name, bytes) in [
             ("truncated", {
                 let mut bytes = zip(&[("first.md", "# A")]);
@@ -1772,6 +1793,13 @@ mod tests {
             .outcome()
             .unwrap_err();
         assert_eq!(claim_err, invalid(ValidationReason::InvalidAuthority));
+
+        // Hidden-occupant collisions must escape `ImportRejected` without
+        // exposing `ArchivePathConflict` or the colliding entry path.
+        let hidden_err = PreflightError::at(DomainError::ResourceNotFound.into(), "hidden.md")
+            .outcome()
+            .unwrap_err();
+        assert_eq!(hidden_err, PortError::Domain(DomainError::ResourceNotFound));
 
         for domain in [
             DomainError::SpaceReadOnly,

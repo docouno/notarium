@@ -182,7 +182,11 @@ pub(crate) fn is_empty_preparation(
     let Action::Publish(action) = &intent.action else {
         return Ok(false);
     };
-    if action.expected.is_some() || action.abandoned || intent.disposing {
+    if action.expected.is_some()
+        || (action.staged.is_some() && action.retire.is_some())
+        || action.abandoned
+        || intent.disposing
+    {
         return Ok(false);
     }
     let stage = slot(intent)?;
@@ -472,6 +476,7 @@ mod tests {
             let desired = DesiredFile {
                 note: note.clone(),
                 revision: rev.clone(),
+                ancestors: vec![],
                 carrier_digest: digest(new_bytes),
                 disk_digest: digest(new_bytes),
                 conversion_path: None,

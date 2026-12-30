@@ -172,30 +172,57 @@ impl ControlService {
         auth: &EngineAuthContext,
         keeper: Option<&super::schedules::PrecheckedKeeper>,
     ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_inner(tx, auth, keeper, true, false).await
+        self.revalidate_with_keeper_scope(
+            tx,
+            auth,
+            keeper,
+            super::provider::selection::ProviderRevalidationScope::All,
+        )
+        .await
     }
-    pub(super) async fn revalidate_for_embedding(
+    pub(super) async fn revalidate_with_keeper_scope(
+        &self,
+        tx: &mut Transaction,
+        auth: &EngineAuthContext,
+        keeper: Option<&super::schedules::PrecheckedKeeper>,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
+    ) -> Result<EngineAuthContext, PortError> {
+        self.revalidate_inner(tx, auth, keeper, true, false, provider_scope)
+            .await
+            .map(|(auth, _, _)| auth)
+    }
+    pub(super) async fn revalidate_for_search_indexing(
         &self,
         tx: &mut Transaction,
         auth: &EngineAuthContext,
         keeper: Option<&super::schedules::PrecheckedKeeper>,
     ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_inner(tx, auth, keeper, true, true).await
+        self.revalidate_inner(
+            tx,
+            auth,
+            keeper,
+            true,
+            true,
+            super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+        )
+        .await
+        .map(|(auth, _, _)| auth)
     }
     pub(super) async fn revalidate_read(
         &self,
         tx: &mut Transaction,
         auth: &EngineAuthContext,
     ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_read_with_keeper(tx, auth, None).await
-    }
-    pub(super) async fn revalidate_read_with_keeper(
-        &self,
-        tx: &mut Transaction,
-        auth: &EngineAuthContext,
-        keeper: Option<&super::schedules::PrecheckedKeeper>,
-    ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_inner(tx, auth, keeper, false, false).await
+        self.revalidate_inner(
+            tx,
+            auth,
+            None,
+            false,
+            false,
+            super::provider::selection::ProviderRevalidationScope::All,
+        )
+        .await
+        .map(|(auth, _, _)| auth)
     }
     async fn revalidate_inner(
         &self,
@@ -204,7 +231,15 @@ impl ControlService {
         keeper: Option<&super::schedules::PrecheckedKeeper>,
         lock: bool,
         allow_search_indexing: bool,
-    ) -> Result<EngineAuthContext, PortError> {
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
+    ) -> Result<
+        (
+            EngineAuthContext,
+            UsersRow,
+            Option<super::provider::selection::RevalidatedProviderFacts>,
+        ),
+        PortError,
+    > {
         if !allow_search_indexing {
             self.reject_search_indexing(auth)?;
         }
@@ -214,6 +249,35 @@ impl ControlService {
             user_read(tx, auth.principal().as_str()).await?
         };
         let credential = auth.credential().cloned().ok_or_else(denied)?;
+        let space_filter: Option<Vec<SpaceId>> = match provider_scope {
+            super::provider::selection::ProviderRevalidationScope::All => None,
+            super::provider::selection::ProviderRevalidationScope::PrimaryOnly => {
+                let mut ids = Vec::new();
+                if let Some(iap) = auth.in_app_provider() {
+                    ids.push(iap.primary_space.clone());
+                    if !auth.spaces().contains_key(&iap.primary_space) {
+                        ids.extend(auth.spaces().keys().cloned());
+                    }
+                }
+                Some(ids)
+            }
+            super::provider::selection::ProviderRevalidationScope::Spaces(targets) => {
+                let mut ids: Vec<SpaceId> = targets.to_vec();
+                if let Some(iap) = auth.in_app_provider() {
+                    if !ids.contains(&iap.primary_space) {
+                        ids.push(iap.primary_space.clone());
+                    }
+                    if !auth.spaces().contains_key(&iap.primary_space) {
+                        for id in auth.spaces().keys() {
+                            if !ids.contains(id) {
+                                ids.push(id.clone());
+                            }
+                        }
+                    }
+                }
+                Some(ids)
+            }
+        };
         let current = self
             .credential_context(
                 tx,
@@ -224,9 +288,25 @@ impl ControlService {
                 lock,
                 keeper,
                 allow_search_indexing,
+                space_filter.as_deref(),
             )
             .await?;
-        auth.intersect_current(&current).map_err(Into::into)
+        let intersected = auth.intersect_current(&current)?;
+        if let Some(iap) = intersected.in_app_provider().cloned() {
+            let now = self.clock.now_ms()?;
+            let (narrowed, facts) = super::provider::selection::revalidate_in_app_provider_tx(
+                tx,
+                &current_user,
+                &current,
+                &intersected,
+                &iap,
+                provider_scope,
+                now,
+            )
+            .await?;
+            return Ok((narrowed, current_user, Some(facts)));
+        }
+        Ok((intersected, current_user, None))
     }
     pub(super) async fn open_revalidated_read(
         &self,
@@ -234,10 +314,52 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        let (rtx, revalidated, _) = self
-            .open_revalidated_read_inner(budget, request, auth, false)
+        let (rtx, revalidated, _, _, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                false,
+                super::provider::selection::ProviderRevalidationScope::All,
+            )
             .await?;
         Ok((rtx, revalidated))
+    }
+    pub(super) async fn open_revalidated_read_with_provider_scope(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        auth: &EngineAuthContext,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
+    ) -> Result<
+        (
+            crate::store::ReadTransaction,
+            EngineAuthContext,
+            Option<super::provider::selection::RevalidatedProviderFacts>,
+        ),
+        PortError,
+    > {
+        let (rtx, revalidated, _, _, facts) = self
+            .open_revalidated_read_inner(budget, request, auth, false, provider_scope)
+            .await?;
+        Ok((rtx, revalidated, facts))
+    }
+    pub(super) async fn open_revalidated_read_with_user(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        auth: &EngineAuthContext,
+    ) -> Result<(crate::store::ReadTransaction, EngineAuthContext, UsersRow), PortError> {
+        let (rtx, revalidated, _, user, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                false,
+                super::provider::selection::ProviderRevalidationScope::All,
+            )
+            .await?;
+        Ok((rtx, revalidated, user))
     }
     pub(super) async fn open_revalidated_read_for_search_indexing(
         &self,
@@ -245,8 +367,14 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        let (rtx, revalidated, _) = self
-            .open_revalidated_read_inner(budget, request, auth, true)
+        let (rtx, revalidated, _, _, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                true,
+                super::provider::selection::ProviderRevalidationScope::All,
+            )
             .await?;
         Ok((rtx, revalidated))
     }
@@ -256,6 +384,7 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
         allow_search_indexing: bool,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
     ) -> Result<
         (
             crate::store::ReadTransaction,
@@ -264,8 +393,16 @@ impl ControlService {
         ),
         PortError,
     > {
-        self.open_revalidated_read_inner(budget, request, auth, allow_search_indexing)
-            .await
+        let (rtx, revalidated, keeper, _, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                allow_search_indexing,
+                provider_scope,
+            )
+            .await?;
+        Ok((rtx, revalidated, keeper))
     }
     async fn open_revalidated_read_inner(
         &self,
@@ -273,11 +410,14 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
         allow_search_indexing: bool,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
     ) -> Result<
         (
             crate::store::ReadTransaction,
             EngineAuthContext,
             Option<super::schedules::PrecheckedKeeper>,
+            UsersRow,
+            Option<super::provider::selection::RevalidatedProviderFacts>,
         ),
         PortError,
     > {
@@ -294,12 +434,15 @@ impl ControlService {
                     keeper.as_ref(),
                     false,
                     allow_search_indexing,
+                    provider_scope,
                 ),
                 CommitEffect::NotCommitted,
             )
             .await
         {
-            Ok(revalidated) => Ok((rtx, revalidated, keeper)),
+            Ok((revalidated, current_user, facts)) => {
+                Ok((rtx, revalidated, keeper, current_user, facts))
+            }
             Err(err) => {
                 let _ = rtx.finish().await;
                 Err(err)
@@ -330,7 +473,7 @@ impl ControlService {
                     else {
                         return Err(denied());
                     };
-                    let grants = self.active_space_grants(tx, &user, false).await?;
+                    let grants = self.active_space_grants(tx, &user, false, None).await?;
                     let live = VerifiedHuman::attest(
                         PrincipalId::parse(&user.user_id)?,
                         source,
@@ -364,6 +507,7 @@ impl ControlService {
         lock: bool,
         keeper: Option<&super::schedules::PrecheckedKeeper>,
         allow_search_indexing: bool,
+        space_filter: Option<&[SpaceId]>,
     ) -> Result<EngineAuthContext, PortError> {
         if let AuthenticatedCredential::SearchIndexing { space, provider } = &credential {
             if !allow_search_indexing {
@@ -430,6 +574,7 @@ impl ControlService {
                     human_management,
                     ability_write,
                     lock,
+                    space_filter,
                 )
                 .await
             }
@@ -440,27 +585,48 @@ impl ControlService {
                 ability_write,
                 selected_spaces,
             } => {
-                let grants = self.active_space_grants(tx, current_user, lock).await?;
+                let filtered_selected: Option<Vec<SpaceId>> = match (space_filter, &selected_spaces)
+                {
+                    (Some(filter), Some(selected)) => Some(
+                        filter
+                            .iter()
+                            .filter(|id| selected.contains(*id))
+                            .cloned()
+                            .collect(),
+                    ),
+                    (Some(filter), None) => Some(filter.to_vec()),
+                    (None, Some(selected)) => Some(selected.iter().cloned().collect()),
+                    (None, None) => None,
+                };
+                let grants = self
+                    .active_space_grants(tx, current_user, lock, filtered_selected.as_deref())
+                    .await?;
                 let mut spaces = grants.spaces;
                 let instance_space = grants.instance_space;
                 let narrowed = selected_spaces.is_some();
                 if let Some(selected) = selected_spaces {
                     spaces.retain(|id, _| selected.contains(id));
-                    if !spaces.is_empty()
-                        && let Some(inst) = &instance_space
+                    if let Some(inst) = &instance_space
                         && !spaces.contains_key(inst)
                     {
-                        spaces.insert(
-                            inst.clone(),
-                            SpaceGrant {
-                                role: SpaceRole::Viewer,
-                                read_classes: BTreeSet::from([
-                                    notarium_core::classes::DocClass::Skill,
-                                ]),
-                                write_classes: BTreeSet::new(),
-                                project_root: None,
-                            },
-                        );
+                        let include_inst = !spaces.is_empty()
+                            || (space_filter.is_some_and(|filter| filter.contains(inst))
+                                && self
+                                    .has_any_active_membership_in(tx, current_user, lock, &selected)
+                                    .await?);
+                        if include_inst {
+                            spaces.insert(
+                                inst.clone(),
+                                SpaceGrant {
+                                    role: SpaceRole::Viewer,
+                                    read_classes: BTreeSet::from([
+                                        notarium_core::classes::DocClass::Skill,
+                                    ]),
+                                    write_classes: BTreeSet::new(),
+                                    project_root: None,
+                                },
+                            );
+                        }
                     }
                 }
                 let auth = EngineAuthContext::for_bearer(
@@ -636,6 +802,7 @@ impl ControlService {
                         false,
                         None,
                         true,
+                        None,
                     )
                     .await
                 },
@@ -682,7 +849,7 @@ impl ControlService {
         }
 
         let mut tx = self.store.write(budget.clone()).await?;
-        let auth = budget
+        let resolved = budget
             .run(
                 self.resolve_evidence_write(
                     tx.inner_mut(),
@@ -694,8 +861,19 @@ impl ControlService {
                 ),
                 CommitEffect::NotCommitted,
             )
-            .await?;
-        budget.commit_tx(tx).await?;
+            .await;
+        let (auth, wrote) = match resolved {
+            Ok(ok) => ok,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if wrote {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget.rollback_tx(tx).await;
+        }
         Ok(auth)
     }
     async fn resolve_evidence_read(
@@ -728,6 +906,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let needs_touch = current.last_used_at <= now.saturating_sub(TOUCH_WINDOW_MS);
@@ -748,6 +927,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let needs_touch = current
@@ -780,6 +960,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let needs_touch = current
@@ -798,7 +979,7 @@ impl ControlService {
         digest: [u8; 32],
         human_management: bool,
         ability_write: bool,
-    ) -> Result<EngineAuthContext, PortError> {
+    ) -> Result<(EngineAuthContext, bool), PortError> {
         match kind {
             TokenKind::Session => {
                 let observed = rows!(tx, SessionsRow, fetch_optional,
@@ -820,18 +1001,25 @@ impl ControlService {
                         true,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
-                if current.last_used_at <= now.saturating_sub(TOUCH_WINDOW_MS) {
+                let wrote = if current.last_used_at <= now.saturating_sub(TOUCH_WINDOW_MS) {
                     let expiry = now
                         .checked_add(30 * 24 * 60 * 60 * 1000)
                         .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
-                    execute!(tx,
+                    let updated = execute!(tx,
                         "UPDATE sessions SET last_used_at=$1,expires_at=$2 WHERE session_id=$3 AND revoked_at IS NULL AND expires_at>$1",
                         "UPDATE v1_control.sessions SET last_used_at=$1,expires_at=$2 WHERE session_id=$3 AND revoked_at IS NULL AND expires_at>$1"; now, expiry, &current.session_id)?;
-                }
-                Ok(auth)
+                    if updated != 1 {
+                        return Err(denied());
+                    }
+                    true
+                } else {
+                    false
+                };
+                Ok((auth, wrote))
             }
             TokenKind::Pat => {
                 let id = id.ok_or_else(denied)?;
@@ -849,16 +1037,20 @@ impl ControlService {
                         true,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
-                if current
+                let wrote = if current
                     .last_used_at
                     .is_none_or(|time| time <= now.saturating_sub(TOUCH_WINDOW_MS))
                 {
                     execute!(tx,"UPDATE pats SET last_used_at=$1 WHERE token_id=$2","UPDATE v1_control.pats SET last_used_at=$1 WHERE token_id=$2"; now, id)?;
-                }
-                Ok(auth)
+                    true
+                } else {
+                    false
+                };
+                Ok((auth, wrote))
             }
             TokenKind::Access => {
                 let id = id.ok_or_else(denied)?;
@@ -886,16 +1078,20 @@ impl ControlService {
                         true,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
-                if current
+                let wrote = if current
                     .last_used_at
                     .is_none_or(|time| time <= now.saturating_sub(TOUCH_WINDOW_MS))
                 {
                     execute!(tx,"UPDATE oauth_access_tokens SET last_used_at=$1 WHERE token_id=$2","UPDATE v1_control.oauth_access_tokens SET last_used_at=$1 WHERE token_id=$2"; now, id)?;
-                }
-                Ok(auth)
+                    true
+                } else {
+                    false
+                };
+                Ok((auth, wrote))
             }
             _ => Err(denied()),
         }
@@ -923,6 +1119,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await
                 },
@@ -947,25 +1144,61 @@ impl ControlService {
             token::digest(format!("notarium:logout-event:v1:{}", observed.session_id).as_bytes());
         let event = RequestId::from_bytes(event_digest[..16].try_into().expect("digest prefix"));
         let mut tx = self.store.write(budget.clone()).await?;
-        let enqueued = budget.run(async {
-            let current_user=user(tx.inner_mut(),&observed.user_id).await?;
-            let current=session(tx.inner_mut(),&observed.session_id).await?;
-            check_digest(&current.token_hash,&digest)?;
-            if current.revoked_at.is_none() {
-                let now=self.clock.now_ms()?;
-                live_session(&current,&current_user,now)?;
-                execute!(tx.inner_mut(),"UPDATE sessions SET revoked_at=$1 WHERE session_id=$2","UPDATE v1_control.sessions SET revoked_at=$1 WHERE session_id=$2";now,&current.session_id)?;
-                super::outbox::enqueue_at(tx.inner_mut(),event.clone(),RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),RevocationReason::Logout,next(current.auth_version)?.max(1),now).await?;
-                Ok(vec![event.clone()])
-            } else {
-                // A revoked credential can resume only its own exact logout.
-                rows!(tx.inner_mut(),RevocationEventsRow,fetch_optional,"SELECT * FROM revocation_events WHERE event_id=$1","SELECT * FROM v1_control.revocation_events WHERE event_id=$1";event.as_str())?.ok_or_else(denied)?;
-                Ok(Vec::new())
+        let enqueued = match budget
+            .run(
+                async {
+                    let current_user = user(tx.inner_mut(), &observed.user_id).await?;
+                    let current = session(tx.inner_mut(), &observed.session_id).await?;
+                    check_digest(&current.token_hash, &digest)?;
+                    if current.revoked_at.is_none() {
+                        let now = self.clock.now_ms()?;
+                        live_session(&current, &current_user, now)?;
+                        execute!(
+                            tx.inner_mut(),
+                            "UPDATE sessions SET revoked_at=$1 WHERE session_id=$2",
+                            "UPDATE v1_control.sessions SET revoked_at=$1 WHERE session_id=$2";
+                            now,
+                            &current.session_id
+                        )?;
+                        super::outbox::enqueue_at(
+                            tx.inner_mut(),
+                            event.clone(),
+                            RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),
+                            RevocationReason::Logout,
+                            next(current.auth_version)?.max(1),
+                            now,
+                        )
+                        .await?;
+                        Ok(vec![event.clone()])
+                    } else {
+                        // A revoked credential can resume only its own exact logout.
+                        rows!(
+                            tx.inner_mut(),
+                            RevocationEventsRow,
+                            fetch_optional,
+                            "SELECT * FROM revocation_events WHERE event_id=$1",
+                            "SELECT * FROM v1_control.revocation_events WHERE event_id=$1";
+                            event.as_str()
+                        )?
+                        .ok_or_else(denied)?;
+                        Ok(Vec::new())
+                    }
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await
+        {
+            Ok(enqueued) => enqueued,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
             }
-        },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        };
         if enqueued.is_empty() {
+            budget.rollback_tx(tx).await;
             let _ = self.flush_event(&budget, &event).await?;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
         }
         Ok(())
     }

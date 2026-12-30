@@ -10,6 +10,8 @@ mod historical_deadline;
 mod note_states;
 #[path = "l6_board_pma_and_rollback/pg_deadline.rs"]
 mod pg_deadline;
+#[path = "l6_board_pma_and_rollback/project_boundary.rs"]
+mod project_boundary;
 #[path = "l6_board_pma_and_rollback/projection_rank_history.rs"]
 mod projection_rank_history;
 #[path = "l6_board_pma_and_rollback/rollback_deadline.rs"]
@@ -70,21 +72,24 @@ fn make_budget() -> CallBudget {
     }
 }
 
-fn owner_ctx(scope: &HistoryScope, principal: PrincipalId) -> SpaceContext {
+fn verified_owner(scope: &HistoryScope, principal: PrincipalId) -> VerifiedHuman {
     let grant = SpaceGrant {
         role: SpaceRole::Owner,
         read_classes: DocClass::all(),
         write_classes: DocClass::all(),
         project_root: None,
     };
-    let verified = VerifiedHuman::attest(
+    VerifiedHuman::attest(
         principal,
         GrantId::from_bytes([8u8; 16]),
         BTreeMap::from([(scope.space_id.clone(), grant)]),
         true,
-    );
+    )
+}
+
+fn owner_ctx(scope: &HistoryScope, principal: PrincipalId) -> SpaceContext {
     SpaceContext::new(
-        EngineAuthContext::for_human(verified),
+        EngineAuthContext::for_human(verified_owner(scope, principal)),
         scope.clone(),
         make_budget(),
     )
@@ -1780,6 +1785,212 @@ async fn run_rollback_agent_run_suite(store: &CanonicalStore) {
         "aborted rollback must leave last_seq untouched"
     );
     check_rollback_destination_authority(store, &scope, &owner).await;
+    check_rollback_hidden_vs_visible_collision_precedence(store, &scope, &owner).await;
+}
+
+async fn check_rollback_hidden_vs_visible_collision_precedence(
+    store: &CanonicalStore,
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+) {
+    let human = owner_ctx(scope, owner.clone());
+    // Cover both NoteId orderings (`alpha_id < beta_id` and `alpha_id > beta_id`)
+    // and both hidden occupant kinds (Space-only Profile note and hidden nested
+    // project `<alpha>.md` folder) on SQLite and PostgreSQL.
+    for (case_idx, (alpha_less, hidden_nested_project)) in
+        [(true, false), (false, false), (true, true), (false, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let base = 210u8 + (case_idx as u8) * 10;
+        let project = sample_folder_id(base);
+        let project_slug = format!("rb-precedence-{case_idx}");
+        store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                folder_id: project.clone(),
+                parent: None,
+                slug: project_slug.clone(),
+                display_name: project_slug.clone(),
+                is_project: true,
+                project_slug: Some(project_slug),
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let (alpha_id, beta_id) = if alpha_less {
+            (sample_note_id(base + 1), sample_note_id(base + 2))
+        } else {
+            (sample_note_id(base + 2), sample_note_id(base + 1))
+        };
+        let alpha_slug = format!("alpha-{case_idx}");
+        let beta_slug = format!("beta-{case_idx}");
+        for (nid, slug) in [(&alpha_id, &alpha_slug), (&beta_id, &beta_slug)] {
+            store
+                .create_note(
+                    human.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNote {
+                            folder_page: false,
+                            note: nid.clone(),
+                            parent: Some(project.clone()),
+                            slug: slug.clone(),
+                            class: DocClass::UserDoc,
+                            carrier: format!("# {slug}\n"),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let run = sample_run_id(base);
+        let run_ctx = agent_run_ctx(&human, run.clone());
+        for (nid, slug) in [(&alpha_id, &alpha_slug), (&beta_id, &beta_slug)] {
+            store
+                .rename_note(
+                    run_ctx.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        RenameNote {
+                            note: nid.clone(),
+                            slug: format!("{slug}-away"),
+                            title: None,
+                            plan: None,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Occupy `alpha` with a resource hidden from a project-pinned caller.
+        if hidden_nested_project {
+            let nested_slug = format!("{alpha_slug}.md");
+            store
+                .create_folder(notarium_canonical::CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    folder_id: sample_folder_id(base + 3),
+                    parent: Some(project.clone()),
+                    slug: nested_slug.clone(),
+                    display_name: nested_slug,
+                    is_project: true,
+                    project_slug: Some(format!("hidden-nested-{case_idx}")),
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+        } else {
+            store
+                .create_note(
+                    human.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        CreateNote {
+                            folder_page: false,
+                            note: sample_note_id(base + 3),
+                            parent: Some(project.clone()),
+                            slug: alpha_slug.clone(),
+                            class: DocClass::Profile,
+                            carrier: "# Hidden Profile\n".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut grants = human.auth().spaces().clone();
+        grants.get_mut(&scope.space_id).unwrap().project_root = Some(project.clone());
+        let pinned = SpaceContext::new(
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([base; 16]),
+                grants,
+                true,
+            )),
+            scope.clone(),
+            make_budget(),
+        )
+        .unwrap();
+
+        // 1. With only the hidden occupant at `alpha`, project-pinned caller
+        //    must fail closed with ResourceNotFound while Space-wide owner
+        //    observes PathConflict on `alpha`.
+        let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        let pinned_hidden = store
+            .rollback_agent_run_by_id(pinned.clone(), next_mutation(scope, owner, run.clone()))
+            .await;
+        assert!(
+            matches!(
+                pinned_hidden,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "case={case_idx} hidden-only rollback must return ResourceNotFound for pinned caller, got {pinned_hidden:?}"
+        );
+        let owner_hidden = store
+            .rollback_agent_run_by_id(human.clone(), next_mutation(scope, owner, run.clone()))
+            .await;
+        assert!(
+            matches!(
+                &owner_hidden,
+                Err(PortError::Domain(DomainError::PathConflict { target }))
+                    if target.component == alpha_slug
+            ),
+            "case={case_idx} Space-wide owner must see PathConflict({alpha_slug}), got {owner_hidden:?}"
+        );
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            before
+        );
+
+        // 2. Once a visible UserDoc occupies `beta`, project-pinned caller MUST
+        //    observe PathConflict(`beta`) rather than ResourceNotFound under
+        //    both NoteId orderings and both hidden occupant kinds.
+        store
+            .create_note(
+                human.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: sample_note_id(base + 4),
+                        parent: Some(project),
+                        slug: beta_slug.clone(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Visible Blocker\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let before_vis = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        let pinned_mixed = store
+            .rollback_agent_run_by_id(pinned, next_mutation(scope, owner, run))
+            .await;
+        assert!(
+            matches!(
+                &pinned_mixed,
+                Err(PortError::Domain(DomainError::PathConflict { target }))
+                    if target.component == beta_slug
+            ),
+            "case={case_idx} (alpha_less={alpha_less}, hidden_nested_project={hidden_nested_project}): visible PathConflict({beta_slug}) must win over hidden occupant, got {pinned_mixed:?}"
+        );
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            before_vis
+        );
+    }
 }
 
 #[tokio::test]
@@ -2257,19 +2468,18 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .expect("reopened self-trashed AgentMemory slot must accept fresh append_memory");
     assert_eq!(recreated.value.outcome, MemoryAppendOutcome::Created);
 
-    // Case 2: Agent creates an AgentMemory note in `project`, moves it into a child folder,
-    // and trashes it within the same run. Rollback must restore the tombstone's parent/slug
-    // back to `project` so `inspect_memory_target` and `append_memory` can reopen the slot.
+    // A fixed slot may be renamed, but it cannot leave its owning folder.
+    let origin_project = match &target {
+        MemoryTarget::Project { folder } => folder.folder_id.clone(),
+        MemoryTarget::User { .. } => unreachable!(),
+    };
     let child_folder = sample_folder_id(237);
     store
         .create_folder(notarium_canonical::CreateFolderSpec {
             scope: scope.clone(),
             active_epoch: LeaseEpoch::new(1).unwrap(),
             folder_id: child_folder.clone(),
-            parent: Some(match &target {
-                MemoryTarget::Project { folder } => folder.folder_id.clone(),
-                MemoryTarget::User { .. } => unreachable!(),
-            }),
+            parent: Some(origin_project.clone()),
             slug: "mem-slot-child".into(),
             display_name: "Memory Slot Child".into(),
             is_project: false,
@@ -2280,40 +2490,55 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .await
         .unwrap();
 
-    let moved_run = sample_run_id(49);
-    let moved_agent = agent_run_ctx(&human, moved_run.clone());
-    let moved_agent_account = AccountContext::new(moved_agent.auth().clone(), make_budget());
-    let moved_snap = store
-        .inspect_memory_target(moved_agent_account, target.clone(), "architecture".into())
+    let renamed_run = sample_run_id(49);
+    let renamed_agent = agent_run_ctx(&human, renamed_run.clone());
+    let renamed_agent_account = AccountContext::new(renamed_agent.auth().clone(), make_budget());
+    let renamed_snap = store
+        .inspect_memory_target(renamed_agent_account, target.clone(), "architecture".into())
         .await
         .unwrap();
-    let moved_note = moved_snap.resolved.note.note_id.clone();
+    let renamed_note = renamed_snap.resolved.note.note_id.clone();
 
     store
         .append_memory(
-            moved_agent.clone(),
+            renamed_agent.clone(),
             next_mutation(
                 scope,
                 owner,
                 AppendMemory {
-                    target: moved_snap.resolved,
-                    text: "Moved temporary note".into(),
-                    summary: Some("Moved".into()),
+                    target: renamed_snap.resolved,
+                    text: "Renamed temporary note".into(),
+                    summary: Some("Renamed".into()),
                     mode: MemoryWriteMode::CreateIfMissing,
                 },
             ),
         )
         .await
         .unwrap();
-    store
+    let forbidden = store
         .move_note(
-            moved_agent.clone(),
+            renamed_agent.clone(),
             next_mutation(
                 scope,
                 owner,
                 notarium_core::ports::MoveNote {
-                    note: moved_note.clone(),
+                    note: renamed_note.clone(),
                     parent: Some(child_folder),
+                    slug: "relocated-memory".into(),
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&forbidden, ValidationReason::InvalidState);
+    store
+        .move_note(
+            renamed_agent.clone(),
+            next_mutation(
+                scope,
+                owner,
+                notarium_core::ports::MoveNote {
+                    note: renamed_note.clone(),
+                    parent: Some(origin_project.clone()),
                     slug: "relocated-memory".into(),
                 },
             ),
@@ -2322,12 +2547,12 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .unwrap();
     store
         .delete_note(
-            moved_agent,
+            renamed_agent,
             next_mutation(
                 scope,
                 owner,
                 DeleteNote {
-                    note: moved_note.clone(),
+                    note: renamed_note.clone(),
                     disposition: DeleteDisposition::Trash,
                 },
             ),
@@ -2335,20 +2560,15 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .await
         .unwrap();
 
-    // Write-locking the origin project must reject rolling back the moved AgentMemory note
-    // before mutating state; unlocking lets rollback restore both parent and original slug.
-    let origin_project = match &target {
-        MemoryTarget::Project { folder } => folder.folder_id.clone(),
-        MemoryTarget::User { .. } => unreachable!(),
-    };
-    let moved_rb_cmd = next_mutation(scope, owner, moved_run);
+    // Locking the project blocks undo. On unlock, restore the original slug.
+    let renamed_rb_cmd = next_mutation(scope, owner, renamed_run);
     store
         .set_folder_write_lock(human.clone(), origin_project.clone(), true)
         .await
         .unwrap();
     assert!(matches!(
         store
-            .rollback_agent_run_by_id(human.clone(), moved_rb_cmd.clone())
+            .rollback_agent_run_by_id(human.clone(), renamed_rb_cmd.clone())
             .await,
         Err(PortError::Domain(DomainError::SpaceReadOnly))
     ));
@@ -2357,37 +2577,37 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .await
         .unwrap();
 
-    let moved_rolled = store
-        .rollback_agent_run_by_id(human.clone(), moved_rb_cmd.clone())
+    let renamed_rolled = store
+        .rollback_agent_run_by_id(human.clone(), renamed_rb_cmd.clone())
         .await
         .unwrap();
-    assert_eq!(moved_rolled.value.trashed.len(), 1);
-    assert_eq!(moved_rolled.value.trashed[0].note, moved_note);
-    let moved_replayed = store
-        .rollback_agent_run_by_id(human.clone(), moved_rb_cmd)
+    assert_eq!(renamed_rolled.value.trashed.len(), 1);
+    assert_eq!(renamed_rolled.value.trashed[0].note, renamed_note);
+    let renamed_replayed = store
+        .rollback_agent_run_by_id(human.clone(), renamed_rb_cmd)
         .await
-        .expect("immediate replay of moved AgentMemory rollback must succeed");
-    assert!(!moved_rolled.replayed);
-    assert!(moved_replayed.replayed);
-    assert_eq!(moved_replayed.receipt, moved_rolled.receipt);
+        .expect("immediate replay of renamed AgentMemory rollback must succeed");
+    assert!(!renamed_rolled.replayed);
+    assert!(renamed_replayed.replayed);
+    assert_eq!(renamed_replayed.receipt, renamed_rolled.receipt);
 
-    let reopened_moved = store
+    let reopened_renamed = store
         .inspect_memory_target(
             AccountContext::new(human.auth().clone(), make_budget()),
             target.clone(),
             "architecture".into(),
         )
         .await
-        .expect("moved + self-trashed AgentMemory slot must reopen at its project root");
-    assert!(reopened_moved.revision.is_none());
-    let recreated_moved = store
+        .expect("renamed + self-trashed AgentMemory slot must reopen at its project root");
+    assert!(reopened_renamed.revision.is_none());
+    let recreated_renamed = store
         .append_memory(
             human,
             next_mutation(
                 scope,
                 owner,
                 AppendMemory {
-                    target: reopened_moved.resolved,
+                    target: reopened_renamed.resolved,
                     text: "Recreated at project root".into(),
                     summary: Some("Recreated".into()),
                     mode: MemoryWriteMode::CreateIfMissing,
@@ -2395,16 +2615,19 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
             ),
         )
         .await
-        .expect("reopened moved AgentMemory slot must accept fresh append_memory");
-    assert_eq!(recreated_moved.value.outcome, MemoryAppendOutcome::Created);
+        .expect("reopened renamed AgentMemory slot must accept fresh append_memory");
+    assert_eq!(
+        recreated_renamed.value.outcome,
+        MemoryAppendOutcome::Created
+    );
     let recreated_meta = store
         .get_note(
             owner_ctx(scope, owner.clone()),
             GetNote {
-                note: moved_note,
+                note: renamed_note,
                 revision: None,
                 causal: CausalBasis::Exact(
-                    ReceiptSet::new([recreated_moved.receipt.clone()]).unwrap(),
+                    ReceiptSet::new([recreated_renamed.receipt.clone()]).unwrap(),
                 ),
             },
         )
@@ -2588,6 +2811,8 @@ async fn check_zero_note_run_rollback_isolation(
         .await
         .expect("space-wide owner rolls back zero-note run");
     assert!(committed.value.restored.is_empty() && committed.value.trashed.is_empty());
+    project_boundary::assert_folder_boundary(store, scope, before, committed.receipt.seq(), false)
+        .await;
     assert!(matches!(
         store.rollback_agent_run_by_id(pinned, cmd.clone()).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -2985,6 +3210,7 @@ async fn run_note_only_rollback_suite(
     check_rollback_with_dirty_room(store, &scope, &owner).await;
     check_self_trashed_agent_memory_rollback_reopens_slot(store, &scope, &owner).await;
     check_zero_note_run_rollback_isolation(store, &scope, &owner).await;
+    project_boundary::check_cover_rollback(store, &scope, &owner).await;
     let got = store
         .get_note(
             human_ctx.clone(),

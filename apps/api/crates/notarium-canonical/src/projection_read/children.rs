@@ -18,7 +18,7 @@ macro_rules! candidate_probe {
 const SQLITE_HISTORICAL_CHILDREN: &str = candidate_probe!(
     "SELECT value FROM json_each($3)",
     "INDEXED BY idx_folder_heads_parent_lifecycle",
-    "INDEXED BY idx_folder_aliases_lookup"
+    "INDEXED BY idx_folder_aliases_parent_seq"
 );
 const PG_HISTORICAL_CHILDREN: &str = candidate_probe!(
     "SELECT jsonb_array_elements_text(CAST($3 AS JSONB))",
@@ -71,28 +71,38 @@ const HEADS_PG: &str = concat!(
     "ORDER BY folder_id LIMIT 200"
 );
 
-// Alias keys are append-only. Use the primary key order, including its
-// tiebreakers, so many moves sharing a slug never force a repeated sort.
-const ALIASES: &str = "SELECT old_slug_fold,created_seq,target_folder_id FROM folder_aliases
-    WHERE space_id=$1 AND old_parent_folder_id=$3 AND created_seq > $2
-      AND (old_slug_fold,created_seq,target_folder_id) > ($4,$5,$6)
-    ORDER BY old_slug_fold,created_seq,target_folder_id LIMIT 200";
+// Alias keys are append-only. Paginate with a single row-value seek on
+// idx_folder_aliases_parent_seq starting at (cut + 1, "", "") so SQLite and
+// PostgreSQL seek directly to the continuation key without re-scanning <= cut.
+const ALIASES_SQLITE: &str = "SELECT created_seq,target_folder_id,old_slug_fold FROM folder_aliases
+    INDEXED BY idx_folder_aliases_parent_seq
+    WHERE space_id=$1 AND old_parent_folder_id=$2
+      AND (created_seq,target_folder_id,old_slug_fold) > ($3,$4,$5)
+    ORDER BY created_seq,target_folder_id,old_slug_fold LIMIT 200";
+const ALIASES_PG: &str = "SELECT created_seq,target_folder_id COLLATE \"C\" AS target_folder_id,
+    old_slug_fold COLLATE \"C\" AS old_slug_fold FROM folder_aliases
+    WHERE space_id=$1 AND old_parent_folder_id=$2
+      AND (created_seq,target_folder_id COLLATE \"C\",old_slug_fold COLLATE \"C\") > ($3,$4,$5)
+    ORDER BY created_seq,target_folder_id COLLATE \"C\",old_slug_fold COLLATE \"C\" LIMIT 200";
 
 enum ChildCursor {
     Heads(String),
-    Aliases(String, i64, String),
+    Aliases(i64, String, String),
 }
 
 impl CanonicalStore {
     /// A move atomically records the old parent as an alias. Resolve every
     /// candidate against its immutable revision to select the active children
     /// at the cut, including folders that subsequently moved away and back.
+    /// For project-confined traversal pass the Space root to stop at nested
+    /// projects and the Space ability directory before expanding children.
     pub async fn read_projection_folder_children_at_cut(
         &self,
         ctx: &MaintenanceContext,
         scope: &HistoryScope,
         cutoff: SpaceSeq,
         parents: &[FolderId],
+        confined_space_root: Option<&FolderId>,
     ) -> Result<Vec<FolderId>, PortError> {
         if parents.len() > PAGE {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -100,6 +110,7 @@ impl CanonicalStore {
         let deadline = CommandDeadline::start(&ctx.budget, "read_projection_folder_children");
         let candidate_parents = parents.to_vec();
         let scope_for_keys = scope.clone();
+        let root = confined_space_root.cloned();
         let small = self
             .with_projection_read(ctx, |tx| {
                 Box::pin(async move {
@@ -125,8 +136,15 @@ impl CanonicalStore {
                     }
                     let keys = keys.into_iter().map(|(id,)| id).collect();
                     Ok(Some(
-                        exact_children(tx, &scope_for_keys, cutoff, keys, &candidate_parents)
-                            .await?,
+                        exact_children(
+                            tx,
+                            &scope_for_keys,
+                            cutoff,
+                            keys,
+                            &candidate_parents,
+                            root.as_ref(),
+                        )
+                        .await?,
                     ))
                 })
             })
@@ -143,6 +161,7 @@ impl CanonicalStore {
                 ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
                 let parent = parent.clone();
                 let scope = scope.clone();
+                let root = confined_space_root.cloned();
                 let (rows, next) = self
                     .with_projection_read(&ctx, |tx| {
                         Box::pin(async move {
@@ -155,6 +174,7 @@ impl CanonicalStore {
                                 cutoff,
                                 keys,
                                 std::slice::from_ref(&parent),
+                                root.as_ref(),
                             )
                             .await?;
                             Ok((rows, next))
@@ -196,31 +216,35 @@ async fn candidate_page(
                 after
             )?;
             let next = if keys.len() == PAGE {
-                ChildCursor::Heads(keys[PAGE - 1].0.clone())
+                Some(ChildCursor::Heads(keys[PAGE - 1].0.clone()))
             } else {
-                ChildCursor::Aliases(String::new(), 0, String::new())
+                cut.checked_add(1)
+                    .map(|first| ChildCursor::Aliases(first, String::new(), String::new()))
             };
-            Ok((keys.into_iter().map(|(id,)| id).collect(), Some(next)))
+            Ok((keys.into_iter().map(|(id,)| id).collect(), next))
         }
-        ChildCursor::Aliases(slug, at, id) => {
+        ChildCursor::Aliases(at, id, slug) => {
+            let sql = match tx {
+                BackendConn::Sqlite(_) => ALIASES_SQLITE,
+                BackendConn::Postgres(_) => ALIASES_PG,
+            };
             let keys = read_rows!(
                 tx,
                 fetch_all,
                 "historical_child_aliases",
-                (String, i64, String),
-                ALIASES,
+                (i64, String, String),
+                sql,
                 space,
-                cut,
                 parent.as_str(),
-                slug,
                 at,
-                id
+                id,
+                slug
             )?;
             let next = (keys.len() == PAGE).then(|| {
-                let (slug, at, id) = keys[PAGE - 1].clone();
-                ChildCursor::Aliases(slug, at, id)
+                let (at, id, slug) = keys[PAGE - 1].clone();
+                ChildCursor::Aliases(at, id, slug)
             });
-            Ok((keys.into_iter().map(|(_, _, id)| id).collect(), next))
+            Ok((keys.into_iter().map(|(_, id, _)| id).collect(), next))
         }
     }
 }
@@ -231,6 +255,7 @@ async fn exact_children(
     cutoff: SpaceSeq,
     keys: Vec<String>,
     parents: &[FolderId],
+    confined_space_root: Option<&FolderId>,
 ) -> Result<Vec<FolderId>, PortError> {
     let ids = keys
         .into_iter()
@@ -242,6 +267,11 @@ async fn exact_children(
         .map(|row| row.metadata)
         .filter(|row| {
             row.lifecycle == Lifecycle::Active
+                && confined_space_root.is_none_or(|root| {
+                    !(row.is_project
+                        || (row.parent_folder_id.as_ref() == Some(root)
+                            && row.slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG))
+                })
                 && row
                     .parent_folder_id
                     .as_ref()
@@ -288,18 +318,25 @@ fn historical_children_seek_the_requested_parents_among_unrelated_folders() {
         "a leaf lookup must not visit unrelated folder heads"
     );
 
-    for (sql, parent) in [(HEADS_SQLITE, "unrelated"), (ALIASES, "old")] {
+    for (sql, parent) in [(HEADS_SQLITE, "unrelated"), (ALIASES_SQLITE, "old")] {
         let mut page = db.prepare(sql).unwrap();
-        for (name, value) in [("$1", "s"), ("$3", parent), ("$4", "f8000")] {
-            page.raw_bind_parameter(page.parameter_index(name).unwrap().unwrap(), value)
-                .unwrap();
-        }
-        page.raw_bind_parameter(page.parameter_index("$2").unwrap().unwrap(), 10)
+        page.raw_bind_parameter(page.parameter_index("$1").unwrap().unwrap(), "s")
             .unwrap();
-        if sql == ALIASES {
-            page.raw_bind_parameter(page.parameter_index("$5").unwrap().unwrap(), 20)
+        if sql == ALIASES_SQLITE {
+            page.raw_bind_parameter(page.parameter_index("$2").unwrap().unwrap(), parent)
                 .unwrap();
-            page.raw_bind_parameter(page.parameter_index("$6").unwrap().unwrap(), "f8000")
+            page.raw_bind_parameter(page.parameter_index("$3").unwrap().unwrap(), 20)
+                .unwrap();
+            page.raw_bind_parameter(page.parameter_index("$4").unwrap().unwrap(), "f8000")
+                .unwrap();
+            page.raw_bind_parameter(page.parameter_index("$5").unwrap().unwrap(), "f8000")
+                .unwrap();
+        } else {
+            page.raw_bind_parameter(page.parameter_index("$2").unwrap().unwrap(), 10)
+                .unwrap();
+            page.raw_bind_parameter(page.parameter_index("$3").unwrap().unwrap(), parent)
+                .unwrap();
+            page.raw_bind_parameter(page.parameter_index("$4").unwrap().unwrap(), "f8000")
                 .unwrap();
         }
         let mut rows = page.raw_query();

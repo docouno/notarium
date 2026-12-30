@@ -101,6 +101,7 @@ impl ControlService {
                             false,
                             false,
                             true,
+                            None,
                         )
                         .await?;
                     // Minted bearers resolve against live `DocClass::all()` grants
@@ -215,6 +216,7 @@ impl ControlService {
                             metadata: metadata(row, self.config.max_auth_spaces)?,
                             token: token.secret,
                         },
+                        replayed: false,
                     })
                 },
                 CommitEffect::NotCommitted,
@@ -309,10 +311,19 @@ impl ControlService {
         command.require(ctx.auth().principal(), &request.input.account)?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,to_flush,enqueued,replayed)=budget.run(async {
             let (_,current)=self.manager(tx.inner_mut(),ctx.auth(),&request.input.account).await?;
             if ctx.auth().is_space_narrowed() {return Err(access_denied());}
-            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            let selector = RevocationSelector::Grant(grant("pat", request.input.token.as_str()));
+            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {
+                let mut to_flush = super::outbox::pending(tx.inner_mut(), selector).await?;
+                for event in &saved.events {
+                    if !to_flush.contains(event) {
+                        to_flush.push(event.clone());
+                    }
+                }
+                return Ok((revision,to_flush,Vec::new(),true));
+            }
             expect_revision(&current,command.identity.expected)?;
             let pat = match pat(tx.inner_mut(), request.input.token.as_str()).await {
                 Ok(pat) => pat,
@@ -323,28 +334,33 @@ impl ControlService {
             };
             if pat.user_id!=current.user_id {return Err(DomainError::ResourceNotFound.into());}
             let now=self.clock.now_ms()?;
-            let mut events=super::outbox::pending(tx.inner_mut(),RevocationSelector::Grant(grant("pat",&pat.token_id))).await?;
+            let mut to_flush=super::outbox::pending(tx.inner_mut(),selector.clone()).await?;
             let mut enqueued=Vec::new();
             let revision=if pat.revoked_at.is_none() {
                 execute!(tx.inner_mut(),"UPDATE pats SET revoked_at=$1 WHERE token_id=$2","UPDATE v1_control.pats SET revoked_at=$1 WHERE token_id=$2";now,&pat.token_id)?;
                 let revision=next(current.revision)?;
                 execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&current.user_id)?;
-                let event = super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Grant(grant("pat",&pat.token_id)),RevocationReason::CredentialRemoved,revision,now).await?;
+                let event = super::outbox::enqueue_at(tx.inner_mut(),command.revocation_event_id(0),selector,RevocationReason::CredentialRemoved,revision,now).await?;
                 enqueued.push(event.clone());
-                events.push(event);
+                to_flush.push(event);
                 revision
             } else {current.revision};
             let revision=ControlRevision::new(revision as u64)?;
-            let saved=SavedResult{value:(),events};
+            let saved=SavedResult{value:(),events:enqueued.clone()};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,to_flush,enqueued,false))
         },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, &enqueued).await?;
-        self.flush_pending_events(&budget, &saved.events, &enqueued)
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
+        self.flush_pending_events(&budget, &to_flush, &enqueued)
             .await?;
         Ok(ControlCommit {
             value: (),
             revision,
+            replayed,
         })
     }
 }

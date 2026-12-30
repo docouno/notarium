@@ -203,7 +203,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     // while disconnected (using a monotonic authority version bump for `owner`),
     // so reconnect catch-up via `poll_pg_events` must deliver it BEFORE
     // re-enabling admissions.
-    let missed_event_id = "rev_missed_during_disconnect_01";
+    let missed_event_id = notarium_core::ids::RequestId::from_bytes([0xab; 16]).to_string();
     let selector_json = serde_json::json!({
         "version": 1,
         "selector": principal_selector,
@@ -517,6 +517,305 @@ async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_
         "listener exit on pool close must leave registry fail-closed"
     );
 
+    drop(control);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_even_when_seen() {
+    use notarium_control::REVOCATION_PG_CHANNEL;
+
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(true, "pg_revocation_listener_reject_legacy").await;
+    let control = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let boot = control
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "legacy_reject_owner".into(),
+                email: Some("legacyreject@example.test".into()),
+                display_name: "Legacy Reject Owner".into(),
+                password: Some(SecretString::new("legacy-reject-password".into())),
+            },
+        )
+        .await
+        .unwrap();
+    let principal_selector = RevocationSelector::Principal(boot.account.id.clone());
+    let pool = connect_listener_pool("auth_pg_revocation_listener_reject_legacy").await;
+
+    // 1. Live NOTIFY with legacy 12-char, legacy 16-hex event_id, authority_version = 0
+    //    (with a valid v1 RequestId), missing/wrong schema version, or legacy selector ID
+    //    must fail closed and increment listener_failures.
+    let valid_v1_event_id = RequestId::from_bytes([0x01; 16]).to_string();
+    let legacy_cred_selector =
+        serde_json::json!({ "kind": "credential", "target": "abcdefghijkl" });
+    for (label, payload) in [
+        (
+            "legacy 12-char NOTIFY",
+            serde_json::json!({
+                "version": 1,
+                "event_id": "abcdefghijkl",
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "legacy 16-hex NOTIFY",
+            serde_json::json!({
+                "version": 1,
+                "event_id": "0123456789abcdef",
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "authority_version=0 NOTIFY with valid v1 event_id",
+            serde_json::json!({
+                "version": 1,
+                "event_id": &valid_v1_event_id,
+                "selector": &principal_selector,
+                "authority_version": 0u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "unsupported schema version=2 NOTIFY",
+            serde_json::json!({
+                "version": 2,
+                "event_id": &valid_v1_event_id,
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "missing schema version NOTIFY",
+            serde_json::json!({
+                "event_id": &valid_v1_event_id,
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "legacy CredentialId selector NOTIFY",
+            serde_json::json!({
+                "version": 1,
+                "event_id": &valid_v1_event_id,
+                "selector": &legacy_cred_selector,
+                "authority_version": 1u64,
+                "reason": "credential_removed",
+            }),
+        ),
+    ] {
+        let secondary = CancellationRegistry::new();
+        let shutdown = Cancellation::default();
+        let handle = spawn_pg_revocation_listener_with_fallback(
+            pool.clone(),
+            secondary.clone(),
+            shutdown.clone(),
+            Duration::from_secs(3600),
+        );
+        wait_for(
+            Duration::from_secs(5),
+            || async { !secondary.is_authority_lost() },
+            &format!("{label} initial health"),
+        )
+        .await;
+        let payload = payload.to_string();
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(REVOCATION_PG_CHANNEL)
+            .bind(&payload)
+            .execute(&pool)
+            .await
+            .unwrap();
+        wait_for(
+            Duration::from_secs(5),
+            || async { secondary.listener_failures() >= 1 },
+            &format!("{label} must record listener failure"),
+        )
+        .await;
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // 1b. Positive control: valid v1 CredentialId with `credential_removed`
+    //     must be accepted and cancel a registered listener without incrementing
+    //     `listener_failures`, while deserializing a legacy CredentialId selector
+    //     fails closed at the type boundary.
+    {
+        assert!(serde_json::from_value::<RevocationSelector>(legacy_cred_selector).is_err());
+        let valid_cred_selector = RevocationSelector::Credential(
+            notarium_core::ids::CredentialId::from_bytes([0x42; 16]),
+        );
+        let secondary = CancellationRegistry::new();
+        let shutdown = Cancellation::default();
+        let handle = spawn_pg_revocation_listener_with_fallback(
+            pool.clone(),
+            secondary.clone(),
+            shutdown.clone(),
+            Duration::from_secs(3600),
+        );
+        wait_for(
+            Duration::from_secs(5),
+            || async { !secondary.is_authority_lost() },
+            "v1 CredentialId positive control initial health",
+        )
+        .await;
+        // Register AFTER the listener enters the healthy state so initial
+        // startup authority-lost signalling cannot pre-cancel the lease.
+        let cred_cancel = Cancellation::default();
+        let _cred_lease = secondary
+            .register_sync(
+                &maintenance_ctx(90),
+                vec![VersionedSelector {
+                    selector: valid_cred_selector.clone(),
+                    observed_version: 0,
+                }],
+                cred_cancel.clone(),
+            )
+            .unwrap();
+        assert!(
+            !cred_cancel.is_cancelled(),
+            "lease must stay active before credential_removed NOTIFY is sent"
+        );
+        let payload = serde_json::json!({
+            "version": 1,
+            "event_id": RequestId::from_bytes([0x43; 16]).to_string(),
+            "selector": &valid_cred_selector,
+            "authority_version": 1u64,
+            "reason": "credential_removed",
+        })
+        .to_string();
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(REVOCATION_PG_CHANNEL)
+            .bind(&payload)
+            .execute(&pool)
+            .await
+            .unwrap();
+        wait_for(
+            Duration::from_secs(5),
+            || async { cred_cancel.is_cancelled() },
+            "valid v1 CredentialId credential_removed NOTIFY must cancel lease",
+        )
+        .await;
+        assert_eq!(
+            secondary.listener_failures(),
+            0,
+            "valid v1 CredentialId credential_removed NOTIFY must not increment listener_failures"
+        );
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // 2. poll_pg_events must reject legacy event_id rows and MUST validate BEFORE
+    //    checking `seen_events.contains(&event_id)` (mutating an already-seen row's
+    //    authority_version to 0 inside the overlap window must still fail closed).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let selector_json = serde_json::json!({
+        "version": 1,
+        "selector": principal_selector,
+    })
+    .to_string();
+    let seen_v1_id = RequestId::from_bytes([0x44; 16]).to_string();
+    sqlx::query(
+        "INSERT INTO v1_control.revocation_events
+         (event_id, selector, reason, authority_version, committed_at, delivered_at, attempts)
+         VALUES ($1, $2, 'permission_changed', 2, $3, NULL, 0)",
+    )
+    .bind(&seen_v1_id)
+    .bind(&selector_json)
+    .bind(now_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let secondary = CancellationRegistry::new();
+    let shutdown = Cancellation::default();
+    // Fast 100ms fallback poll so poll_pg_events re-scans the overlap window promptly.
+    let handle = spawn_pg_revocation_listener_with_fallback(
+        pool.clone(),
+        secondary.clone(),
+        shutdown.clone(),
+        Duration::from_millis(100),
+    );
+    wait_for(
+        Duration::from_secs(5),
+        || async { !secondary.is_authority_lost() },
+        "poll_pg_events initial catch-up with valid v1 event",
+    )
+    .await;
+    assert_eq!(secondary.listener_failures(), 0);
+
+    // Corrupt the ALREADY-SEEN event_id row to authority_version = 0 while it stays
+    // inside PG_FALLBACK_OVERLAP_MS; poll_pg_events must validate BEFORE seen_events dedup!
+    sqlx::query(
+        "UPDATE v1_control.revocation_events SET authority_version = 0 WHERE event_id = $1",
+    )
+    .bind(&seen_v1_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    wait_for(
+        Duration::from_secs(5),
+        || async { secondary.listener_failures() >= 1 && secondary.is_authority_lost() },
+        "mutated already-seen row with authority_version=0 must fail closed in poll_pg_events",
+    )
+    .await;
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Also verify a legacy 12-char event_id row fails closed in poll_pg_events.
+    sqlx::query("DELETE FROM v1_control.revocation_events")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.revocation_events
+         (event_id, selector, reason, authority_version, committed_at, delivered_at, attempts)
+         VALUES ('abcdefghijkl', $1, 'permission_changed', 3, $2, NULL, 0)",
+    )
+    .bind(&selector_json)
+    .bind(now_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let secondary2 = CancellationRegistry::new();
+    let shutdown2 = Cancellation::default();
+    let handle2 = spawn_pg_revocation_listener_with_fallback(
+        pool.clone(),
+        secondary2.clone(),
+        shutdown2.clone(),
+        Duration::from_millis(100),
+    );
+    wait_for(
+        Duration::from_secs(5),
+        || async { secondary2.listener_failures() >= 1 && secondary2.is_authority_lost() },
+        "legacy 12-char event_id row must fail closed in poll_pg_events",
+    )
+    .await;
+    shutdown2.cancel();
+    tokio::time::timeout(Duration::from_secs(5), handle2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    pool.close().await;
     drop(control);
     fixture.close().await;
 }

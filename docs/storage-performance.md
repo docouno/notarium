@@ -101,6 +101,42 @@ Track eight-worker p99 alongside single-worker p95. These series cover a
 4 KiB note and local database access; HTTP, rendering and the 50,000-note
 import enter the system budgets in their respective integration tests.
 
+### Folder moves
+
+The [storage suite](storage.md#reproduce-the-storage-measurements) reports
+three `folder_move_profiles` per database. Each uses a fresh tree with 1,000
+folders and 99,000 notes below the moving folder and 1,000 alternating moves.
+The smoke profile uses 100 folders, 900 notes and 50 moves.
+
+| Topology | Moved folder | Destination and authority |
+| --- | --- | --- |
+| `plain` | Ordinary tree without projects | Two sibling folders. All write classes, no `AbilityWrite`. |
+| `branch_with_project` | Ordinary folder containing a project | Projects `A` and `A/B` under a root project. All write classes and `AbilityWrite`. |
+| `nested_project` | The same branch promoted with `mark_project` after seeding | Same destinations and authority as `branch_with_project`. |
+
+The report separates end-to-end move latency from the elapsed time of the
+subtree checks. `folder_checks` measures a single query for locks, project
+boundaries and height on every move. `separate_depth_queries` must stay zero
+even when the destination is deeper. The `note_class_checks` probe runs on
+every plain move and zero times on the two fully authorized profiles.
+A separate preflight grants `AbilityWrite` and
+limits writes to `UserDoc`. Both this preflight and the plain move must probe
+the partial index of active and trashed notes outside `UserDoc`. The index
+is empty on this fixture. A missing timing distribution means that guard
+never ran on a verified move.
+
+Row triggers count all inserts, updates and deletes on note heads, folder
+heads and revisions except for the moved folder itself. The promotion and
+each move must yield zero such writes. Outside the timer, the suite checks
+two original note revisions under their current grants. One follows the
+nearest project and the other stays with the inner project. A no-op head
+update must register one write. A subsequent text edit must register two
+more writes, one head and one revision.
+
+This storage fixture bulk-loads the other heads to exercise the writer.
+Use the [projection workload](projections.md) for a complete command journal,
+derived paths and search indexing.
+
 ## Repeatable comparison
 
 Characterize the host independently of application latency. After `make setup`,

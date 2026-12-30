@@ -63,10 +63,20 @@ impl OAuthService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,to_flush,enqueued,replayed)=budget.run(async {
             let (_,user)=self.control.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             if ctx.auth().is_space_narrowed() {return Err(access_denied());}
-            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            OAuthGrantId::parse(request.input.as_str())?;
+            let selector=RevocationSelector::OAuthGrant(request.input.clone());
+            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {
+                let mut to_flush = outbox::pending(tx.inner_mut(), selector).await?;
+                for event in &saved.events {
+                    if !to_flush.contains(event) {
+                        to_flush.push(event.clone());
+                    }
+                }
+                return Ok((revision,to_flush,Vec::new(),true));
+            }
             expect_revision(&user,command.identity.expected)?;
             let grant = rows!(
                 tx.inner_mut(),
@@ -78,8 +88,7 @@ impl OAuthService {
                 &user.user_id
             )?
             .ok_or(DomainError::ResourceNotFound)?;
-            let selector=RevocationSelector::OAuthGrant(request.input);
-            let mut events=outbox::pending(tx.inner_mut(),selector.clone()).await?;
+            let mut to_flush=outbox::pending(tx.inner_mut(),selector.clone()).await?;
             let mut enqueued=Vec::new();
             let now=self.control.clock.now_ms()?;
             let revision=if grant.revoked_at.is_none() {
@@ -88,25 +97,30 @@ impl OAuthService {
                 execute!(tx.inner_mut(),"UPDATE oauth_refresh_families SET revoked_at=$1,reason_code='grant_revoked' WHERE grant_id=$2 AND revoked_at IS NULL","UPDATE v1_control.oauth_refresh_families SET revoked_at=$1,reason_code='grant_revoked' WHERE grant_id=$2 AND revoked_at IS NULL";now,&grant.grant_id)?;
                 let revision=next(user.revision)?;
                 execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&user.user_id)?;
-                let event = outbox::enqueue(tx.inner_mut(),selector,RevocationReason::CredentialRemoved,grant_revision,now).await?;
+                let event = outbox::enqueue_at(tx.inner_mut(),command.revocation_event_id(0),selector,RevocationReason::CredentialRemoved,grant_revision,now).await?;
                 enqueued.push(event.clone());
-                events.push(event);
+                to_flush.push(event);
                 revision
             } else {user.revision};
             let revision=ControlRevision::new(revision as u64)?;
-            let saved=SavedResult {value:(),events};
+            let saved=SavedResult {value:(),events:enqueued.clone()};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,to_flush,enqueued,false))
         },CommitEffect::NotCommitted).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.control
+                .commit_revocations(tx, &budget, &enqueued)
+                .await?;
+        }
         self.control
-            .commit_revocations(tx, &budget, &enqueued)
-            .await?;
-        self.control
-            .flush_pending_events(&budget, &saved.events, &enqueued)
+            .flush_pending_events(&budget, &to_flush, &enqueued)
             .await?;
         Ok(ControlCommit {
             revision,
             value: (),
+            replayed,
         })
     }
 }

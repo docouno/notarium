@@ -785,14 +785,15 @@ async fn project_swap(manual_edit: bool) {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder,
-                        name: name.into(),
+                        project_slug: Some(name.into()),
                         display_name: None,
                     },
                 },
             )
             .await
             .unwrap()
-            .receipt
+            .receipt()
+            .unwrap()
             .seq()
     };
     rename(a.clone(), "temporary", 72).await;
@@ -929,14 +930,17 @@ async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project,
-                        name: "Project".into(),
+                        project_slug: Some("Project".into()),
                         display_name: None,
                     },
                 },
             )
             .await
             .unwrap();
-        let blocked = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+        let blocked = ready(&mut status, |state| {
+            state.cursor >= renamed.receipt().unwrap().seq()
+        })
+        .await;
         assert!(
             blocked
                 .conflicts
@@ -983,14 +987,15 @@ async fn project_case_rename_uses_the_current_skill_path_after_an_older_edit_is_
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project.clone(),
-                        name: name.into(),
+                        project_slug: Some(name.into()),
                         display_name: None,
                     },
                 },
             )
             .await
             .unwrap()
-            .receipt
+            .receipt()
+            .unwrap()
             .seq()
     };
     let alpha = fixture.root.join("alpha/.abilities/audit.md");
@@ -1214,14 +1219,17 @@ async fn reversing_a_project_rename_retries_a_child_after_blocked_withdrawal() {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project.clone(),
-                        name: name.into(),
+                        project_slug: Some(name.into()),
                         display_name: None,
                     },
                 },
             )
             .await
             .unwrap();
-        let observed = ready(&mut status, |state| state.cursor >= renamed.receipt.seq()).await;
+        let observed = ready(&mut status, |state| {
+            state.cursor >= renamed.receipt().unwrap().seq()
+        })
+        .await;
         if name == "filed" {
             assert_eq!(disk_id(&filed).as_ref(), Some(&note));
             let blocked = observed.conflicts.iter().any(|issue| {
@@ -1657,5 +1665,401 @@ async fn polling_read_only_reserved_directory_does_not_churn_journal_and_recover
     recovered.expect("reserved materials must publish after chmod 0700");
     assert_eq!(fs::read_to_string(&schema).unwrap(), schema_yaml(&fields));
     assert_eq!(fs::read_to_string(&skill).unwrap(), SKILL);
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+pub(super) fn replace_body_plan(old: &str, new: &str) -> notarium_core::patch::CarrierPatchPlan {
+    let body_range = notarium_syntax::carrier::Carrier::scan(old).unwrap().body;
+    let new_body = &new[notarium_syntax::carrier::Carrier::scan(new)
+        .unwrap()
+        .body
+        .start()..];
+    notarium_syntax::patch::plan(
+        old,
+        body_range,
+        vec![(
+            notarium_core::patch::CarrierEditOrigin::Body,
+            body_range,
+            new_body.to_owned(),
+        )],
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_project_abilities_coexist_with_space_abilities_and_track_drift() {
+    use notarium_core::ports::MarkProject;
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let root_folder = fixture
+        .store
+        .resolve_folder_path(
+            human_context(&fixture.scope, true),
+            Some(space.root_folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .mark_project(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 120),
+                preconditions: Preconditions {
+                    revision: Some(root_folder.revision),
+                    ..Preconditions::default()
+                },
+                input: MarkProject {
+                    folder: space.root_folder_id.clone(),
+                    project_slug: "home".into(),
+                    display_name: Some("Home".into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let space_body = format!("{SKILL}Space scope.\n");
+    let root_project_body = format!("{SKILL}Root project scope.\n");
+    let space_skill = create_audit_skill(&fixture, None, 121, &space_body).await;
+    let root_project_skill = NoteId::from_bytes([122; 16]);
+    fixture
+        .store
+        .create_note_at(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 122),
+                preconditions: Preconditions::default(),
+                input: CreateNoteAt {
+                    note: root_project_skill.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".project-abilities".into(),
+                    },
+                    slug: "audit".into(),
+                    class: DocClass::Skill,
+                    carrier: root_project_body.clone(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let space_path = fixture.root.join(".abilities/audit.md");
+    let root_project_path = fixture.root.join(".project-abilities/audit.md");
+    let worker = start_with_skills(
+        &fixture,
+        vec![space_skill.clone(), root_project_skill.clone()],
+    )
+    .await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        space_path.is_file() && root_project_path.is_file()
+    })
+    .await;
+    assert_eq!(fs::read_to_string(&space_path).unwrap(), space_body);
+    assert_eq!(
+        fs::read_to_string(&root_project_path).unwrap(),
+        root_project_body
+    );
+
+    // Manual edit in `.project-abilities/` must wake the watcher, raise a
+    // reserved conflict only on that file, and leave `.abilities/` untouched.
+    fs::write(&root_project_path, "manual root project edit").unwrap();
+    let drifted = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == ".project-abilities/audit.md"
+                    && issue.reason == ConflictReason::ReservedMaterial
+            })
+        }),
+    )
+    .await
+    .expect("watcher must detect manual edit in .project-abilities");
+    assert!(
+        drifted
+            .conflicts
+            .iter()
+            .all(|issue| issue.path != ".abilities/audit.md"),
+        "{drifted:?}"
+    );
+    assert_eq!(fs::read_to_string(&space_path).unwrap(), space_body);
+
+    // Commit a newer canonical revision while the manual edit blocks the path;
+    // the manual edit must stay intact until the user moves it aside.
+    let updated_root_project_body = format!("{SKILL}Root project scope v2.\n");
+    let updated = fixture
+        .store
+        .edit_note(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 123),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::EditNote {
+                    note: root_project_skill.clone(),
+                    plan: replace_body_plan(&root_project_body, &updated_root_project_body),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    ready(&mut status, |state| state.cursor >= updated.receipt.seq()).await;
+    assert_eq!(
+        fs::read_to_string(&root_project_path).unwrap(),
+        "manual root project edit"
+    );
+
+    // Moving the manual edit aside frees the path for the newer authorized revision.
+    let saved = fixture.root.parent().unwrap().join("saved-root-ability.md");
+    fs::rename(&root_project_path, &saved).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty()
+                && fs::read_to_string(&root_project_path)
+                    .is_ok_and(|text| text == updated_root_project_body)
+        }),
+    )
+    .await
+    .expect(".project-abilities skill must publish newer revision after edit is moved aside");
+    assert_eq!(
+        fs::read_to_string(&saved).unwrap(),
+        "manual root project edit"
+    );
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_project_abilities_follow_parent_moves_and_detect_subtree_replacement() {
+    use notarium_core::ports::MoveFolder;
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let team = FolderId::from_bytes([130; 16]);
+    let (_, team_rev, _) = fixture
+        .store
+        .create_folder(CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: team.clone(),
+            parent: None,
+            slug: "team".into(),
+            display_name: "Team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let org = FolderId::from_bytes([131; 16]);
+    fixture
+        .store
+        .create_folder(CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: org.clone(),
+            parent: None,
+            slug: "org".into(),
+            display_name: "Org".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let docs = FolderId::from_bytes([132; 16]);
+    fixture
+        .store
+        .create_folder(CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: docs.clone(),
+            parent: Some(team.clone()),
+            slug: "docs".into(),
+            display_name: "Docs".into(),
+            is_project: true,
+            project_slug: Some("team-docs".into()),
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let nested_body = format!("{SKILL}Nested project scope.\n");
+    let nested_skill = create_audit_skill(&fixture, Some(docs.clone()), 133, &nested_body).await;
+
+    let initial_path = fixture.root.join("team/docs/.abilities/audit.md");
+    let moved_path = fixture.root.join("org/team/docs/.abilities/audit.md");
+    let worker = start_with_skill(&fixture, &nested_skill).await;
+    let mut status = worker.status();
+    ready(&mut status, |_| initial_path.is_file()).await;
+    assert_eq!(fs::read_to_string(&initial_path).unwrap(), nested_body);
+
+    // Moving an ordinary parent folder must relocate nested project abilities.
+    let moved = fixture
+        .store
+        .move_folder(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 134),
+                preconditions: Preconditions {
+                    revision: Some(team_rev),
+                    ..Preconditions::default()
+                },
+                input: MoveFolder {
+                    folder: team,
+                    new_parent: Some(org),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.cursor >= moved.receipt().unwrap().seq()
+                && moved_path.is_file()
+                && !initial_path.exists()
+        }),
+    )
+    .await
+    .expect("nested project ability must relocate when an ordinary parent moves");
+    assert_eq!(fs::read_to_string(&moved_path).unwrap(), nested_body);
+
+    // Replacing a nested project directory (depth > 1) with an ordinary file
+    // must still trigger reserved subtree drift detection.
+    let nested_dir = fixture.root.join("org/team/docs");
+    let aside = fixture.root.parent().unwrap().join("aside-docs");
+    fs::rename(&nested_dir, &aside).unwrap();
+    fs::write(&nested_dir, "blocking file").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == "org/team/docs/.abilities/audit.md"
+                    && issue.reason == ConflictReason::ReservedMaterial
+            })
+        }),
+    )
+    .await
+    .expect("replacing a nested project folder with a file must flag reserved ability drift");
+
+    // Commit a newer canonical revision while the directory is blocked, then
+    // remove the blocking file so the nested subtree event triggers publication.
+    let updated_nested_body = format!("{SKILL}Nested project scope v2.\n");
+    let updated = fixture
+        .store
+        .edit_note(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 135),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::EditNote {
+                    note: nested_skill.clone(),
+                    plan: replace_body_plan(&nested_body, &updated_nested_body),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    ready(&mut status, |state| state.cursor >= updated.receipt.seq()).await;
+    assert_eq!(fs::read_to_string(&nested_dir).unwrap(), "blocking file");
+
+    fs::remove_file(&nested_dir).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty()
+                && fs::read_to_string(&moved_path).is_ok_and(|text| text == updated_nested_body)
+        }),
+    )
+    .await
+    .expect("nested project ability must publish newer revision once blocking file is removed");
+    assert_eq!(
+        fs::read_to_string(&moved_path).unwrap(),
+        updated_nested_body
+    );
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_index_markdown_rejects_without_creating_empty_canonical_folders() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let base_seq = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let cover_dir = fixture.root.join("fresh-dir/nested");
+    fs::create_dir_all(&cover_dir).unwrap();
+    fs::write(cover_dir.join("Index.md"), "# Cover\n").unwrap();
+
+    let conflicted = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == "fresh-dir/nested/Index.md"
+                    && issue.reason == ConflictReason::UnsafePath
+            })
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "local index.md did not produce UnsafePath: {:?}",
+            status.borrow()
+        )
+    });
+    assert!(
+        conflicted
+            .conflicts
+            .iter()
+            .all(|issue| issue.reason == ConflictReason::UnsafePath),
+        "{conflicted:?}"
+    );
+    let after_seq = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    assert_eq!(
+        after_seq, base_seq,
+        "reserved index.md must not create empty canonical folders"
+    );
+    assert!(
+        fixture
+            .store
+            .resolve_folder_path(
+                human_context(&fixture.scope, true),
+                None,
+                "fresh-dir".into()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

@@ -341,7 +341,7 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
 }
 
 #[tokio::test]
-async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_auth() {
+async fn filter_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_auth() {
     let scratch = Scratch::new();
     let root = scratch.root();
     let installation = InstallationId::from_bytes(rand16());
@@ -416,27 +416,19 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
         SpaceContext::new(auth, scope_b.clone(), budget()).unwrap()
     };
 
-    // 1. StructuralReadPort::is_live_visible and filter_live_visible enforce
-    // Space-boundary taint on any admitted foreign Active Space (even on false
-    // results, eliminating 1-bit note existence oracles).
-    let ctx_miss = cross_ctx();
+    // 1. StructuralReadPort::filter_live_visible enforces Space-boundary taint
+    // on any admitted foreign Active Space (even on all-false results,
+    // eliminating 1-bit note existence oracles).
     let absent_note = NoteId::from_bytes(rand16());
-    assert!(!ctx_miss.auth().taint().is_tainted());
-    assert!(
-        !engine
-            .is_live_visible(&ctx_miss, &absent_note)
-            .await
-            .unwrap()
-    );
-    assert!(
-        ctx_miss.auth().taint().is_tainted(),
-        "is_live_visible on foreign Space must commit boundary taint even on Ok(false)"
-    );
     let ctx_filter_miss = cross_ctx();
     assert!(!ctx_filter_miss.auth().taint().is_tainted());
     assert_eq!(
         engine
-            .filter_live_visible(&ctx_filter_miss, std::slice::from_ref(&absent_note))
+            .filter_live_visible(
+                &ctx_filter_miss,
+                std::slice::from_ref(&absent_note),
+                Default::default()
+            )
             .await
             .unwrap(),
         vec![false]
@@ -448,10 +440,20 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
 
     let ctx1 = cross_ctx();
     assert!(!ctx1.auth().taint().is_tainted());
-    assert!(engine.is_live_visible(&ctx1, &note_b.note).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &ctx1,
+                std::slice::from_ref(&note_b.note),
+                Default::default()
+            )
+            .await
+            .unwrap(),
+        vec![true]
+    );
     assert!(
         ctx1.auth().taint().is_tainted(),
-        "is_live_visible must taint cross-space branches"
+        "filter_live_visible must taint cross-space branches"
     );
 
     // 2. StructuralReadPort::hydrate must enforce entry auth and taint even on empty input.
@@ -715,8 +717,8 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         &owner,
         RenameProject {
             folder: live_dir.clone(),
-            name: "docs".into(),
-            display_name: None,
+            project_slug: Some("docs".into()),
+            display_name: Some("Docs".into()),
         },
     );
     rename.preconditions.revision = Some(live_rev);
@@ -810,16 +812,26 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         space_id: scope.space_id.clone(),
         folder_id: live_dir.clone(),
     };
-    let counts = read_port
-        .project_note_counts(
+    let (counts, profile) =
+        notarium_projections::measurement::measure(read_port.project_note_counts(
             owner.clone(),
             project.clone(),
             CausalBasis::Await(Default::default()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(counts.counts.get(&DocClass::UserDoc), Some(&2));
+            None,
+        ))
+        .await;
+    let counts = counts.unwrap();
+    assert_eq!(counts.counts.get(&DocClass::UserDoc), Some(&1));
     assert_eq!(counts.known_tags, ["visible"]);
+    // The watermark and folder are the only SQL rows needed at this cut.
+    // The direct tag dictionary only needs checkpoint bitmaps.
+    assert_eq!(profile.aggregate.selects, 2);
+    assert_eq!(profile.aggregate.rows, 2);
+    assert_eq!(profile.dictionary.selects, 0);
+    assert!(profile.aggregate.bitmap_lookups > 0);
+    assert_eq!(profile.aggregate.class_intersections, DocClass::all().len());
+    assert_eq!(profile.dictionary.class_intersections, 0);
+    assert!(profile.dictionary.bitmap_lookups > 0);
     let mut filtered = query.clone();
     filtered.tag = Some("missing".to_owned());
     let empty = read_port
@@ -894,8 +906,8 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
                 &owner,
                 RenameProject {
                     folder: live_dir.clone(),
-                    name: "docs".into(),
-                    display_name: None,
+                    project_slug: Some("docs".into()),
+                    display_name: Some("Docs Updated".into()),
                 },
             ),
         )
@@ -3294,7 +3306,13 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
             "{phase}: visible repeats must exceed the card budget"
         );
     };
-    assert!(!engine.is_live_visible(&reader, &note).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(&reader, std::slice::from_ref(&note), Default::default())
+            .await
+            .unwrap(),
+        vec![false]
+    );
     check_cut("current").await;
 
     // The move grants live access but cannot grant access at the original cut.
@@ -3312,8 +3330,14 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(held.last_seq, moved.receipt.seq());
-    assert!(engine.is_live_visible(&reader, &note).await.unwrap());
+    assert_eq!(held.last_seq, moved.receipt().unwrap().seq());
+    assert_eq!(
+        engine
+            .filter_live_visible(&reader, std::slice::from_ref(&note), Default::default())
+            .await
+            .unwrap(),
+        vec![true]
+    );
     check_cut("lagging").await;
 
     pause.resume_for_test().await.unwrap();
@@ -3511,14 +3535,16 @@ async fn hydrate_older_snapshot_checks_recorded_facts_and_schema_move_updates_fe
         )
         .await
         .unwrap();
-    assert!(
-        !StructuralReadPort::is_live_visible(
+    assert_eq!(
+        StructuralReadPort::filter_live_visible(
             engine.as_ref(),
             &public_ctx,
-            &public_schema_note.note,
+            std::slice::from_ref(&public_schema_note.note),
+            Default::default(),
         )
         .await
         .unwrap(),
+        vec![false],
         "update_space_schema moving an existing note out of project_root must update live fence"
     );
 
@@ -3858,6 +3884,305 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
         "expected ResourceNotFound for foreign Personal thread mutation by tainted caller, got {err:?}"
     );
 
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_budget() {
+    use croaring::Bitmap;
+    use notarium_core::{
+        document::{MAX_BATCH_METADATA_BYTES, MAX_NOTE_TITLE_BYTES},
+        error::ValidationReason,
+        ports::{GraphNodeId, GraphQuery, GraphTier},
+    };
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let generation = ProjectionGeneration::new(1).unwrap();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    store
+        .update_space_schema(
+            owner.clone(),
+            mutation(
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: NoteId::from_bytes(rand16()),
+                    parent: None,
+                    slug: "schema".into(),
+                    carrier: "# Schema\n".into(),
+                    schema: BTreeMap::from([(
+                        "weight".into(),
+                        FieldSchema {
+                            kind: FieldType::Scalar(ScalarType::Number),
+                            nullable: false,
+                        },
+                    )]),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let target = create_note(
+        &store,
+        &owner,
+        None,
+        "target",
+        DocClass::UserDoc,
+        "---\nweight: 1\n---\n# Target\n\n#alpha\n".into(),
+    )
+    .await;
+    // Only the target and its neighbor belong to a cluster.
+    create_note(
+        &store,
+        &owner,
+        None,
+        "neighbor",
+        DocClass::UserDoc,
+        format!("# Neighbor\nLinks to [[{}]].\n", target.note),
+    )
+    .await;
+    let bucket = |tag: &str| {
+        let hash = blake3::hash(tag.as_bytes());
+        u16::from_be_bytes([hash.as_bytes()[0], hash.as_bytes()[1]]) & 0x0fff
+    };
+    let collision = (0..200_000)
+        .map(|n| format!("other-{n}"))
+        .find(|tag| bucket(tag) == bucket("alpha"))
+        .unwrap();
+    // Force the checkpoint past 65,536 distinct tags and the candidate
+    // bitmap past the 200-row hydration page boundary.
+    for n in 0..202 {
+        let title = if n == 0 {
+            "x".repeat(MAX_NOTE_TITLE_BYTES)
+        } else {
+            "Other".into()
+        };
+        let mut body = format!("# {title}\n\n#{collision}");
+        for slot in 0..330 {
+            body.push_str(&format!(" #fill-{n}-{slot}"));
+        }
+        create_note(
+            &store,
+            &owner,
+            None,
+            &format!("other-{n}"),
+            DocClass::UserDoc,
+            body,
+        )
+        .await;
+    }
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        generation,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+    let lens = |cluster, filter| GraphQuery {
+        tier: GraphTier::Lens {
+            cluster,
+            project: None,
+            tags: vec!["Alpha".into()],
+        },
+        filter,
+        causal: None,
+    };
+    let graph = engine
+        .query_graph(owner.clone(), lens(None, empty_filter()))
+        .await
+        .unwrap();
+    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(graph.nodes[0].id, GraphNodeId::Note(target.note.clone()));
+    assert!(graph.hidden_count >= 202);
+
+    // The exact tag budget includes both payloads but no card fields.
+    {
+        let derived = notarium_projections::derived::DerivedStore::open_sqlite(&root, generation)
+            .await
+            .unwrap();
+        let seq = graph.cut.projected_seq;
+        let (dense, bytes): (u32, i64) = rusqlite::Connection::open(root.derived(generation))
+            .unwrap()
+            .query_row(
+                "SELECT dense_id, length(tags_msgpack) + length(raw_fields_msgpack)
+                 FROM projected_notes WHERE slug='other-0' AND length(title)=?1",
+                [i64::try_from(MAX_NOTE_TITLE_BYTES).unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let bytes = usize::try_from(bytes).unwrap();
+        let candidates = Bitmap::from([dense]);
+        let required = BTreeSet::from(["alpha".to_owned()]);
+        let verify =
+            |budget| derived.verify_bucketed_tags(&scope, seq, &candidates, &required, budget);
+        assert!(verify(bytes).await.unwrap().is_empty());
+        assert_eq!(
+            verify(bytes - 1).await.unwrap_err(),
+            PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+        );
+    }
+    let clusters = engine
+        .query_graph(
+            owner.clone(),
+            GraphQuery {
+                tier: GraphTier::Superclusters,
+                filter: empty_filter(),
+                causal: None,
+            },
+        )
+        .await
+        .unwrap();
+    let GraphNodeId::Cluster(cluster) = clusters.nodes[0].id.clone() else {
+        panic!("expected target cluster");
+    };
+
+    // A single row on page two fits a fresh budget, but not the balance
+    // after page one. The size check must reject it before decoding.
+    {
+        let db = rusqlite::Connection::open(root.derived(generation)).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE projected_notes SET tags_msgpack = zeroblob(?1)
+                 WHERE dense_id = (SELECT MAX(dense_id) FROM projected_notes
+                                   WHERE slug LIKE 'other-%')",
+                [i64::try_from(MAX_BATCH_METADATA_BYTES - 64 * 1024).unwrap()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let clustered = engine
+        .query_graph(owner.clone(), lens(Some(cluster), empty_filter()))
+        .await
+        .unwrap();
+    assert_eq!(clustered.nodes.len(), 1);
+    assert_eq!(
+        clustered.nodes[0].id,
+        GraphNodeId::Note(target.note.clone())
+    );
+    assert_eq!(clustered.hidden_count, graph.hidden_count);
+    assert_eq!(
+        engine
+            .query_graph(
+                owner.clone(),
+                lens(Some(ClusterId::from_bytes(rand16())), empty_filter()),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    let selective = lens(
+        None,
+        FieldFilterAstV1 {
+            version: 1,
+            predicate: Predicate::Exists {
+                key: "weight".into(),
+            },
+        },
+    );
+    let narrowed = engine.query_graph(owner.clone(), selective).await.unwrap();
+    assert_eq!(narrowed.nodes.len(), 1);
+    assert_eq!(narrowed.nodes[0].id, GraphNodeId::Note(target.note));
+    assert_eq!(narrowed.hidden_count, graph.hidden_count);
+    assert_eq!(
+        engine
+            .query_graph(owner, lens(None, empty_filter()))
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+    );
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn note_links_waits_for_visibility_commit_after_reading_the_page() {
+    use notarium_core::error::ValidationReason;
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let (folder, revision) = create_folder(&store, &owner, None, "unrelated", false).await;
+    let note = create_note(
+        &store,
+        &owner,
+        None,
+        "source",
+        DocClass::UserDoc,
+        "# Source\n".into(),
+    )
+    .await;
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+    let mut pause = engine.pause_after_read_payload_for_test(&scope).unwrap();
+    let mut links = Box::pin(engine.note_links(
+        owner.clone(),
+        &note.note,
+        NoteLinkDirection::Outgoing,
+        None,
+        PageLimit::new(1).unwrap(),
+    ));
+    tokio::select! {
+        result = &mut links => panic!("missing page pause: {result:?}"),
+        reached = pause.reached_feed_boundary_for_test() => reached.unwrap(),
+    }
+    let (locked, release) = store.pause_next_visibility_commit_for_test();
+    let writer = tokio::spawn(async move {
+        store
+            .set_folder_lifecycle(
+                &scope,
+                LeaseEpoch::new(1).unwrap(),
+                &folder,
+                &revision,
+                Lifecycle::Trashed,
+                owner.auth().principal(),
+                None,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), locked)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(pause);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut links)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    assert_eq!(
+        links.await.unwrap_err(),
+        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+    );
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }
@@ -4258,6 +4583,7 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
                 folder_id: project_id.clone(),
             },
             CausalBasis::Await(Default::default()),
+            None,
         )
         .await
         .unwrap();
@@ -4485,7 +4811,7 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
         },
     };
     let filtered_set = snapshot
-        .filter_note_set(&open_filter)
+        .filter_note_set(&open_filter, false)
         .await
         .unwrap()
         .expect("indexed status predicate must return bitmap result");
@@ -5913,6 +6239,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
                 scope_b.clone(),
                 SpaceSeq::new(1).unwrap(),
             )),
+            None,
         )
         .await;
     assert!(

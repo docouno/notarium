@@ -4,7 +4,7 @@ use crate::{
     mcp::{EgressTarget, McpInvocationContext, PersonalToolInvocation, runtime_abilities},
 };
 use notarium_core::receipt::AccountCommandIdentity;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 impl AgentRunSupervisor {
     pub(super) fn run_task<'a>(
@@ -368,6 +368,11 @@ impl AgentRunSupervisor {
             let (branch, request, compacts_through) =
                 history.plan(request, budget.input_ceiling())?;
             let egress_delta = prompt::prompt_egress_delta(&request);
+            BranchEgressScope::validate_merged(
+                Some(&run.scope.space_id),
+                branch.leaf_egress.as_ref(),
+                egress_delta.as_ref(),
+            )?;
             if let Some(through) = compacts_through {
                 let target_tokens = request.budget.max_output_tokens;
                 let compact_ctx = run.context(budget.remaining())?;
@@ -505,6 +510,7 @@ impl AgentRunSupervisor {
                         &budget,
                         &selection,
                         leaf,
+                        current.leaf_egress,
                         call,
                         call_id.clone(),
                         tool_display_budget,
@@ -669,6 +675,7 @@ impl AgentRunSupervisor {
         budget: &CompletionRunBudget,
         selection: &ProviderSelection,
         leaf: ThreadEntrySeq,
+        inherited_egress: Option<BranchEgressScope>,
         call: ProviderToolCall,
         key: CommandKey,
         display_budget: (usize, u64),
@@ -702,28 +709,25 @@ impl AgentRunSupervisor {
                         leaf,
                         owner: AccountContext::new(run.owner_auth.clone(), ctx.budget),
                     },
+                    inherited_egress,
                     &call.name,
                     args,
                 )
                 .await
         } else {
             registry
-                .call_tool_for_runtime(invocation, &call.name, args)
+                .call_tool_for_runtime(invocation, inherited_egress, &call.name, args)
                 .await
         };
         if let Err(failure) = &result
-            && (queue::unknown_commit(&failure.error) || failure.egress_overflowed)
+            && failure.aborts_runtime()
         {
             return Err(failure.error.clone());
         }
         run.context(budget.remaining())?;
         match result {
             Ok(result) => Ok(ToolReply {
-                display: crate::completion::bounded_tool_text_within(
-                    &result.content[0].text,
-                    display_budget.0,
-                    display_budget.1,
-                ),
+                display: result.bounded_display(display_budget.0, display_budget.1),
                 proposal: result.proposal().map(|draft| ToolProposal {
                     envelope: draft.envelope().to_owned(),
                     effect: draft.effect(),
@@ -731,8 +735,8 @@ impl AgentRunSupervisor {
                 egress: result.egress,
             }),
             Err(failure) => Ok(ToolReply {
-                display: crate::completion::bounded_tool_text_within(
-                    &json!({"error":failure.error.code()}).to_string(),
+                display: crate::completion::bounded_tool_error_within(
+                    failure.error.code(),
                     display_budget.0,
                     display_budget.1,
                 ),
@@ -752,4 +756,35 @@ struct ToolReply {
     display: String,
     egress: BranchEgressScope,
     proposal: Option<ToolProposal>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::error::ValidationReason;
+
+    #[test]
+    fn chat_run_aborts_on_authentication_failed_and_egress_overflowed() {
+        let auth_failure = crate::mcp::ToolCallFailure {
+            error: PortError::Domain(DomainError::AuthenticationFailed),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: false,
+        };
+        assert!(
+            auth_failure.aborts_runtime(),
+            "AuthenticationFailed must abort chat run instead of feeding a tool reply to the model"
+        );
+        let overflow_failure = crate::mcp::ToolCallFailure {
+            error: DomainError::validation(ValidationReason::BudgetExceeded).into(),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: true,
+        };
+        assert!(overflow_failure.aborts_runtime());
+        let normal_failure = crate::mcp::ToolCallFailure {
+            error: PortError::Domain(DomainError::ResourceNotFound),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: false,
+        };
+        assert!(!normal_failure.aborts_runtime());
+    }
 }

@@ -10,7 +10,7 @@ use notarium_core::{
     patch::{BodyPatchPlan, HeaderMutation},
     ports::{
         CallBudget, EditNote, ExternalObservationResult, InterceptedMutation, InterceptedOutcome,
-        InterceptedPayload, InterceptionResult,
+        InterceptedPayload, InterceptionResult, SpaceContext,
     },
     value::YamlValue,
 };
@@ -18,7 +18,7 @@ use notarium_syntax::live::{RoomCarrierState as HeaderState, merge_raw_header};
 
 use crate::{
     carrier::{AppliedFm, AppliedFmEntry, authorize_collab_key, project_body},
-    hub::{operation_error, unknown},
+    hub::{cancelled_error, deadline_error, operation_error, unknown},
     wire::encode_update,
 };
 
@@ -37,6 +37,18 @@ impl Room {
         &mut self,
         request: InterceptedMutation,
     ) -> InterceptOutcome {
+        if let Some(guard) = request.context.canonical_effect()
+            && let Err(error) = guard.check()
+        {
+            let reply = match error {
+                PortError::Domain(domain) => Ok(InterceptionResult::Conflict(domain)),
+                other => Err(other),
+            };
+            return InterceptOutcome {
+                reply: InterceptReply::Result(reply),
+                fatal: None,
+            };
+        }
         // Canonical callers compute identities from the persisted head. An
         // unrelated metadata commit can have advanced that revision.
         if let Err(error) = request.context.check_current(&self.lease.scope) {
@@ -102,6 +114,9 @@ impl Room {
         request_start: tokio::time::Instant,
         fatal: &mut Option<PortError>,
     ) -> Result<InterceptedOutcome, PortError> {
+        if let Some(guard) = request.context.canonical_effect() {
+            guard.check()?;
+        }
         self.recheck_peer_access(&facts);
         request
             .context
@@ -192,7 +207,8 @@ impl Room {
                 &mut live_changed_cache,
             )?
         {
-            self.checkpoint_for_command(fatal).await?;
+            self.checkpoint_for_command(&request.context, request_start, fatal)
+                .await?;
             return Err(self.conflict().into());
         }
         let body_mismatch = body.is_some_and(|body| {
@@ -200,7 +216,8 @@ impl Room {
         });
         if body_mismatch || header_conflict(header, board_fields, &pending) {
             let before_rev = self.carrier.carrier_rev_id.clone();
-            self.checkpoint_for_command(fatal).await?;
+            self.checkpoint_for_command(&request.context, request_start, fatal)
+                .await?;
             live_changed_cache = None;
             // If checkpoint was a no-op (for example, a peer set and reverted
             // an override back to the base value), re-evaluate pending fields
@@ -227,7 +244,8 @@ impl Room {
                 &mut live_changed_cache,
             )?
         {
-            self.checkpoint_for_command(fatal).await?;
+            self.checkpoint_for_command(&request.context, request_start, fatal)
+                .await?;
             if request.preconditions.revision.is_some() || entity_revision.is_some() {
                 return Err(self.conflict().into());
             }
@@ -271,12 +289,15 @@ impl Room {
         let budget = &request.context.budget;
         first.context.budget.remaining = budget.remaining.saturating_sub(request_start.elapsed());
         let result = commit(&self.store, first, settlement).await;
+        let mut retried = false;
         let result = if let Some((settlement, remaining)) = prepare_retry(
             &result,
             budget,
+            request.context.canonical_effect(),
             || request_start.elapsed(),
             || build_settlement(self, &materialized),
         ) {
+            retried = true;
             request.context.budget.remaining = remaining;
             commit(&self.store, request, settlement)
                 .await
@@ -290,7 +311,7 @@ impl Room {
         } else {
             result
         };
-        let (revision, seq, outcome) = match result {
+        let (revision, seq, replayed, outcome) = match result {
             Ok(value) => value,
             Err(error) if unknown(&error) => {
                 *fatal = Some(error.clone());
@@ -308,6 +329,30 @@ impl Room {
                 return Err(error);
             }
         };
+        if !retried && replayed {
+            // Canonical returned an already-committed receipt without applying
+            // our settlement; discard staged changes and preserve room state.
+            if self.reset_staging(&[]).is_err() {
+                let reset_err =
+                    operation_error(b"collab_command_reset_staging", CommitEffect::NotCommitted);
+                *fatal = Some(reset_err.clone());
+                return Err(reset_err);
+            }
+            return Ok(outcome);
+        }
+        if retried && replayed && revision == self.carrier.carrier_rev_id {
+            // A same-revision replay after an uncertain first attempt cannot
+            // distinguish whether the first attempt settled this room's staged
+            // update/dirty WAL or replayed an older receipt. Fence if anything
+            // was staged or dirty so recovery reconciles from canonical DB.
+            if staged_update != [0, 0] || self.first_dirty.is_some() {
+                *fatal = Some(operation_error(
+                    b"collab_command_replay_uncertain",
+                    CommitEffect::Unknown,
+                ));
+            }
+            return Ok(outcome);
+        }
         // All fallible post-commit work now refers to a durable outcome. Fence
         // on an unexpected internal mismatch instead of running with two bases.
         self.last_self_seq.store(seq, Ordering::Release);
@@ -334,10 +379,26 @@ impl Room {
 
     async fn checkpoint_for_command(
         &mut self,
+        context: &SpaceContext,
+        request_start: tokio::time::Instant,
         fatal: &mut Option<PortError>,
     ) -> Result<(), PortError> {
-        match self.checkpoint(&self.budget()).await {
-            Ok(()) => Ok(()),
+        let outcome = self.checkpoint(&self.budget()).await;
+        self.checkpoint_result(context, request_start, fatal, outcome)
+            .await
+    }
+
+    async fn checkpoint_result(
+        &mut self,
+        context: &SpaceContext,
+        request_start: tokio::time::Instant,
+        fatal: &mut Option<PortError>,
+        outcome: Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        match outcome {
+            // Even the last failed settlement can name a new revision. Never
+            // forward that identity before checking the command's own grant.
+            Ok(()) | Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {}
             Err(error) => {
                 if is_fatal_room_error(&error) {
                     *fatal = Some(error.clone());
@@ -350,9 +411,41 @@ impl Room {
                         },
                     ));
                 }
-                Err(error)
+                return Err(error);
             }
         }
+        // Accepted peer edits settle under the room budget. Recheck the
+        // command separately before disclosing the resulting revision.
+        // A move or project mark can change access during checkpoint.
+        let budget = command_budget(context, request_start)?;
+        let facts = match self.refresh_metadata(&budget).await {
+            Ok(facts) => facts,
+            Err(error) => {
+                if is_fatal_room_metadata_error(&error) {
+                    *fatal = Some(error.clone());
+                    if matches!(
+                        error,
+                        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                            if matches!(
+                                diagnostic.reason,
+                                ValidationReason::InvalidState
+                                    | ValidationReason::InvalidAuthority
+                                    | ValidationReason::SourceMismatch
+                            )
+                    ) {
+                        return Err(operation_error(
+                            b"collab_command_checkpoint_fatal",
+                            CommitEffect::NotCommitted,
+                        ));
+                    }
+                }
+                return Err(error);
+            }
+        };
+        command_budget(context, request_start)?;
+        self.recheck_peer_access(&facts);
+        context.auth().authorize_direct_write(&facts, &facts)?;
+        outcome.map_err(|_| self.conflict().into())
     }
 
     fn conflict(&self) -> DomainError {
@@ -434,6 +527,24 @@ impl Room {
     }
 }
 
+fn command_budget(
+    context: &SpaceContext,
+    request_start: tokio::time::Instant,
+) -> Result<CallBudget, PortError> {
+    if let Some(guard) = context.canonical_effect() {
+        guard.check()?;
+    }
+    let mut budget = context.budget.clone();
+    if budget.cancellation.is_cancelled() {
+        return Err(cancelled_error(b"collab_command_recheck"));
+    }
+    budget.remaining = budget.remaining.saturating_sub(request_start.elapsed());
+    if budget.remaining.is_zero() {
+        return Err(deadline_error(b"collab_command_recheck"));
+    }
+    Ok(budget)
+}
+
 pub(crate) fn is_fatal_room_metadata_error(error: &PortError) -> bool {
     matches!(
         error,
@@ -492,6 +603,7 @@ fn fields_conflict(
 fn prepare_retry<T, S>(
     first: &Result<T, PortError>,
     budget: &CallBudget,
+    effect: Option<&notarium_core::ports::AuthorityGuard>,
     elapsed: impl Fn() -> Duration,
     build_settlement: impl FnOnce() -> S,
 ) -> Option<(S, Duration)> {
@@ -500,7 +612,10 @@ fn prepare_retry<T, S>(
     }
     let remaining = || {
         let left = budget.remaining.saturating_sub(elapsed());
-        (!budget.cancellation.is_cancelled() && !left.is_zero()).then_some(left)
+        (!budget.cancellation.is_cancelled()
+            && !left.is_zero()
+            && effect.is_none_or(|guard| guard.check().is_ok()))
+        .then_some(left)
     };
     remaining()?;
     let settlement = build_settlement();
@@ -511,7 +626,7 @@ async fn commit(
     store: &CanonicalStore,
     request: InterceptedMutation,
     settlement: RoomCommandSettlement,
-) -> Result<(RevisionId, u64, InterceptedOutcome), PortError> {
+) -> Result<(RevisionId, u64, bool, InterceptedOutcome), PortError> {
     let InterceptedMutation {
         context,
         identity,
@@ -531,7 +646,13 @@ async fn commit(
                 .await?;
             let revision = edit.value.revision.clone();
             let seq = edit.receipt.seq().get();
-            Ok((revision, seq, InterceptedOutcome::NoteRevision(edit)))
+            let replayed = edit.replayed;
+            Ok((
+                revision,
+                seq,
+                replayed,
+                InterceptedOutcome::NoteRevision(edit),
+            ))
         }
         InterceptedPayload::ExternalObservation {
             observation,
@@ -553,9 +674,11 @@ async fn commit(
                 ExternalObservationResult::Committed(edit) => {
                     let revision = edit.value.revision.clone();
                     let seq = edit.receipt.seq().get();
+                    let replayed = edit.replayed;
                     Ok((
                         revision,
                         seq,
+                        replayed,
                         InterceptedOutcome::ExternalObservation(
                             ExternalObservationResult::Committed(edit),
                         ),
@@ -587,10 +710,19 @@ async fn commit(
                 .await?;
             let revision = moved.value.revision.revision.clone();
             let seq = moved.receipt.seq().get();
-            Ok((revision, seq, InterceptedOutcome::BoardMove(moved)))
+            let replayed = moved.replayed;
+            Ok((
+                revision,
+                seq,
+                replayed,
+                InterceptedOutcome::BoardMove(moved),
+            ))
         }
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
 
 #[cfg(test)]
 mod tests {
@@ -611,24 +743,47 @@ mod tests {
         let elapsed = || clock.get();
         let unexpected = || panic!("prepared an ineligible retry");
         let rejected = Err::<(), _>(operation_error(b"first", CommitEffect::NotCommitted));
-        assert!(prepare_retry(&Ok(()), &budget, elapsed, unexpected).is_none());
-        assert!(prepare_retry(&rejected, &budget, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&Ok(()), &budget, None, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&rejected, &budget, None, elapsed, unexpected).is_none());
 
         let first = Err::<(), _>(operation_error(b"first", CommitEffect::Unknown));
-        let retry = prepare_retry(&first, &budget, elapsed, || {
+        let retry = prepare_retry(&first, &budget, None, elapsed, || {
             clock.set(Duration::from_secs(3))
         });
         assert_eq!(retry, Some(((), Duration::from_secs(2))));
 
         // Stop during snapshot encoding, then try again with an already
         // exhausted budget. The latter must not invoke the builder at all.
-        let expired = prepare_retry(&first, &budget, elapsed, || clock.set(budget.remaining));
+        let expired = prepare_retry(&first, &budget, None, elapsed, || {
+            clock.set(budget.remaining)
+        });
         assert!(expired.is_none());
-        assert!(prepare_retry(&first, &budget, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&first, &budget, None, elapsed, unexpected).is_none());
 
         clock.set(Duration::from_secs(1));
-        let cancelled = prepare_retry(&first, &budget, elapsed, || budget.cancellation.cancel());
+        let cancelled = prepare_retry(&first, &budget, None, elapsed, || {
+            budget.cancellation.cancel()
+        });
         assert!(cancelled.is_none());
-        assert!(prepare_retry(&first, &budget, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&first, &budget, None, elapsed, unexpected).is_none());
+
+        // A revoked AuthorityGuard must suppress retry before encoding a snapshot.
+        struct RevokedLease;
+        impl notarium_core::ports::RevocationLease for RevokedLease {
+            fn check(&self) -> Result<(), PortError> {
+                Err(DomainError::AuthenticationFailed.into())
+            }
+        }
+        let live_budget = CallBudget {
+            request: RequestId::from_bytes([2; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(5),
+        };
+        let revoked = notarium_core::ports::AuthorityGuard::new(
+            Cancellation::default(),
+            None,
+            std::sync::Arc::new(RevokedLease),
+        );
+        assert!(prepare_retry(&first, &live_budget, Some(&revoked), elapsed, unexpected).is_none());
     }
 }

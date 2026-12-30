@@ -449,6 +449,7 @@ async fn authorize_export_notes_tx(
                     space,
                     &head.parent_folder_id,
                     head.doc_class,
+                    head.memory_slot.as_ref(),
                     Some(head.note_id.clone()),
                     true,
                 )
@@ -743,12 +744,14 @@ pub(super) async fn create_job_impl(
                         rev_id,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: detail_blob,
                     receipt_sanitized_blob: sanitized_blob,
                     receipt_owner_note_ids: owner_notes,
                     response_bytes: full_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -1848,12 +1851,14 @@ pub(super) async fn cancel_job_impl(
                         rev_id,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: detail_blob,
                     receipt_sanitized_blob: sanitized_blob,
                     receipt_owner_note_ids: owner_notes,
                     response_bytes: full_bytes,
+                    receipt_only: false,
                 })
             })
         }),

@@ -116,12 +116,15 @@ pub(super) async fn seed_lexical(
         .await
         .map_err(|_| IndexError::Inconsistent)??;
         let now = Instant::now();
+        let persisted_folder_count = folders.len();
         let manifest = SearchManifest {
             scope: cutoff.scope.clone(),
             tantivy_seq: cutoff.after,
             tantivy_commit: commit_id,
             active_index_dir: index_name(generation),
             tokenizer_version: TOKENIZER_VERSION,
+            folder_dict_len: u32::try_from(persisted_folder_count)
+                .map_err(|_| IndexError::Inconsistent)?,
             remote_admission: None,
             active_model: None,
             vector_seq: None,
@@ -133,6 +136,7 @@ pub(super) async fn seed_lexical(
                 layout: layout.clone(),
                 manifest,
                 folders: Arc::new(folders),
+                persisted_folder_count,
                 lexical_path,
                 lexical_idle_retired: false,
                 epoch: None,
@@ -349,7 +353,7 @@ async fn seed_vectors(
         if cancel.is_cancelled() {
             return Err(ModelError::Embedding(EmbeddingError::Cancelled));
         }
-        let page = note_page_raw(services, cancel, cutoff, after).await?;
+        let (page, _) = note_page_raw(services, cancel, cutoff, after, 100).await?;
         for note in page.notes {
             if cancel.is_cancelled() {
                 return Err(ModelError::Embedding(EmbeddingError::Cancelled));
@@ -641,7 +645,7 @@ pub(super) async fn publish_seed(
     .map_err(|_| IndexError::Inconsistent)?
 }
 
-async fn seed_notes(
+pub(super) async fn seed_notes(
     cx: &Context<'_>,
     layout: &Arc<SearchLayout>,
     lexical: &Arc<LexicalIndex>,
@@ -650,13 +654,18 @@ async fn seed_notes(
     seed_lease: &mut Option<SeedLease>,
 ) -> Result<(), IndexError> {
     let mut after = None;
+    let mut page_limit: u16 = 100;
     loop {
-        let page = note_page_raw(cx.services, &cx.handle.stop, cutoff, after).await?;
+        let (page, effective_limit) =
+            note_page_raw(cx.services, &cx.handle.stop, cutoff, after, page_limit).await?;
+        let returned = page.notes.len();
         let before = folders.len();
-        let mut prepared = Vec::with_capacity(page.notes.len());
+        let mut prepared = Vec::with_capacity(returned);
         for note in page.notes {
-            if let Some(content) = prepare_note(cx, &note) {
-                prepared.push((content, note.title, folders.insert(note.parent_folder_id)?));
+            let title = note.title;
+            let parent = note.parent_folder_id;
+            if let Some(content) = prepare_note(cx, note.document) {
+                prepared.push((content, title, folders.insert(parent)?));
             }
         }
         let needs_folders = folders.len() != before;
@@ -693,6 +702,66 @@ async fn seed_notes(
         if after.is_none() {
             return Ok(());
         }
+        if page.truncated_by_budget {
+            page_limit = u16::try_from(page.examined_keys)
+                .unwrap_or(effective_limit)
+                .clamp(1, effective_limit);
+        } else if effective_limit < page_limit {
+            page_limit = effective_limit;
+        } else {
+            page_limit = page_limit.saturating_mul(2).min(100);
+        }
+    }
+}
+
+fn smaller_page(size: usize) -> usize {
+    if size > 8 { 8 } else { 1 }
+}
+
+// As for seeding, retain a single deadline and cut. A batch that times
+// out is safe to subdivide because these are read-only index inputs.
+// Returns a single contiguous byte-bounded prefix `1..=ids.len()` (or empty
+// when `ids` is empty) so callers advance monotonically without skipping
+// truncated tails or exceeding the canonical batch memory bound.
+pub(super) async fn selected_notes(
+    services: &Services,
+    clock: &Clock,
+    cutoff: &ChangeCursor,
+    ids: &[NoteId],
+    max_batch: &mut usize,
+) -> Result<Vec<(NoteId, Option<SearchIndexedNote>)>, IndexError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut limit = (*max_batch).clamp(1, ids.len());
+    loop {
+        let batch = &ids[..limit.min(ids.len())];
+        match services
+            .deps
+            .carriers
+            .read_note_documents_at_cutoff(
+                services.authority.clone(),
+                clock.remaining()?,
+                cutoff.scope.clone(),
+                cutoff.after,
+                batch.to_vec(),
+            )
+            .await
+        {
+            Err(PortError::DeadlineExceeded(failure))
+                if failure.effect() == CommitEffect::NotCommitted && batch.len() > 1 =>
+            {
+                limit = smaller_page(batch.len());
+                *max_batch = limit;
+            }
+            result => {
+                let fetched = result?;
+                if fetched.is_empty() || fetched.len() > batch.len() {
+                    return Err(IndexError::Inconsistent);
+                }
+                return Ok(fetched);
+            }
+        }
     }
 }
 
@@ -701,10 +770,11 @@ pub(super) async fn note_page_raw(
     cancel: &Cancellation,
     cutoff: &ChangeCursor,
     after: Option<NoteId>,
-) -> Result<crate::ports::SearchNotesSeedPage, IndexError> {
+    page_size: u16,
+) -> Result<(crate::ports::SearchNotesSeedPage, u16), IndexError> {
     let clock = Clock::new(&new_budget(cancel))?;
-    let limit = PageLimit::new(100)?;
-    let page = clock
+    let mut limit = PageLimit::new(page_size)?;
+    let (page, effective_limit) = clock
         .within(async {
             let mut retries = 0;
             loop {
@@ -724,10 +794,14 @@ pub(super) async fn note_page_raw(
                     Err(PortError::DeadlineExceeded(failure))
                         if failure.effect() == CommitEffect::NotCommitted && retries < 2 =>
                     {
+                        // Retain the same cut and cursor, but allow a deep
+                        // branch to use a full canonical read window.
                         retries += 1;
+                        limit = PageLimit::new(smaller_page(usize::from(limit.get())) as u16)?;
                         tokio::time::sleep(Duration::from_millis(25 * retries)).await;
                     }
-                    result => return result,
+                    Ok(page) => return Ok((page, limit.get())),
+                    Err(err) => return Err(err),
                 }
             }
         })
@@ -735,7 +809,7 @@ pub(super) async fn note_page_raw(
     if page.cutoff != *cutoff {
         return Err(IndexError::Inconsistent);
     }
-    Ok(page)
+    Ok((page, effective_limit))
 }
 
 async fn seed_chats(
@@ -843,13 +917,14 @@ pub(super) async fn chat_page_until(
     Ok((page.entries, page.next_before))
 }
 
-pub(super) fn prepare_note(cx: &Context<'_>, note: &SearchIndexedNote) -> Option<SearchContent> {
-    if note.document.lifecycle() != Lifecycle::Active
-        || note.document.class() == DocClass::EncryptedNote
-    {
+pub(super) fn prepare_note(
+    cx: &Context<'_>,
+    document: notarium_core::classes::ClassifiedDocument,
+) -> Option<SearchContent> {
+    if document.lifecycle() != Lifecycle::Active || document.class() == DocClass::EncryptedNote {
         return None;
     }
-    ClassEgressFence::index_for_search(note.document.clone(), &cx.services.authority).ok()
+    ClassEgressFence::index_for_search(document, &cx.services.authority).ok()
 }
 
 pub(super) fn save_new_folders(

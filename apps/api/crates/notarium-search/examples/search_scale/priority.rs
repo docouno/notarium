@@ -311,6 +311,7 @@ pub async fn measure(fixture: &Fixture) -> Result<(usize, [usize; 3]), Box<dyn E
                 },
                 classes: BTreeSet::from([DocClass::UserDoc]),
                 folder: None,
+                exclude_space_service: false,
                 causal: CausalBasis::Exact(Default::default()),
                 include_chats: false,
                 top_k: PageLimit::new(1)?,

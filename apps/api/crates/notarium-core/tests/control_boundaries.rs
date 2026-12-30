@@ -360,6 +360,7 @@ fn search_indexing_authority_cannot_delegate_or_view_chats_or_cross_intersect() 
         space: personal_space,
         class: DocClass::UserDoc,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };

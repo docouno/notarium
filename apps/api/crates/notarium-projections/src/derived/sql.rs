@@ -14,7 +14,7 @@ use notarium_core::{
     error::{CommitEffect, PortError},
     ids::*,
     model::Lifecycle,
-    ports::ChatThreadKind,
+    ports::{ChatThreadKind, MemorySlotBinding},
 };
 use rusqlite::{
     Connection, OpenFlags,
@@ -211,6 +211,20 @@ impl SqlColumn for Vec<u8> {
     }
 }
 
+// This immutable binding is projected with the note. Its category and target
+// remain authoritative even when the file is renamed.
+impl SqlColumn for MemorySlotBinding {
+    const KIND: Kind = Kind::Bytes;
+    fn value(&self) -> SqlValue {
+        super::records::encode(self)
+            .map_or(SqlValue::OutOfRange, |bytes| SqlValue::Bytes(Some(bytes)))
+    }
+
+    fn read(value: SqlValue) -> Result<Self, PortError> {
+        super::records::decode(&Vec::<u8>::read(value)?)
+    }
+}
+
 macro_rules! counters {
     ($($ty:ty),* $(,)?) => {
         $(impl SqlColumn for $ty {
@@ -245,10 +259,19 @@ text_id!(
     FolderId,
     ViewKey,
     RevisionId,
-    ClusterId,
     ChatThreadId,
     PrincipalId
 );
+
+impl SqlColumn for ClusterId {
+    const KIND: Kind = Kind::Text;
+    fn value(&self) -> SqlValue {
+        SqlValue::Text(Some(self.as_str().to_owned()))
+    }
+    fn read(value: SqlValue) -> Result<Self, PortError> {
+        ClusterId::parse(&String::read(value)?).map_err(|_| invalid_row())
+    }
+}
 
 macro_rules! fixed_bytes {
     ($($ty:ty),* $(,)?) => {
@@ -987,7 +1010,7 @@ impl Database {
                     gate: Arc::clone(&sqlite.checkpoint),
                 };
                 let abort_worker = Arc::clone(&abort.flag);
-                let task = tokio::task::spawn_blocking(move || {
+                let read = move || {
                     let _permit = permit;
                     let Backend::Sqlite(sqlite) = &database.0 else {
                         unreachable!();
@@ -1021,7 +1044,10 @@ impl Database {
                         runtime,
                         operation,
                     )
-                });
+                };
+                #[cfg(feature = "test-support")]
+                let read = crate::measurement::inherit(read);
+                let task = tokio::task::spawn_blocking(read);
                 let result = tokio::time::timeout_at(budget, task)
                     .await
                     .map_err(|_| deadline())?;
@@ -1334,7 +1360,7 @@ impl SqlTransaction<'_> {
         kinds: &[Kind],
         cached: bool,
     ) -> Result<Vec<Vec<SqlValue>>, PortError> {
-        match self {
+        let rows = match self {
             Self::Sqlite(conn) => sqlite_select(conn, sql, &params, kinds, cached),
             Self::Postgres(conn) => {
                 let sql = postgres_parameters(sql);
@@ -1356,7 +1382,10 @@ impl SqlTransaction<'_> {
                     })
                     .collect()
             }
-        }
+        }?;
+        #[cfg(feature = "test-support")]
+        crate::measurement::select(rows.len());
+        Ok(rows)
     }
 
     pub(super) async fn records<R: SqlRecord>(

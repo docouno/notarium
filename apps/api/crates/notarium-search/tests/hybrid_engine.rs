@@ -90,6 +90,7 @@ fn query(text: &str) -> SearchQuery {
         folder: None,
         causal: CausalBasis::Exact(ReceiptSet::default()),
         include_chats: false,
+        exclude_space_service: false,
         top_k: PageLimit::new(10).unwrap(),
         model: None,
     }
@@ -309,7 +310,7 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .unwrap();
     let mut view = View::new(scope.clone(), folder.clone());
     view.folder(docs.clone(), folder.clone());
-    view.folder(archive.clone(), folder.clone());
+    view.project(archive.clone(), folder.clone());
     view.index(a.clone(), docs.clone());
     view.set_status(a.clone(), "todo");
     view.index(b.clone(), folder.clone());
@@ -346,7 +347,12 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .unwrap();
     assert!(attempts[0].after.is_none());
     assert!(attempts[1].after.is_some());
-    assert_eq!(attempts[1], attempts[2], "resume the same seed page");
+    let mut retry = attempts[1].clone();
+    assert_eq!(retry.limit.get(), 100);
+    for (attempt, limit) in [(&attempts[2], 8), (&attempts[3], 1)] {
+        retry.limit = PageLimit::new(limit).unwrap();
+        assert_eq!(&retry, attempt, "only the page capacity may change");
+    }
     assert!(before_lag.active_model.is_some());
     let vectors = root.search(&scope.space_id, SearchIndexKind::Vector);
     let old_vectors = files(&vectors);
@@ -625,8 +631,8 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .snapshot
         .write()
         .unwrap()
-        .advance(moved.receipt.seq());
-    let after_move = acknowledged(&store, &root, scope, moved.receipt.seq()).await;
+        .advance(moved.receipt().unwrap().seq());
+    let after_move = acknowledged(&store, &root, scope, moved.receipt().unwrap().seq()).await;
     assert_eq!(before_move.tantivy_commit, after_move.tantivy_commit);
     assert_eq!(before_move.vector_seq, after_move.vector_seq);
     assert!(!after_move.embeddings_pending);
@@ -1178,6 +1184,7 @@ async fn sqlite_hybrid_seed_causal_boundaries_and_scrub() {
     run_scenario(store.clone(), data.data_root(), 0x42).await;
     hybrid_support::remote::folder_eligibility(store.clone(), data.data_root()).await;
     hybrid_support::remote::lexical_fallback(store.clone(), data.data_root()).await;
+    hybrid_support::projects::project_boundaries(store.clone(), data.data_root()).await;
     chat_candidate_visibility(store.clone(), data.data_root()).await;
     reader_capacity(store.clone(), data.data_root()).await;
     writer_saturation_retires_redacted_chat_across_pages(store.clone(), data.data_root()).await;
@@ -1263,6 +1270,7 @@ async fn postgres_hybrid_seed_causal_boundaries_and_scrub() {
     run_scenario(store.clone(), data.data_root(), 0x43).await;
     hybrid_support::remote::folder_eligibility(store.clone(), data.data_root()).await;
     hybrid_support::remote::lexical_fallback(store.clone(), data.data_root()).await;
+    hybrid_support::projects::project_boundaries(store.clone(), data.data_root()).await;
     chat_candidate_visibility(store.clone(), data.data_root()).await;
     reader_capacity(store.clone(), data.data_root()).await;
     writer_saturation_retires_redacted_chat_across_pages(store.clone(), data.data_root()).await;
@@ -1493,19 +1501,22 @@ async fn reader_capacity(store: Arc<CanonicalStore>, root: DataRoot) {
     engine.start_space(first.clone()).unwrap();
     engine.start_space(chat_scope.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while note_layout.search_manifest().unwrap().is_some()
-            || note_index.exists()
-            || chat_layout.search_manifest().unwrap().is_some()
-            || chat_index.exists()
-            || files(&vectors)
-                .values()
-                .any(|bytes| contains(bytes, note.as_str()))
-        {
+        // Scrub invalidates the manifest and clears vectors before removing
+        // each lexical generation. Reading a manifest during removal can race
+        // with the directory lookup that validates its index.
+        while note_index.try_exists().unwrap() || chat_index.try_exists().unwrap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    assert!(note_layout.search_manifest().unwrap().is_none());
+    assert!(chat_layout.search_manifest().unwrap().is_none());
+    assert!(
+        files(&vectors)
+            .values()
+            .all(|bytes| !contains(bytes, note.as_str()))
+    );
     assert!(
         held.try_join_next().is_none(),
         "all other readers must remain pinned"
@@ -1577,12 +1588,12 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .create_folder(CreateFolderSpec {
             scope: space.scope.clone(),
             active_epoch: lease,
-            folder_id: other_project.clone(),
+            folder_id: destination.clone(),
             parent: None,
-            slug: "other-project".to_owned(),
-            display_name: "Other Project".to_owned(),
-            is_project: true,
-            project_slug: Some("other-project".to_owned()),
+            slug: "destination".into(),
+            display_name: "Destination".into(),
+            is_project: false,
+            project_slug: None,
             actor: owner.clone(),
             timestamp: None,
         })
@@ -1592,12 +1603,12 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .create_folder(CreateFolderSpec {
             scope: space.scope.clone(),
             active_epoch: lease,
-            folder_id: destination.clone(),
-            parent: None,
-            slug: "destination".into(),
-            display_name: "Destination".into(),
-            is_project: false,
-            project_slug: None,
+            folder_id: other_project.clone(),
+            parent: Some(destination.clone()),
+            slug: "other-project".to_owned(),
+            display_name: "Other Project".to_owned(),
+            is_project: true,
+            project_slug: Some("other-project".to_owned()),
             actor: owner.clone(),
             timestamp: None,
         })
@@ -1624,6 +1635,9 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             project_root: None,
         },
     );
+    hybrid_support::mark_project(&store, &owner_ctx, &folder, "home").await;
+    let root_chat = ChatThreadId::from_bytes([0x6c; 16]);
+    let space_chat = ChatThreadId::from_bytes([0x6d; 16]);
     let shared = ChatThreadId::from_bytes([0x67; 16]);
     let other_project_chat = ChatThreadId::from_bytes([0x6a; 16]);
     let log = ChatThreadId::from_bytes([0x6b; 16]);
@@ -1684,7 +1698,35 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             &owner_ctx,
             ChatThreadKind::SpaceGroup,
             Some(other_project.clone()),
-            "otherprojectterm".to_owned(),
+            "otherprojectterm overflowmarker overflowmarker".to_owned(),
+        ),
+        (
+            ChatThreadId::from_bytes([0x6e; 16]),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            Some(project.clone()),
+            "overflowmarker ".repeat(12),
+        ),
+        (
+            ChatThreadId::from_bytes([0x6f; 16]),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            Some(project.clone()),
+            format!("overflowmarker {}", "background ".repeat(32)),
+        ),
+        (
+            root_chat.clone(),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            Some(folder.clone()),
+            "rootchatmarker".to_owned(),
+        ),
+        (
+            space_chat.clone(),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            None,
+            "rootchatmarker".to_owned(),
         ),
         (
             log.clone(),
@@ -1742,8 +1784,9 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     }
     let mut view = View::new(space.scope.clone(), folder.clone());
     view.project(project.clone(), folder.clone());
-    view.project(other_project.clone(), folder.clone());
-    view.folder(destination.clone(), folder);
+    view.project(other_project.clone(), destination.clone());
+    view.mark_project(&folder);
+    view.folder(destination.clone(), folder.clone());
     view.index(moved_note.clone(), destination.clone());
     view.advance(last);
     let projection = Arc::new(Projection {
@@ -1751,12 +1794,62 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         snapshot: RwLock::new(view),
         live: RwLock::new(BTreeSet::from([moved_note.clone()])),
     });
-    let engine = SearchEngine::start(
-        SearchConfig::new(root.clone(), VectorMode::Disabled),
-        SearchDependencies::new(store.clone(), projection.clone()),
-    );
+    let carriers = Arc::new(ControlledCarriers::new(store.clone()));
+    let mut deps = SearchDependencies::new(store.clone(), projection.clone());
+    deps.carriers = carriers.clone();
+    let engine = SearchEngine::start(SearchConfig::new(root.clone(), VectorMode::Disabled), deps);
     engine.start_space(space.scope.clone()).unwrap();
     acknowledged(&store, &root, &space.scope, last).await;
+    let root_pin = owner_ctx
+        .clone()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: space.scope.space_id.clone(),
+            folder_id: folder.clone(),
+        })
+        .unwrap();
+    for (ctx, filter, text, expected) in [
+        (
+            owner_ctx.clone(),
+            None,
+            "rootchatmarker",
+            BTreeSet::from([space_chat, root_chat.clone()]),
+        ),
+        (
+            owner_ctx.clone(),
+            Some(folder.clone()),
+            "rootchatmarker",
+            BTreeSet::from([root_chat.clone()]),
+        ),
+        (
+            root_pin.clone(),
+            None,
+            "rootchatmarker",
+            BTreeSet::from([root_chat]),
+        ),
+        (
+            owner_ctx.clone(),
+            Some(folder.clone()),
+            "otherprojectterm",
+            BTreeSet::from([other_project_chat.clone()]),
+        ),
+        (
+            root_pin,
+            Some(folder.clone()),
+            "otherprojectterm",
+            BTreeSet::new(),
+        ),
+    ] {
+        let mut request = query(text);
+        request.include_chats = true;
+        request.folder = filter;
+        let hits = engine.search(ctx, request).await.unwrap().chat_hits;
+        assert_eq!(
+            hits.into_iter()
+                .map(|hit| hit.thread)
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+    }
     let mut req = query("rankingterm");
     req.include_chats = true;
     req.top_k = PageLimit::new(1).unwrap();
@@ -1907,10 +2000,10 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .unwrap();
     {
         let mut view = projection.snapshot.write().unwrap();
-        view.folder(destination, project);
-        view.advance(moved.receipt.seq());
+        view.folder(destination.clone(), project.clone());
+        view.advance(moved.receipt().unwrap().seq());
     }
-    let after = acknowledged(&store, &root, &space.scope, moved.receipt.seq()).await;
+    let after = acknowledged(&store, &root, &space.scope, moved.receipt().unwrap().seq()).await;
     assert_eq!(before.tantivy_commit, after.tantivy_commit);
     assert_files_unchanged(&old_files, &index);
     let moved = engine
@@ -1939,6 +2032,76 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         shared
     );
     let lifecycle_ctx = context(&space.scope, &owner);
+    // Only the second-ranked thread leaves. A third thread still proves
+    // truncation, although the first hit never changed.
+    let mut overflow = query("overflowmarker");
+    overflow.include_chats = true;
+    overflow.folder = Some(project);
+    let ranked = engine
+        .search(lifecycle_ctx.clone(), overflow.clone())
+        .await
+        .unwrap();
+    assert_eq!(ranked.chat_hits.len(), 3);
+    assert_eq!(ranked.chat_hits[1].thread, other_project_chat);
+    overflow.top_k = PageLimit::new(1).unwrap();
+    carriers.hold_hydrated_chat.store(true, Ordering::SeqCst);
+    let (page, ()) = tokio::join!(engine.search(lifecycle_ctx.clone(), overflow), async {
+        tokio::time::timeout(Duration::from_secs(3), carriers.chat_held.notified())
+            .await
+            .unwrap();
+        let change = store
+            .move_folder(
+                lifecycle_ctx.clone(),
+                mutation(
+                    &lifecycle_ctx,
+                    MoveFolder {
+                        folder: destination.clone(),
+                        new_parent: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        {
+            let mut view = projection.snapshot.write().unwrap();
+            view.folder(destination.clone(), folder.clone());
+            view.advance(change.receipt().unwrap().seq());
+        }
+        carriers.release_chat.notify_one();
+    });
+    let page = page.unwrap();
+    assert_eq!(page.chat_hits.len(), 1);
+    assert_eq!(page.chat_hits[0].thread, ranked.chat_hits[0].thread);
+    assert!(page.truncated);
+    let mut subtree = query("otherprojectterm");
+    subtree.include_chats = true;
+    subtree.folder = Some(destination);
+    carriers.hold_hydrated_chat.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(engine.search(lifecycle_ctx.clone(), subtree), async {
+        tokio::time::timeout(Duration::from_secs(3), carriers.chat_held.notified())
+            .await
+            .unwrap();
+        let change = store
+            .move_folder(
+                lifecycle_ctx.clone(),
+                mutation(
+                    &lifecycle_ctx,
+                    MoveFolder {
+                        folder: other_project.clone(),
+                        new_parent: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        {
+            let mut view = projection.snapshot.write().unwrap();
+            view.project(other_project.clone(), folder.clone());
+            view.advance(change.receipt().unwrap().seq());
+        }
+        carriers.release_chat.notify_one();
+    });
+    assert!(result.unwrap().chat_hits.is_empty());
     set_space_state(
         &store,
         &lifecycle_ctx,
@@ -2725,14 +2888,21 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
 
     let note_a = sample_note_id(tag + 1);
     let note_b = sample_note_id(tag + 2);
+    let note_c = sample_note_id(tag + 5);
     let (seeded, _) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             lease,
             &owner,
             vec![
-                note(&note_a, &moving_folder, "Note A", "exactauthshared"),
-                note(&note_b, &project, "Note B", "exactauthshared"),
+                note(
+                    &note_a,
+                    &moving_folder,
+                    "Note A",
+                    "exactauthshared exactauthshared exactauthshared rankshift rankshift rankshift",
+                ),
+                note(&note_b, &project, "Note B", "exactauthshared rankshift"),
+                note(&note_c, &moving_folder, "Note C", "rankshift rankshift"),
             ],
         )
         .await
@@ -2742,15 +2912,22 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     view.folder(moving_folder.clone(), project.clone());
     view.index(note_a.clone(), moving_folder.clone());
     view.index(note_b.clone(), project.clone());
+    view.index(note_c.clone(), moving_folder.clone());
     view.advance(seeded.last_seq);
     let projection = Arc::new(Projection {
         store: store.clone(),
         snapshot: RwLock::new(view),
-        live: RwLock::new(BTreeSet::from([note_a.clone(), note_b.clone()])),
+        live: RwLock::new(BTreeSet::from([
+            note_a.clone(),
+            note_b.clone(),
+            note_c.clone(),
+        ])),
     });
     let pages = Arc::new(HeldPages::new(store.clone()));
     let mut deps = SearchDependencies::new(store.clone(), projection.clone());
     deps.changes = pages.clone();
+    let carriers = Arc::new(ControlledCarriers::new(store.clone()));
+    deps.carriers = carriers.clone();
     let engine = SearchEngine::start(SearchConfig::new(root.clone(), VectorMode::Disabled), deps);
     engine.start_space(scope.clone()).unwrap();
     acknowledged(&store, &root, &scope, seeded.last_seq).await;
@@ -2769,20 +2946,197 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
 
     // Keep the base tree intact while A leaves P at the edited revision.
     pages.hold(seeded.last_seq);
-    let (edited, edited_revs) = store
-        .commit_synthetic_note_batch_for_test(
-            &scope,
-            lease,
-            &owner,
-            vec![note(
-                &note_a,
-                &root_folder,
-                "Moved edit A",
-                "exactauthshared exactauthshared exactauthshared",
-            )],
+    use notarium_core::ports::{PortFuture, SearchRecipient};
+    struct InProject(FolderId);
+    impl SearchRecipient for InProject {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                Ok(card
+                    .current_project()
+                    .is_some_and(|p| p.folder_id == self.0))
+            })
+        }
+    }
+    let mut scoped = query("exactauthshared");
+    scoped.folder = Some(project.clone());
+    scoped.top_k = PageLimit::new(1).unwrap();
+    let recipient = InProject(project.clone());
+    let first = engine
+        .search_for(owner_ctx.clone(), scoped.clone(), Some(&recipient))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.hits[0].card.document.provenance().reference().note_id,
+        note_a
+    );
+    assert!(first.truncated);
+    carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+    let (page, ()) = tokio::join!(
+        engine.search(project_viewer.clone(), scoped.clone()),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+                .await
+                .unwrap();
+            assert!(projection.live.write().unwrap().remove(&note_b));
+            carriers.release_notes.notify_one();
+        }
+    );
+    let page = page.unwrap();
+    assert!(projection.live.write().unwrap().insert(note_b.clone()));
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(
+        page.hits[0].card.document.provenance().reference().note_id,
+        note_a
+    );
+    assert!(!page.truncated);
+
+    // A broad reader using only a folder filter also needs the reserve
+    // of weak matches when the first hit leaves that folder after ranking.
+    let mut direct_fallback = scoped.clone();
+    direct_fallback.text = "exactauthshared absentterm anotherabsent".into();
+    carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+    let (broad, ()) = tokio::join!(engine.search(owner_ctx.clone(), direct_fallback), async {
+        tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+            .await
+            .unwrap();
+        assert!(projection.live.write().unwrap().remove(&note_a));
+        carriers.release_notes.notify_one();
+    });
+    assert!(projection.live.write().unwrap().insert(note_a.clone()));
+    let broad = broad.unwrap();
+    assert_eq!(broad.hits.len(), 1);
+    assert_eq!(
+        broad.hits[0].card.document.provenance().reference().note_id,
+        note_b
+    );
+
+    // Withdraw the first weak match after fallback admission, immediately
+    // before the projection port filters the candidates for hydration.
+    struct WithdrawFirst<'a>(&'a Projection, &'a NoteId);
+    impl SearchRecipient for WithdrawFirst<'_> {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                if &card.reference().note_id == self.1 {
+                    self.0.live.write().unwrap().remove(self.1);
+                }
+                Ok(true)
+            })
+        }
+    }
+    let mut fallback = scoped.clone();
+    fallback.text = "exactauthshared rankshift absentterm".into();
+    let remaining = engine
+        .search_for(
+            project_viewer.clone(),
+            fallback,
+            Some(&WithdrawFirst(&projection, &note_a)),
         )
         .await
         .unwrap();
+    assert!(projection.live.write().unwrap().insert(note_a.clone()));
+    assert_eq!(remaining.hits.len(), 1);
+    assert_eq!(
+        remaining.hits[0]
+            .card
+            .document
+            .provenance()
+            .reference()
+            .note_id,
+        note_b
+    );
+
+    // Lose the first two hits in one command. Cover the same race both
+    // before fetching their carriers and after the first body has arrived.
+    scoped.text = "rankshift".into();
+    let mut ranked = scoped.clone();
+    ranked.top_k = PageLimit::new(3).unwrap();
+    let before = engine
+        .search_for(owner_ctx.clone(), ranked, Some(&recipient))
+        .await
+        .unwrap();
+    assert_eq!(before.hits.len(), 3);
+    assert_eq!(
+        before.hits[2]
+            .card
+            .document
+            .provenance()
+            .reference()
+            .note_id,
+        note_b
+    );
+    carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+    let (direct, (late, (raced, (edited, edited_revs)))) = tokio::join!(
+        engine.search(project_viewer.clone(), scoped.clone()),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+                .await
+                .unwrap();
+            carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+            let late_query = scoped.clone();
+            tokio::join!(
+                engine.search_for(owner_ctx.clone(), late_query, Some(&recipient)),
+                async {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        carriers.note_read_held.notified(),
+                    )
+                    .await
+                    .unwrap();
+                    carriers.hold_before_hydration.store(true, Ordering::SeqCst);
+                    tokio::join!(
+                        engine.search_for(owner_ctx.clone(), scoped, Some(&recipient)),
+                        async {
+                            tokio::time::timeout(
+                                Duration::from_secs(3),
+                                carriers.note_read_held.notified(),
+                            )
+                            .await
+                            .unwrap();
+                            let (edited, edited_revs) = store
+                                .commit_synthetic_note_batch_for_test(
+                                    &scope,
+                                    lease,
+                                    &owner,
+                                    vec![
+                                        note(
+                                            &note_a,
+                                            &root_folder,
+                                            "Moved edit A",
+                                            "exactauthshared exactauthshared exactauthshared",
+                                        ),
+                                        note(
+                                            &note_b,
+                                            &project,
+                                            "Edited B",
+                                            "exactauthshared rankshift",
+                                        ),
+                                        note(&note_c, &root_folder, "Moved C", "rankshift"),
+                                    ],
+                                )
+                                .await
+                                .unwrap();
+                            carriers.release_notes.notify_waiters();
+                            (edited, edited_revs)
+                        }
+                    )
+                }
+            )
+        }
+    );
+    for raced in [raced, late, direct] {
+        let raced = raced.unwrap();
+        assert_eq!(raced.hits.len(), 1);
+        assert_eq!(
+            raced.hits[0].card.document.provenance().reference().note_id,
+            note_b
+        );
+    }
     let outside = engine
         .search(project_viewer.clone(), query("exactauthshared"))
         .await
@@ -2834,18 +3188,21 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     let mut viewer_req = query("exactauthshared");
     viewer_req.top_k = PageLimit::new(1).unwrap();
     viewer_req.causal = CausalBasis::Exact(ReceiptSet::new([edit_receipt.clone()]).unwrap());
+    carriers.reject_overlay_batch.store(true, Ordering::SeqCst);
     let top1 = engine
         .search(project_viewer.clone(), viewer_req.clone())
         .await
         .unwrap();
+    assert!(!carriers.reject_overlay_batch.load(Ordering::SeqCst));
     assert_eq!(top1.hits.len(), 1);
+    assert_eq!(top1.hits[0].card.title, "Edited B");
     assert_eq!(
         top1.hits[0].card.document.provenance().reference().note_id,
         note_b
     );
     viewer_req.top_k = PageLimit::new(10).unwrap();
     let all_allowed = engine
-        .search(project_viewer, viewer_req.clone())
+        .search(project_viewer.clone(), viewer_req.clone())
         .await
         .unwrap();
     assert_eq!(all_allowed.hits.len(), 1);
@@ -2878,30 +3235,110 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     // A note-only receipt following a folder move must wait for the new
     // structural cut even when the request omits the move receipt.
     pages.hold(returned.last_seq);
-    store
-        .move_folder(
-            owner_ctx.clone(),
-            mutation(
-                &owner_ctx,
-                MoveFolder {
-                    folder: moving_folder.clone(),
-                    new_parent: None,
-                },
-            ),
+    // The receipt precedes the move. Both candidates are in its overlay.
+    // Moving the first after preflight must leave the runner-up selectable.
+    let (overlay, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            lease,
+            &owner,
+            vec![
+                note(
+                    &note_a,
+                    &moving_folder,
+                    "Overlay A",
+                    "shiftedoverlay shiftedoverlay shiftedoverlay",
+                ),
+                note(&note_b, &project, "Overlay B", "shiftedoverlay"),
+            ],
         )
         .await
         .unwrap();
+    let mut exact = query("shiftedoverlay");
+    // The recipient alone restricts the result, with no folder or project pin.
+    exact.top_k = PageLimit::new(1).unwrap();
+    exact.causal = CausalBasis::Exact(
+        ReceiptSet::new([MutationReceiptToken::new(scope.clone(), overlay.last_seq).unwrap()])
+            .unwrap(),
+    );
+    struct PausedAdmission {
+        first: NoteId,
+        project: FolderId,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    impl SearchRecipient for PausedAdmission {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                let allowed = card
+                    .current_project()
+                    .is_some_and(|p| p.folder_id == self.project);
+                if card.reference().note_id == self.first && allowed {
+                    self.entered.notify_one();
+                    tokio::time::timeout(Duration::from_secs(3), self.resume.notified())
+                        .await
+                        .unwrap();
+                }
+                Ok(allowed)
+            })
+        }
+    }
+    let paused = PausedAdmission {
+        first: note_a.clone(),
+        project: project.clone(),
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    };
+    let (moved, ()) = tokio::join!(
+        engine.search_for(owner_ctx.clone(), exact, Some(&paused)),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), paused.entered.notified())
+                .await
+                .unwrap();
+            store
+                .move_folder(
+                    owner_ctx.clone(),
+                    mutation(
+                        &owner_ctx,
+                        MoveFolder {
+                            folder: moving_folder.clone(),
+                            new_parent: None,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            paused.resume.notify_one();
+        }
+    );
+    let moved = moved.unwrap();
+    assert_eq!(moved.hits.len(), 1);
+    assert_eq!(
+        moved.hits[0].card.document.provenance().reference().note_id,
+        note_b
+    );
     let (after_move, after_move_revs) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             lease,
             &owner,
-            vec![note(
-                &note_a,
-                &moving_folder,
-                "After move",
-                "afterfoldermovetoken",
-            )],
+            vec![
+                note(
+                    &note_a,
+                    &moving_folder,
+                    "After move",
+                    "afterfoldermovetoken historyoverflow",
+                ),
+                note(
+                    &note_b,
+                    &project,
+                    "B with historyoverflow",
+                    "historyoverflow historyoverflow historyoverflow historyoverflow",
+                ),
+            ],
         )
         .await
         .unwrap();
@@ -2920,7 +3357,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
 
     {
         let mut view = projection.snapshot.write().unwrap();
-        view.folder(moving_folder, root_folder.clone());
+        view.folder(moving_folder.clone(), root_folder.clone());
         view.advance(after_move.last_seq);
     }
     pages.release();
@@ -3023,7 +3460,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     let mut trashed_req = query("freshfoldertoken");
     trashed_req.folder = Some(created_folder);
     trashed_req.causal = CausalBasis::Exact(ReceiptSet::new([trash_receipt]).unwrap());
-    let mut short = owner_ctx;
+    let mut short = owner_ctx.clone();
     short.budget.remaining = Duration::from_millis(60);
     assert!(matches!(
         engine.search(short, trashed_req).await,
@@ -3032,6 +3469,105 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     projection.snapshot.write().unwrap().advance(trash_seq);
     pages.release();
     acknowledged(&store, &root, &scope, trash_seq).await;
+    // A enters P through a folder move. Its current text is visible, but
+    // becomes historical outside P after hydration and before delivery.
+    let moved = store
+        .move_folder(
+            owner_ctx.clone(),
+            mutation(
+                &owner_ctx,
+                MoveFolder {
+                    folder: moving_folder.clone(),
+                    new_parent: Some(project.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    {
+        let mut view = projection.snapshot.write().unwrap();
+        view.folder(moving_folder.clone(), project);
+        let moved_seq = moved.receipt().unwrap().seq();
+        view.advance(moved_seq);
+    }
+    let moved_seq = moved.receipt().unwrap().seq();
+    acknowledged(&store, &root, &scope, moved_seq).await;
+    pages.hold(moved_seq);
+    let request = query("afterfoldermovetoken");
+    let before = engine
+        .search(project_viewer.clone(), request.clone())
+        .await
+        .unwrap();
+    assert_eq!(before.hits.len(), 1);
+    let overlay = store
+        .read_note_revisions_for_overlay(
+            &ServiceAuthority::admit(ServicePurpose::Search),
+            project_viewer.clone(),
+            moved_seq,
+            vec![(note_a.clone(), after_move_revs[0].1.clone())],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
+        )
+        .await
+        .unwrap();
+    assert!(overlay[0].1.is_some());
+    carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+    let mut extra = query("historyoverflow");
+    extra.top_k = PageLimit::new(1).unwrap();
+    // A is also the extra match for B. Release both readers only after
+    // A becomes historical and loses its original grant.
+    let (overflow, (result, owner_result)) =
+        tokio::join!(engine.search(project_viewer.clone(), extra), async {
+            tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+                .await
+                .unwrap();
+            carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+            tokio::join!(
+                engine.search(project_viewer.clone(), request.clone()),
+                async {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        carriers.note_read_held.notified(),
+                    )
+                    .await
+                    .unwrap();
+                    // The narrow reader has loaded A. The owner has the same candidate
+                    // but will hydrate its text only after it becomes historical.
+                    carriers.hold_before_hydration.store(true, Ordering::SeqCst);
+                    let (owner_result, ()) =
+                        tokio::join!(engine.search(owner_ctx.clone(), request), async {
+                            tokio::time::timeout(
+                                Duration::from_secs(3),
+                                carriers.note_read_held.notified(),
+                            )
+                            .await
+                            .unwrap();
+                            store
+                                .commit_synthetic_note_batch_for_test(
+                                    &scope,
+                                    lease,
+                                    &owner,
+                                    vec![note(&note_a, &moving_folder, "Revised", "changed")],
+                                )
+                                .await
+                                .unwrap();
+                            carriers.release_notes.notify_waiters();
+                        });
+                    owner_result.unwrap()
+                }
+            )
+        });
+    pages.release();
+    assert!(result.unwrap().hits.is_empty());
+    let page = overflow.unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(
+        page.hits[0].card.document.provenance().reference().note_id,
+        note_b
+    );
+    assert!(!page.truncated);
+    assert_eq!(owner_result.hits.len(), 1);
+    let source = owner_result.hits[0].card.document.provenance();
+    assert_eq!(source.revision(), &after_move_revs[0].1);
     engine.shutdown().await;
 }
 
@@ -3709,39 +4245,48 @@ async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
         .await
         .unwrap()
         .scope;
-    store
-        .create_folder(CreateFolderSpec {
-            scope: scope.clone(),
-            active_epoch: epoch,
-            folder_id: proj.clone(),
-            parent: None,
-            slug: "p1".into(),
-            display_name: "P1".into(),
-            is_project: true,
-            project_slug: Some("p1".into()),
-            actor: owner.clone(),
-            timestamp: None,
-        })
-        .await
-        .unwrap();
+    let child = sample_folder_id(97);
+    for (folder, parent, slug) in [(&proj, &root, "p1"), (&child, &proj, "p2")] {
+        store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: epoch,
+                folder_id: folder.clone(),
+                parent: Some(parent.clone()),
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: true,
+                project_slug: Some(slug.into()),
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
     let nid = sample_note_id(95);
+    let nested = sample_note_id(96);
     let (written, _) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             epoch,
             &owner,
-            vec![note(&nid, &proj, "Project Hit", "embedtargetmarker")],
+            vec![
+                note(&nid, &proj, "Project Hit", "embedtargetmarker"),
+                note(&nested, &child, "Nested Hit", "embedtargetmarker"),
+            ],
         )
         .await
         .unwrap();
     let mut view = View::new(scope.clone(), root.clone());
     view.project(proj.clone(), root);
+    view.project(child.clone(), proj.clone());
     view.index(nid.clone(), proj.clone());
+    view.index(nested.clone(), child);
     view.advance(written.last_seq);
     let projection = Arc::new(Projection {
         store: store.clone(),
         snapshot: RwLock::new(view),
-        live: RwLock::new(BTreeSet::from([nid])),
+        live: RwLock::new(BTreeSet::from([nid, nested])),
     });
     let proj_ref = FolderRef {
         space_id: scope.space_id.clone(),
@@ -3773,16 +4318,19 @@ async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
     let mut req = query("embedtargetmarker");
     req.folder = Some(proj);
     req.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    let pinned = ctx.clone().restrict_to_project(&proj_ref).unwrap();
     let confined = SourceProjectRecipient {
         source_project: Some(proj_ref),
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let probe = engine
-                .search_for(ctx.clone(), req.clone(), Some(&confined))
+                .search_for(pinned.clone(), req.clone(), Some(&confined))
                 .await
                 .unwrap();
             if probe.degraded.is_none() {
+                assert_eq!(probe.hits.len(), 1);
+                assert_eq!(probe.hits[0].card.title, "Project Hit");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3796,21 +4344,26 @@ async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
         "project-confined caller must invoke remote query embedder"
     );
 
-    // Unconfined Space-wide caller (`source_project = Some(None)`) searching inside `p1`
-    // MUST NOT borrow `p1`'s project-only remote embedder consent.
+    // A folder filter still covers nested projects. Neither the filter nor a
+    // project-bound recipient turns a Space-wide grant into an exact pin.
     let unconfined = SourceProjectRecipient {
         source_project: None,
     };
-    let res = engine
-        .search_for(ctx, req, Some(&unconfined))
-        .await
-        .unwrap();
-    assert_eq!(res.hits.len(), 1);
-    assert!(
-        matches!(res.degraded, Some(SearchDegradation::ProviderUnavailable)),
-        "unconfined caller must degrade with ProviderUnavailable, got {:?}",
-        res.degraded
-    );
+    for (result, expected) in [
+        (engine.search(ctx.clone(), req.clone()).await, 2),
+        (
+            engine.search_for(ctx, req.clone(), Some(&confined)).await,
+            2,
+        ),
+        (engine.search_for(pinned, req, Some(&unconfined)).await, 1),
+    ] {
+        let result = result.unwrap();
+        assert_eq!(result.hits.len(), expected);
+        assert!(matches!(
+            result.degraded,
+            Some(SearchDegradation::ProviderUnavailable)
+        ));
+    }
     assert_eq!(
         provider.query_calls.load(Ordering::SeqCst),
         calls_before_unconfined,

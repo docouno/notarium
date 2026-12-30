@@ -1,20 +1,15 @@
-use notarium_core::{
-    error::{CommitEffect, OperationalFailure, RetryAdvice},
-    ids::SpaceSeq,
-    ports::{ChangeKind, ChangeRead, ChangeReadResult, ChatProposalWitness, EntityId, PageLimit},
-    receipt::{ChangeCursor, MutationReceiptToken},
-};
+use notarium_core::ports::{ChatProposalWitness, ClassEgressScope};
 
-use crate::mcp::{EgressTarget, derive_digest};
+use crate::mcp::EgressTarget;
 
 use super::*;
 
 type Source = (HistoryScope, NoteId);
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::mcp) enum ProposalLink {
-    Ready(LinkPlan),
+    Ready(Box<LinkPlan>),
     Rejected { error: String },
 }
 
@@ -36,14 +31,6 @@ fn human(call: &ToolCallContext<'_>) -> Result<(), PortError> {
         return Err(DomainError::AccessDenied.into());
     }
     Ok(())
-}
-
-pub(in crate::mcp) fn authorize_link_source_owner(
-    scope: &SpaceContext,
-    facts: &notarium_core::auth::ResourceFacts,
-) -> Result<(), PortError> {
-    super::super::super::note_tools::authorize_proposal_note_class(facts.class)?;
-    super::super::super::note_tools::authorize_note_write(scope, facts)
 }
 
 fn validate_single_link_input(input: &LinkInput) -> Result<(), PortError> {
@@ -80,7 +67,7 @@ pub(in crate::mcp) fn validate_link_proposal_input(
             }
             Ok(())
         }
-        _ => Err(DomainError::ResourceNotFound.into()),
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
 }
 
@@ -91,143 +78,135 @@ async fn authorize_confirmed_link(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     plan: &LinkPlan,
-) -> Result<DocClass, PortError> {
-    let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
+) -> Result<Option<ContentDigest>, PortError> {
+    match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
             super::super::super::note_tools::authorize_proposal_note_class(source.facts.class)?;
             super::super::super::note_tools::authorize_note_write(scope, &source.facts)?;
-            source.facts.class
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-            let class = authorize_trashed_replay_source(call, scope, &plan.source).await?;
+            let (class, _) = authorize_trashed_replay_source(call, scope, &plan.source).await?;
             super::super::super::note_tools::authorize_proposal_note_class(class)?;
-            class
         }
         Err(error) => return Err(error),
     };
-    if let Target::Stable { note, alias } = &plan.target {
-        let expected_rev = alias.as_ref().map(|alias| alias.revision.clone());
-        let found = call
-            .registry
-            .engine
-            .get_note_metadata(
-                scope.clone(),
-                GetNote {
-                    note: note.clone(),
-                    revision: expected_rev.clone(),
-                    causal: CausalBasis::Exact(ReceiptSet::default()),
-                },
-            )
-            .await?;
-        if found.metadata.reference().space_id != scope.scope().space_id
-            || found.metadata.reference().note_id != *note
-            || expected_rev
-                .as_ref()
-                .is_some_and(|rev| found.metadata.revision() != rev)
-            || super::super::super::note_tools::is_note_metadata_hidden(&found.metadata, true)
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
+    if let Target::Stable { note, alias, .. } = &plan.target {
         if let Some(alias) = alias {
-            let title = found
-                .provenance
-                .as_ref()
-                .map(|metadata| metadata.title.trim());
-            if title != Some(alias.title.as_str()) {
-                return Err(invalid(ValidationReason::SourceMismatch));
+            let digest = notarium_syntax::content_digest(&alias.title);
+            if resolve_link_label(call, scope, note, alias.revision.clone(), digest, true)
+                .await?
+                .is_none()
+            {
+                return Ok(Some(digest));
             }
+        } else {
+            metadata_snapshot(call, scope, note, None, ReceiptSet::default(), true).await?;
         }
     }
-    Ok(source_class)
+    Ok(None)
 }
 
 pub(in crate::mcp) async fn plan_links(
     call: &ToolCallContext<'_>,
     provider: &ToolCallContext<'_>,
-    name: ToolName,
     args: Value,
-) -> Result<
-    (
-        Vec<ProposalLink>,
-        std::collections::BTreeMap<SpaceId, super::super::super::ForeignSpaceWitnessKind>,
-    ),
-    PortError,
-> {
+    note_scope: Option<notarium_core::model::HistoryScope>,
+) -> Result<Vec<ProposalLink>, PortError> {
     human(call)?;
+    let name = provider.tool;
     let links = match name {
         ToolName::Link => vec![decode(args)?],
         ToolName::LinkMany => decode::<LinkManyInput>(args)?.links,
-        _ => return Err(DomainError::ResourceNotFound.into()),
+        _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
     if links.is_empty() || links.len() > 100 {
         return Err(invalid(ValidationReason::InvalidLimit));
     }
-    let record_foreign =
-        |map: &mut std::collections::BTreeMap<
-            SpaceId,
-            super::super::super::ForeignSpaceWitnessKind,
-        >,
-         space_id: SpaceId,
-         kind: super::super::super::ForeignSpaceWitnessKind| {
-            map.entry(space_id)
-                .and_modify(|cur| *cur = (*cur).max(kind))
-                .or_insert(kind);
-        };
-    let plan_checkpoint = provider.egress_checkpoint();
-    let mut observed_non_primary_spaces =
-        std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
-    let mut observed = BTreeMap::<Source, RevisionId>::new();
+    let mut invalidated_spaces = std::collections::HashSet::<SpaceId>::new();
+    let mut observed = BTreeMap::<Source, (RevisionId, Option<FolderId>)>::new();
+    enum CachedPreflight {
+        Single(Box<(SpaceContext, notarium_core::ports::CatalogNote)>),
+        Collision,
+        Hidden,
+    }
+    let mut source_preflight_cache = BTreeMap::<NoteId, CachedPreflight>::new();
     let mut planned = Vec::with_capacity(links.len());
     for link in links {
-        let item_checkpoint = provider.egress_checkpoint();
-        let mut item_non_primary_space: Option<(
-            SpaceId,
-            super::super::super::ForeignSpaceWitnessKind,
-        )> = None;
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
-            let (provider_scope, provider_note) = corpus::locate_note_preflight(provider, &source)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
-            let is_non_primary = provider
-                .auth
-                .pinned_write_space()
-                .is_some_and(|pin| pin != &provider_scope.scope().space_id);
-            if is_non_primary {
-                item_non_primary_space = Some((
-                    provider_scope.scope().space_id.clone(),
-                    super::super::super::ForeignSpaceWitnessKind::Metadata,
-                ));
-            }
+            let (provider_scope, provider_note) = if name == ToolName::Link {
+                let target_scope = note_scope
+                    .as_ref()
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                let provider_scope = provider.confined_space(target_scope.clone()).await?;
+                let provider_note =
+                    corpus::note_in_space_preflight(provider, &provider_scope, &source)
+                        .await
+                        .map_err(|err| provider.collapse_hidden(err))?;
+                (provider_scope, provider_note)
+            } else {
+                if !source_preflight_cache.contains_key(&source) {
+                    let entry = match corpus::locate_note_preflight(provider, &source)
+                        .await
+                        .map_err(|err| provider.collapse_hidden(err))
+                    {
+                        Ok((scope, note)) => CachedPreflight::Single(Box::new((scope, note))),
+                        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                            if diagnostic.reason == ValidationReason::ScopeMismatch =>
+                        {
+                            CachedPreflight::Collision
+                        }
+                        Err(err) if corpus::hidden(&err) => CachedPreflight::Hidden,
+                        Err(err) => return Err(err),
+                    };
+                    source_preflight_cache.insert(source.clone(), entry);
+                }
+                match source_preflight_cache.get(&source).expect("inserted above") {
+                    CachedPreflight::Single(found) => (found.0.clone(), found.1.clone()),
+                    CachedPreflight::Collision => {
+                        return Err(invalid(ValidationReason::ScopeMismatch));
+                    }
+                    CachedPreflight::Hidden => return Err(DomainError::ResourceNotFound.into()),
+                }
+            };
             corpus::admit_provider_note_read(provider, &provider_scope, &provider_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            if is_non_primary && provider_note.facts.class == DocClass::Skill {
-                item_non_primary_space = Some((
-                    provider_scope.scope().space_id.clone(),
-                    super::super::super::ForeignSpaceWitnessKind::Skill,
-                ));
-            }
-            let scope = call.space(provider_scope.scope().clone())?;
+            provider.record_class_scope(ClassEgressScope {
+                space_id: provider_scope.scope().space_id.clone(),
+                project: provider_note.facts.project.clone(),
+                class: provider_note.facts.class,
+            })?;
+            let scope = call.confined_space(provider_scope.scope().clone()).await?;
             let source_note = corpus::note_in_space(call, &scope, &source).await?;
+            if provider.is_in_app()
+                && invalidated_spaces.insert(provider_scope.scope().space_id.clone())
+            {
+                provider.invalidate_provider_selection(&provider_scope.scope().space_id);
+            }
+            let provider_scope = provider
+                .confine_scope(provider_scope)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            if is_non_primary && source_note.facts.class == DocClass::Skill {
-                item_non_primary_space = Some((
-                    provider_scope.scope().space_id.clone(),
-                    super::super::super::ForeignSpaceWitnessKind::Skill,
-                ));
-            }
-            super::super::super::note_tools::authorize_proposal_note_class(
-                source_note.facts.class,
-            )?;
-            super::super::super::note_tools::authorize_note_write(&scope, &source_note.facts)?;
-            let plan =
-                plan_link_located(call, Some(provider), scope, source_note, &link.edge, true)
-                    .await?;
+            provider.record_class_scope(ClassEgressScope {
+                space_id: provider_scope.scope().space_id.clone(),
+                project: source_note.facts.project.clone(),
+                class: source_note.facts.class,
+            })?;
+            let plan = plan_link_located(
+                call,
+                Some((provider, &provider_scope)),
+                scope,
+                source_note,
+                &link.edge,
+                true,
+            )
+            .await?;
             let revision = plan
                 .expected_revision
                 .clone()
@@ -235,7 +214,7 @@ pub(in crate::mcp) async fn plan_links(
             let source = (plan.scope.clone(), plan.source.clone());
             match observed.entry(source) {
                 std::collections::btree_map::Entry::Occupied(earlier)
-                    if earlier.get() != &revision =>
+                    if earlier.get().0 != revision =>
                 {
                     return Err(DomainError::RevisionConflict {
                         current: revision,
@@ -243,8 +222,13 @@ pub(in crate::mcp) async fn plan_links(
                     }
                     .into());
                 }
+                std::collections::btree_map::Entry::Occupied(earlier)
+                    if earlier.get().1 != plan.source_project =>
+                {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(revision);
+                    entry.insert((revision, plan.source_project.clone()));
                 }
                 std::collections::btree_map::Entry::Occupied(_) => (),
             }
@@ -253,267 +237,39 @@ pub(in crate::mcp) async fn plan_links(
         .await;
         match attempted {
             Ok(plan) => {
-                if let Some((space_id, kind)) = item_non_primary_space {
-                    record_foreign(&mut observed_non_primary_spaces, space_id, kind);
-                }
-                for skill_space in
-                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint)
-                {
-                    record_foreign(
-                        &mut observed_non_primary_spaces,
-                        skill_space,
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    );
-                }
-                planned.push(ProposalLink::Ready(plan));
+                planned.push(ProposalLink::Ready(Box::new(plan)));
             }
             Err(PortError::Domain(error))
                 if name == ToolName::LinkMany
                     && !provider.egress_overflowed()
-                    && !matches!(
-                        error,
-                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                    )
                     && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
                         error.clone(),
                     )) =>
             {
-                let item_skill_spaces =
-                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
-                provider.rollback_egress(item_checkpoint);
-                let mut item_witnesses = std::collections::BTreeMap::new();
-                if let Some((space_id, kind)) = item_non_primary_space {
-                    record_foreign(&mut observed_non_primary_spaces, space_id.clone(), kind);
-                    record_foreign(&mut item_witnesses, space_id, kind);
-                }
-                for skill_space in item_skill_spaces {
-                    record_foreign(
-                        &mut observed_non_primary_spaces,
-                        skill_space.clone(),
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    );
-                    record_foreign(
-                        &mut item_witnesses,
-                        skill_space,
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    );
-                }
-                for (space_id, kind) in item_witnesses {
-                    if let Err(witness_err) = provider.witness_foreign_space_error(&space_id, kind)
-                    {
-                        provider.rollback_egress(plan_checkpoint);
-                        for (foreign_space, foreign_kind) in &observed_non_primary_spaces {
-                            provider.witness_foreign_space_error(foreign_space, *foreign_kind)?;
-                        }
-                        return Err(witness_err);
-                    }
-                }
+                let code = provider.batch_domain_error_code(&error);
                 planned.push(ProposalLink::Rejected {
-                    error: error.code().to_owned(),
+                    error: code.to_owned(),
                 });
             }
-            Err(error) => {
-                let skill_spaces =
-                    provider.observed_non_primary_skill_spaces_since(&plan_checkpoint);
-                provider.rollback_egress(plan_checkpoint);
-                if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    if let Some((space_id, kind)) = item_non_primary_space {
-                        record_foreign(&mut observed_non_primary_spaces, space_id, kind);
-                    }
-                    for skill_space in skill_spaces {
-                        record_foreign(
-                            &mut observed_non_primary_spaces,
-                            skill_space,
-                            super::super::super::ForeignSpaceWitnessKind::Skill,
-                        );
-                    }
-                    for (space_id, kind) in &observed_non_primary_spaces {
-                        provider.witness_foreign_space_error(space_id, *kind)?;
-                    }
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         }
     }
     if planned
         .iter()
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
-        provider.rollback_egress(plan_checkpoint);
-        for (space_id, kind) in &observed_non_primary_spaces {
-            provider.witness_foreign_space_error(space_id, *kind)?;
-        }
         return Err(DomainError::ResourceNotFound.into());
     }
-    Ok((planned, observed_non_primary_spaces))
-}
-
-pub(super) async fn exact_link_revisions_batch(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    items: &[(NoteId, MutationReceiptToken)],
-) -> Result<BTreeMap<SpaceSeq, RevisionId>, PortError> {
-    if items.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    const PAGE_SIZE: u16 = 200;
-    let mut expected: BTreeMap<SpaceSeq, NoteId> = BTreeMap::new();
-    for (source, receipt) in items {
-        scope.scope().check(receipt.scope())?;
-        let seq = receipt.seq();
-        if seq == SpaceSeq::ZERO {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
-        if let Some(prev) = expected.get(&seq) {
-            if prev != source {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            }
-        } else {
-            expected.insert(seq, source.clone());
-        }
-    }
-    let mut spans: Vec<(SpaceSeq, SpaceSeq)> = Vec::new();
-    for &seq in expected.keys() {
-        if let Some(last) = spans.last_mut()
-            && seq.get() == last.1.get().saturating_add(1)
-        {
-            last.1 = seq;
-        } else {
-            spans.push((seq, seq));
-        }
-    }
-    let limit = PageLimit::new(PAGE_SIZE)?;
-    let mut resolved: BTreeMap<SpaceSeq, RevisionId> = BTreeMap::new();
-    for (span_start, span_end) in spans {
-        let mut after_seq = SpaceSeq::new(span_start.get() - 1)?;
-        loop {
-            let after = ChangeCursor {
-                scope: scope.scope().clone(),
-                after: after_seq,
-            };
-            let result = call
-                .registry
-                .engine
-                .read_changes(
-                    call.refresh_space(scope)?.with_preflight_taint(),
-                    ChangeRead::Log {
-                        after,
-                        through: span_end,
-                        limit,
-                    },
-                )
-                .await?;
-            let ChangeReadResult::Log(page) = result else {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            };
-            if page.cutoff != span_end || page.next.scope != *scope.scope() {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            }
-            for change in page.changes {
-                let seq = change.cursor.after;
-                if let Some(expected_source) = expected.get(&seq) {
-                    if change.cursor.scope != *scope.scope()
-                        || change.command_range.first_seq != seq
-                        || change.command_range.last_seq != seq
-                        || change.entity != EntityId::Note(expected_source.clone())
-                        || change.kind != ChangeKind::Edit
-                        || change.lifecycle != Lifecycle::Active
-                    {
-                        return Err(invalid(ValidationReason::SourceMismatch));
-                    }
-                    resolved.insert(seq, change.revision);
-                }
-            }
-            if page.complete {
-                break;
-            }
-            if page.next.after <= after_seq || page.next.after > span_end {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            }
-            after_seq = page.next.after;
-        }
-    }
-    if resolved.len() != expected.len() {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    Ok(resolved)
-}
-
-pub(super) async fn exact_link_revision(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    source: &NoteId,
-    receipt: &MutationReceiptToken,
-) -> Result<RevisionId, PortError> {
-    scope.scope().check(receipt.scope())?;
-    let seq = receipt.seq();
-    let after = ChangeCursor {
-        scope: receipt.scope().clone(),
-        after: SpaceSeq::new(seq.get() - 1)?,
-    };
-    let result = call
-        .registry
-        .engine
-        .read_changes(
-            call.refresh_space(scope)?.with_preflight_taint(),
-            ChangeRead::Log {
-                after,
-                through: seq,
-                limit: PageLimit::new(1)?,
-            },
-        )
-        .await?;
-    let ChangeReadResult::Log(page) = result else {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    };
-    if page.cutoff != seq || page.changes.len() != 1 || page.next.scope != *receipt.scope() {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    let change = page.changes.into_iter().next().expect("one result");
-    if change.cursor.scope != *receipt.scope()
-        || change.cursor.after != seq
-        || change.command_range.first_seq != seq
-        || change.command_range.last_seq != seq
-        || change.entity != EntityId::Note(source.clone())
-        || change.kind != ChangeKind::Edit
-        || change.lifecycle != Lifecycle::Active
-    {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    Ok(change.revision)
-}
-
-fn unknown(error: PortError) -> PortError {
-    super::super::super::note_tools::batch_operational_error(
-        "notarium.confirmed-link-receipt.v1",
-        error,
-        true,
-    )
-}
-
-fn post_commit_link_error(error: PortError) -> PortError {
-    match unknown(error) {
-        PortError::Domain(domain) => PortError::Unavailable(
-            OperationalFailure::new(
-                derive_digest(
-                    "notarium.confirmed-link-receipt.v1",
-                    &[domain.code().as_bytes()],
-                ),
-                CommitEffect::Unknown,
-                RetryAdvice::RetrySameCommand,
-                true,
-            )
-            .expect("same-command retry has durable identity"),
-        ),
-        other => other,
-    }
+    Ok(planned)
 }
 
 pub(in crate::mcp) async fn describe_links(
     call: &ToolCallContext<'_>,
     plans: &[ProposalLink],
 ) -> Result<Value, PortError> {
+    use crate::mcp::note_tools::{PreviewEndpoint, verify_preview_endpoints};
     human(call)?;
+    let mut groups = BTreeMap::<&HistoryScope, Vec<PreviewEndpoint<'_>>>::new();
     let mut output = Vec::with_capacity(plans.len());
     for (index, item) in plans.iter().enumerate() {
         let plan = match item {
@@ -523,29 +279,45 @@ pub(in crate::mcp) async fn describe_links(
                 continue;
             }
         };
-        let checked = async {
-            let scope = call.space(plan.scope.clone())?;
-            super::super::super::note_tools::authorize_proposal_note_class(
-                authorize(call, &scope, plan, false).await?,
-            )
-        }
-        .await;
-        match checked {
-            Ok(()) => (),
-            Err(PortError::Domain(error))
-                if !matches!(
-                    error,
-                    DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                ) =>
-            {
-                output.push(json!({"index": index, "ok": false, "error": error.code()}));
-                continue;
-            }
-            Err(error) => return Err(error),
+        // A ready step remains executable in the persisted plan. A failed
+        // recheck must stop preview, never display it as a rejected step.
+        let scope = call.confined_space(plan.scope.clone()).await?;
+        let (class, _) = authorize_source(
+            call,
+            &scope,
+            &plan.source,
+            plan.source_project.as_ref(),
+            false,
+        )
+        .await?;
+        authorize_target(call, &scope, &plan.target, false, None).await?;
+        super::super::super::note_tools::authorize_proposal_note_class(class)?;
+        let endpoints = groups.entry(&plan.scope).or_default();
+        endpoints.push(PreviewEndpoint {
+            note: &plan.source,
+            project: &plan.source_project,
+            source_revision: Some(
+                plan.expected_revision
+                    .as_ref()
+                    .ok_or(DomainError::ResourceNotFound)?,
+            ),
+        });
+        if let Target::Stable { note, project, .. } = &plan.target {
+            endpoints.push(PreviewEndpoint {
+                note,
+                project,
+                source_revision: None,
+            });
         }
         let target = match &plan.target {
-            Target::Stable { note, alias } => json!({
+            Target::Stable {
+                note,
+                project,
+                alias,
+                ..
+            } => json!({
                 "noteId": note,
+                "projectFolder": project,
                 "label": alias.as_ref().map(|alias| alias.title.as_str()),
             }),
             Target::Authored { name } => json!({"title": name}),
@@ -556,11 +328,16 @@ pub(in crate::mcp) async fn describe_links(
             "source": {
                 "spaceId": plan.scope.space_id,
                 "noteId": plan.source,
+                "projectFolder": plan.source_project,
                 "expectedRevision": plan.expected_revision,
             },
             "target": target,
             "relation": plan.relation,
         }));
+    }
+    for (history, endpoints) in groups {
+        let scope = call.confined_space(history.clone()).await?;
+        verify_preview_endpoints(call, &scope, &endpoints).await?;
     }
     Ok(json!({"links": output}))
 }
@@ -572,9 +349,10 @@ pub(in crate::mcp) async fn apply_links(
     witness: &ChatProposalWitness,
     mut step_identity: impl FnMut(u16, &HistoryScope) -> Result<CommandIdentity, PortError> + Send,
 ) -> Result<Value, PortError> {
+    const LABEL: &str = "notarium.confirmed-link-receipt.v1";
     human(call)?;
     if !matches!(name, ToolName::Link | ToolName::LinkMany) {
-        return Err(DomainError::ResourceNotFound.into());
+        return Err(invalid(ValidationReason::InvalidQuery));
     }
     let single = name == ToolName::Link;
     if plans.is_empty() || plans.len() > 100 || (single && plans.len() != 1) {
@@ -593,43 +371,54 @@ pub(in crate::mcp) async fn apply_links(
         };
         let source = (plan.scope.clone(), plan.source.clone());
         let attempt = async {
-            let scope = call.space(plan.scope.clone())?;
+            let scope = call.confined_space(plan.scope.clone()).await?;
             let ordinal =
                 u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
             let identity = step_identity(ordinal, &plan.scope)?;
             let pinned = scope
                 .clone()
-                .with_confirmed_chat_step(witness.clone(), &identity)?;
+                .with_confirmed_chat_step(witness.clone(), &identity)?
+                .with_confirmed_note_projects(
+                    notarium_core::ports::ConfirmedProject::from_option(
+                        plan.source_project.clone(),
+                    ),
+                    match &plan.target {
+                        Target::Stable { project, .. } => Some(
+                            notarium_core::ports::ConfirmedProject::from_option(project.clone()),
+                        ),
+                        Target::Authored { .. } => None,
+                    },
+                )?;
+            let proof = authorize_confirmed_link(call, &pinned, plan).await?;
             let pinned = call.fence_confirmed_effect(pinned).await?;
-            let _ = authorize_confirmed_link(call, &pinned, plan).await?;
-            let mut mutation = plan.mutation(identity);
-            mutation.preconditions.revision = Some(
-                applied
-                    .get(&source)
-                    .or(plan.expected_revision.as_ref())
-                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?
-                    .clone(),
-            );
-            let persisted = call.registry.engine.link(pinned, mutation).await?;
-            call.mark_committed();
-            if persisted.value.source != plan.source {
-                return Err(PortError::Unavailable(
-                    OperationalFailure::new(
-                        derive_digest("notarium.confirmed-link-receipt.v1", &[b"source_mismatch"]),
-                        CommitEffect::Unknown,
-                        RetryAdvice::RetrySameCommand,
-                        true,
+            let revision = applied
+                .get(&source)
+                .or(plan.expected_revision.as_ref())
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?
+                .clone();
+            let persisted = if let Some(digest) = proof {
+                call.registry
+                    .engine
+                    .replay_note_write(
+                        pinned,
+                        plan.proof_mutation(identity, digest, Some(revision)),
                     )
-                    .expect("same-command retry has durable identity"),
-                ));
-            }
-            // The committed note revision comes from the exact receipt event.
-            // A fresh tip read could include an intervening manual edit and
-            // accidentally authorize the next link on content never reviewed.
-            let revision = exact_link_revision(call, &scope, &plan.source, &persisted.receipt)
-                .await
-                .map_err(post_commit_link_error)?;
-            Ok::<_, PortError>(revision)
+                    .await?
+                    .ok_or(DomainError::ResourceNotFound)?
+            } else {
+                let mut mutation = plan.mutation(identity);
+                mutation.preconditions.revision = Some(revision);
+                call.registry.engine.link(pinned, mutation).await?
+            };
+            call.mark_write_outcome(persisted.replayed);
+            check_note_receipt(
+                LABEL,
+                &plan.scope,
+                &plan.source,
+                persisted.receipt.scope(),
+                &persisted.value.note,
+            )?;
+            Ok::<_, PortError>(persisted.value.revision)
         }
         .await;
         match attempt {
@@ -645,7 +434,7 @@ pub(in crate::mcp) async fn apply_links(
                         | DomainError::SpaceReadOnly
                         | DomainError::AbilityWriteForbidden,
                     ) => error,
-                    other => post_commit_link_error(other),
+                    other => finish_commit_receipt_error(LABEL, !call.has_real_commit(), other),
                 };
                 let fresh = call
                     .registry
@@ -672,24 +461,21 @@ pub(in crate::mcp) async fn apply_links(
                 output.push(result);
                 applied.insert(source, revision);
             }
-            Err(error) => {
-                match super::super::super::note_tools::batch_operational_error(
-                    "notarium.confirmed-link-receipt.v1",
-                    error,
-                    !applied.is_empty(),
-                ) {
-                    PortError::Domain(domain)
-                        if !single
-                            && !matches!(
-                                domain,
-                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                            ) =>
-                    {
-                        output.push(json!({"index": index, "ok": false, "error": domain.code()}));
-                    }
-                    other => return Err(other),
-                }
+            Err(error @ PortError::Domain(DomainError::AuthenticationFailed)) => return Err(error),
+            Err(error) if !PendingTaint::commits_on_error(&error) => {
+                return Err(if call.has_committed() {
+                    finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
+                } else {
+                    error
+                });
             }
+            Err(error) if !single => match call.map_write_error(LABEL, error) {
+                PortError::Domain(domain) => {
+                    output.push(json!({"index": index, "ok": false, "error": domain.code()}));
+                }
+                operational => return Err(operational),
+            },
+            Err(error) => return Err(call.map_write_error(LABEL, error)),
         }
     }
     Ok(json!({"results": output}))

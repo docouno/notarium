@@ -72,7 +72,7 @@ pub(super) async fn check(store: &CanonicalStore, scope: &HistoryScope, owner: &
         owner,
         RenameProject {
             folder: project.clone(),
-            name: "renamed-project".into(),
+            project_slug: Some("renamed-project".into()),
             display_name: Some("Renamed project".into()),
         },
     );

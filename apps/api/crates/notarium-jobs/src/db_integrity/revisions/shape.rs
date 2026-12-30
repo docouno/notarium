@@ -212,7 +212,7 @@ mod tests {
     fn data_before_kind(extra: &[u8]) -> Vec<u8> {
         let mut bytes = encode_msgpack(&serde_json::json!({
             "version": 1, "payload": {
-                "data": {"run_id": "legacyRun001", "last_seq": 1, "extra": null},
+                "data": {"run_id": "run_00000000000000000000000000000001", "last_seq": 1, "extra": null},
                 "kind": "agent_run"
             }
         }))
@@ -225,10 +225,30 @@ mod tests {
 
     #[test]
     fn ignored_contents_are_bounded_before_tagged_deserialization() {
-        let decode = |extra: &[u8]| metadata("agent_run", "legacyRun001", &data_before_kind(extra));
+        let valid = encode_msgpack(&serde_json::json!({
+            "version": 1, "payload": {
+                "data": {"run_id": "run_00000000000000000000000000000001", "last_seq": 1},
+                "kind": "agent_run"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            metadata("agent_run", "run_00000000000000000000000000000001", &valid),
+            Ok(RevisionMetadataPayload::AgentRun(_))
+        ));
+
+        let decode = |extra: &[u8]| {
+            metadata(
+                "agent_run",
+                "run_00000000000000000000000000000001",
+                &data_before_kind(extra),
+            )
+        };
+        // Small unknown fields pass the shape pre-scanner and are rejected by
+        // strict `deny_unknown_fields` deserialization (distinct from budget exhaustion).
         assert!(matches!(
             decode(&[0x91, 0xc0]),
-            Ok(RevisionMetadataPayload::AgentRun(_))
+            Err(err) if err != exhausted()
         ));
 
         let mut wide = vec![0xdd, 0, 0x30, 0, 0];
@@ -295,7 +315,7 @@ mod tests {
         let mut raw = data_before_kind(&[0xc0]);
         raw.push(0xc0);
         assert_eq!(
-            metadata("agent_run", "legacyRun001", &raw),
+            metadata("agent_run", "run_00000000000000000000000000000001", &raw),
             Err(invalid_history())
         );
     }
@@ -304,9 +324,9 @@ mod tests {
     fn note_metadata_enforces_msgpack_decode_limit() {
         let mut raw = encode_msgpack(&serde_json::json!({
             "version": 1, "payload": { "kind": "note", "data": {
-                "note_id": "legacyNote01", "parent_folder_id": "legacyRoot01", "is_root_child": true,
+                "note_id": "nt_00000000000000000000000000000001", "parent_folder_id": "fld_00000000000000000000000000000001", "is_root_child": true,
                 "slug": "history", "slug_fold": "history", "title": "",
-                "doc_class": "user-doc", "lifecycle": "Purged", "visibility_mask": 0,
+                "doc_class": "user-doc", "memory_slot": null, "lifecycle": "Purged", "visibility_mask": 0,
                 "byte_size": 0, "content_digest": null, "schema_revision": null,
                 "raw_fields": null, "evaluated_fields": {}, "diagnostics": []
             }}

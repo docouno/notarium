@@ -1296,7 +1296,7 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
     let write = SpaceContext::new(write_auth, target.clone(), make_budget()).unwrap();
     let anchor = store
         .resolve_folder_path(
-            write.clone(),
+            write.clone().restrict_to_project(&project).unwrap(),
             Some(project.folder_id.clone()),
             String::new(),
         )
@@ -1315,6 +1315,8 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
                 anchor_revision: anchor.revision.clone(),
                 anchor_path: anchor.path.clone(),
                 anchor_ancestors: anchor.ancestor_folders.clone(),
+                anchor_ancestor_revisions: anchor.ancestor_revisions.clone(),
+                anchor_project: anchor.project.clone(),
                 missing_suffix: String::new(),
                 move_source: None,
             })
@@ -1446,7 +1448,7 @@ async fn race_prepared_append(
     agent: &SpaceContext,
     request: &mut Mutation<AppendChat>,
 ) -> notarium_core::ports::ChatEntry {
-    use notarium_canonical::chats::preparation_test::pause_once;
+    use notarium_canonical::test_pause::pause_once;
     use tokio::sync::Barrier;
 
     let head = |leaf| {
@@ -1557,7 +1559,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
     };
     let account = || AccountContext::new(agent.auth().clone(), agent.budget.clone());
     let mut space_scope = BranchEgressScope::default();
-    space_scope.space_metadata.insert(scope.space_id.clone());
+    space_scope.record_space_metadata(scope.space_id.clone());
     let mut model_request = append(
         source.seq,
         ChatEntryKind::Model,
@@ -2012,9 +2014,9 @@ async fn secret_taint_proposal_and_cross_space_egress_cap(store: &CanonicalStore
     // each Space totals ~4.8 MiB (< 8 MiB, fast JSON parse) while combining both Spaces
     // totals ~9.6 MiB (> 8 MiB `MAX_AGGREGATE_EGRESS_ANCHOR_BYTES` -> `BudgetExceeded`).
     let mut delta_a = BranchEgressScope::default();
-    delta_a.space_metadata.insert(scope_a.space_id.clone());
+    delta_a.record_space_metadata(scope_a.space_id.clone());
     let mut delta_b = BranchEgressScope::default();
-    delta_b.space_metadata.insert(scope_b.space_id.clone());
+    delta_b.record_space_metadata(scope_b.space_id.clone());
     let entries_per_space = 20u16;
     let mut origins_a = Vec::new();
     let mut origins_b = Vec::new();
@@ -2070,7 +2072,10 @@ async fn secret_taint_proposal_and_cross_space_egress_cap(store: &CanonicalStore
                         },
                         revision: notarium_core::ids::RevisionId::from_bytes([0xf4; 16]),
                         digest: ContentDigest::from_bytes([0xf4; 32]),
-                        placement: None,
+                        placement: notarium_core::classes::NoteDisclosurePlacement {
+                            class: DocClass::UserDoc,
+                            project: None,
+                        },
                     }],
                     approved_abilities: None,
                 },
@@ -2755,21 +2760,6 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
         ThreadEntrySeq::ZERO,
     )
     .await;
-    store
-        .change_lifecycle(
-            make_budget(),
-            AccountCommandIdentity {
-                owner: owner.clone(),
-                actor: owner.clone(),
-                key: CommandKey::from_bytes([0xe7; 16]),
-                hash: ContentDigest::from_bytes([0xe7; 32]),
-                expected: notarium_core::ids::ControlRevision::ZERO,
-            },
-            shared_closing_scope.clone(),
-            SpaceLifecycle::Archived,
-        )
-        .await
-        .unwrap();
     let unrelated_run = sample_run_id(0xe6);
     let cross_grants = BTreeMap::from([
         (
@@ -2791,6 +2781,119 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
             },
         ),
     ]);
+    Box::pin(async {
+        use notarium_canonical::test_pause::pause_once;
+        use notarium_core::classes::ProviderOrigin;
+        let auth = || {
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([0xe9; 16]),
+                cross_grants.clone(),
+                true,
+            ))
+            .for_agent_run(
+                sample_run_id(0xe9),
+                primary_scope.space_id.clone(),
+                ChatAudience::Personal,
+                cross_grants.clone(),
+            )
+            .unwrap()
+        };
+        let projects = |history| ProviderOrigin::SpaceProjects {
+            history,
+            digest: ContentDigest::from_bytes([1; 32]),
+        };
+        let current = projects(shared_closing_scope.clone());
+        let mut stale = shared_closing_scope.clone();
+        stale.incarnation = sample_incarnation(0xe9);
+        let old = projects(stale);
+        for origins in [vec![current.clone(), old.clone()], vec![old, current]] {
+            let agent = auth();
+            let lease = store
+                .acquire_egress(
+                    AccountContext::new(agent.clone(), make_budget()),
+                    ProviderEgressRequest {
+                        origins,
+                        primary: primary_scope.clone(),
+                        project: None,
+                        extra_spaces: BTreeSet::new(),
+                        project_folders: BTreeSet::new(),
+                        approved_abilities: None,
+                    },
+                    Cancellation::default(),
+                )
+                .await;
+            assert_validation_err(
+                &lease.map(|_| ()),
+                ValidationReason::HistoryIncarnationMismatch,
+            );
+            assert!(!agent.taint().is_tainted());
+        }
+        // One note guarantees a second transaction for the thread phase.
+        store
+            .create_note(
+                owner_ctx(&shared_closing_scope, owner.clone()),
+                next_mutation(
+                    &shared_closing_scope,
+                    &owner,
+                    CreateNote {
+                        note: sample_note_id(0xe9),
+                        parent: None,
+                        slug: "seed-boundary".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Seed boundary".into(),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let agent = auth();
+        let ctx =
+            SpaceContext::new(agent.clone(), shared_closing_scope.clone(), make_budget()).unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let page = pause_once(
+            barrier.clone(),
+            store.read_changes(
+                ctx,
+                ChangeRead::Seed {
+                    scope: shared_closing_scope.clone(),
+                    cutoff: None,
+                    limit: PageLimit::new(8).unwrap(),
+                },
+            ),
+        );
+        let close = async {
+            barrier.wait().await;
+            store
+                .change_lifecycle(
+                    make_budget(),
+                    AccountCommandIdentity {
+                        owner: owner.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([0xe7; 16]),
+                        hash: ContentDigest::from_bytes([0xe7; 32]),
+                        expected: notarium_core::ids::ControlRevision::ZERO,
+                    },
+                    shared_closing_scope.clone(),
+                    SpaceLifecycle::Archived,
+                )
+                .await
+                .unwrap();
+            barrier.wait().await;
+        };
+        let (read, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(page, close)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            read,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        assert_eq!(agent.taint().bits(), TAINT_EXTERNAL_SPACE);
+    })
+    .await;
     let unrelated_agent_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
         owner.clone(),
         GrantId::from_bytes([0xe6; 16]),
@@ -2842,4 +2945,463 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
         .await
         .unwrap();
     assert_eq!(closing_ok.outcome, FinishChatRunOutcome::Cleared);
+}
+
+#[tokio::test]
+async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
+    let root = TempDataRoot::new("chat-anchor-invariants-and-v1-calls");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(0xb7), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, owner, thread) =
+        setup(&store, 0xb7, SpaceKind::Personal, ChatThreadKind::Personal).await;
+    let ctx = owner_ctx(&scope, owner.clone());
+
+    // 1. Submit initial human entry via `submit_user_chat_input` so we can test
+    //    `StoredCommittedChatEntryV1::verify_replayed` on `Appended` replay.
+    let submit_cmd = SubmitUserChatInput {
+        identity: CommandIdentity {
+            scope: scope.clone(),
+            actor: owner.clone(),
+            key: CommandKey::from_bytes([0xb7; 16]),
+            hash: ContentDigest::from_bytes([0xb7; 32]),
+        },
+        id: PendingInputId::from_bytes([0xb7; 16]),
+        thread: thread.clone(),
+        expected_leaf: ThreadEntrySeq::ZERO,
+        body: "hello".into(),
+        mentions_agent: false,
+    };
+    let submitted = store
+        .submit_user_chat_input(ctx.clone(), submit_cmd.clone())
+        .await
+        .unwrap();
+    let SubmitUserChatOutcome::Appended(human) = submitted else {
+        panic!("expected Appended outcome on idle thread");
+    };
+    let run_id = AgentRunId::from_bytes([0xb7; 16]);
+    let agent_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0xb7; 16]),
+        ctx.auth().spaces().clone(),
+        false,
+    ))
+    .for_agent_run(
+        run_id.clone(),
+        scope.space_id.clone(),
+        ChatAudience::Personal,
+        ctx.auth().spaces().clone(),
+    )
+    .unwrap();
+    let agent_ctx = SpaceContext::new(agent_auth, scope.clone(), make_budget()).unwrap();
+    store
+        .claim_active_run(
+            agent_ctx.clone(),
+            ClaimChatRun {
+                thread: thread.clone(),
+                run: run_id.clone(),
+                expected_leaf: human.value.seq,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Append a Model entry with a single v1 tool call.
+    let valid_call = CommandKey::from_bytes([0xb8; 16]);
+    let other_call = CommandKey::from_bytes([0xb9; 16]);
+    let mut parent_scope = BranchEgressScope::default();
+    parent_scope.record_space_metadata(scope.space_id.clone());
+    let model = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: human.value.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("calling tool".into()),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(valid_call.to_string()).unwrap(),
+                        name: "get_note".into(),
+                        arguments: BTreeMap::new(),
+                    }],
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: Some(parent_scope.clone()),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // 2. Legacy CommandKey is rejected at the strict v1 type boundary.
+    for legacy_key in ["abcdefghijkl", "0123456789abcdef"] {
+        assert!(
+            CommandKey::parse(legacy_key).is_err(),
+            "legacy CommandKey {legacy_key} must be rejected at parse boundary"
+        );
+    }
+
+    // 3. Proposal referencing a call_id NOT in parent ModelTurn.tool_calls must fail
+    //    (with a valid proposed_effect + tainted so prepare passes and reaches
+    //    `find_proposal_model_entry_tx`), while the declared `valid_call` succeeds.
+    let bad_prop_err = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: other_call.clone(),
+                    },
+                    body: ChatInputBody::Text("proposed".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect_err("proposal call_id absent from parent ModelTurn.tool_calls must fail");
+    assert!(
+        matches!(
+            bad_prop_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "expected ValidationFailed(InvalidState) for orphan proposal call_id, got {bad_prop_err:?}"
+    );
+    let ok_inline_prop = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: valid_call.clone(),
+                    },
+                    body: ChatInputBody::Text("proposed valid".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect("proposal referencing declared inline ModelTurn call_id must succeed")
+        .value;
+
+    // Commit a valid Tool entry with an expanded egress anchor, followed by a
+    // Model entry with `egress_delta: None` that indirectly inherits the Tool's anchor.
+    let mut child_scope = parent_scope.clone();
+    child_scope.insert_class_scope(notarium_core::ports::ClassEgressScope {
+        space_id: scope.space_id.clone(),
+        project: None,
+        class: DocClass::UserDoc,
+    });
+    let tool_cmd = next_mutation(
+        &scope,
+        &owner,
+        AppendChat {
+            thread: thread.clone(),
+            parent: ok_inline_prop.seq,
+            kind: ChatEntryKind::Tool {
+                call_id: valid_call,
+            },
+            body: ChatInputBody::Text("tool output".into()),
+            tool_calls: Vec::new(),
+            interruption: None,
+            compacts_through: None,
+            proposed_diff: None,
+            proposed_effect: None,
+            referenced_notes: Vec::new(),
+            egress_delta: Some(child_scope),
+            tainted: false,
+        },
+    );
+    let tool = store
+        .append_chat(agent_ctx.clone(), tool_cmd.clone())
+        .await
+        .unwrap()
+        .value;
+    let inherited_model = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: tool.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("inherited follow-up".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // 3b. CAS-backed ModelTurn (>32 KiB body stored out-of-line in CAS,
+    //     inline_text IS NULL): proposal call_id verification must still reject
+    //     an undeclared call_id and accept the declared call_id.
+    let cas_valid_call = CommandKey::from_bytes([0xba; 16]);
+    let cas_model = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: inherited_model.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("m".repeat(40 * 1024)),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(cas_valid_call.to_string()).unwrap(),
+                        name: "create_note".into(),
+                        arguments: BTreeMap::new(),
+                    }],
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .expect("large >32 KiB CAS-backed ModelTurn must commit")
+        .value;
+    let cas_bad_err = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: cas_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: other_call,
+                    },
+                    body: ChatInputBody::Text("cas orphan proposal".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect_err("proposal call_id absent from CAS-backed ModelTurn.tool_calls must fail");
+    assert!(
+        matches!(
+            cas_bad_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "expected ValidationFailed(InvalidState) for CAS-backed orphan proposal call_id, got {cas_bad_err:?}"
+    );
+    let _cas_ok_prop = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: cas_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: cas_valid_call,
+                    },
+                    body: ChatInputBody::Text("cas valid proposal".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect("proposal referencing declared CAS-backed ModelTurn call_id must succeed")
+        .value;
+
+    let db_path = root.data_root().canonical();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+
+    // 4. Tampering `human_origin = 0` on a `kind = 'human'` entry must fail read_chat_contents.
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 0 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            thread.as_str(),
+            human.value.seq.get() as i64
+        ],
+    )
+    .unwrap();
+    let human_origin_err = store
+        .read_chat_contents(
+            ctx.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: tool.seq,
+                entries: vec![human.value.seq, tool.seq],
+            },
+        )
+        .await
+        .expect_err("kind='human' with human_origin=0 must fail closed");
+    assert!(
+        matches!(human_origin_err, PortError::Internal(_)),
+        "expected Internal on human_origin=0 for human entry, got {human_origin_err:?}"
+    );
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 1 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            thread.as_str(),
+            human.value.seq.get() as i64
+        ],
+    )
+    .unwrap();
+
+    // 5. Tampering `human_origin = 1` on a `branch_egress_json` anchor must fail closed.
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 1 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![scope.space_id.as_str(), thread.as_str(), model.seq.get() as i64],
+    )
+    .unwrap();
+    let anchor_human_err = store
+        .read_chat_contents(
+            ctx.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: model.seq,
+                entries: vec![model.seq],
+            },
+        )
+        .await
+        .expect_err("anchor with human_origin=1 must fail closed");
+    assert!(
+        matches!(anchor_human_err, PortError::Internal(_)),
+        "expected Internal on anchor with human_origin=1, got {anchor_human_err:?}"
+    );
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 0 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![scope.space_id.as_str(), thread.as_str(), model.seq.get() as i64],
+    )
+    .unwrap();
+
+    // 6. Replaying `append_chat` for `tool_cmd` succeeds cleanly.
+    let intact_tool_replay = store
+        .append_chat(agent_ctx.clone(), tool_cmd.clone())
+        .await
+        .expect("intact append_chat replay must succeed");
+    assert!(intact_tool_replay.replayed);
+    assert_eq!(intact_tool_replay.value.seq, tool.seq);
+
+    // 6e. Pre-tx >32 KiB CAS `ModelTurn` verification must gate on AgentRun
+    //     and admission before reading the CAS blob or staging thread taint:
+    //     a non-AgentRun caller with an orphan proposal call_id against the
+    //     CAS-backed ModelTurn must get `AccessDenied` (not `InvalidState`)
+    //     and keep clean taint.
+    let non_agent_ctx = SpaceContext::new(
+        ctx.auth().with_staged_taint(),
+        scope.clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    let non_agent_err = store
+        .append_chat(
+            non_agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: cas_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: CommandKey::from_bytes([0xde; 16]),
+                    },
+                    body: ChatInputBody::Text("non-agent cas proposal".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect_err("non-AgentRun proposal against CAS-backed ModelTurn must fail admission");
+    assert!(
+        matches!(
+            non_agent_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ),
+        "expected InvalidAuthority (not InvalidState) for non-AgentRun CAS proposal, got {non_agent_err:?}"
+    );
+    assert!(
+        !non_agent_ctx.auth().taint().has_external_read(),
+        "rejected non-AgentRun CAS proposal must not stage thread taint"
+    );
+
+    // 7. Replaying `submit_user_chat_input` (`Appended`) succeeds cleanly.
+    drop(conn);
+    let SubmitUserChatOutcome::Appended(replayed_human) = store
+        .submit_user_chat_input(ctx, submit_cmd)
+        .await
+        .expect("intact submit_user_chat_input replay must succeed")
+    else {
+        panic!("expected Appended outcome on replay");
+    };
+    assert!(replayed_human.replayed);
+    assert_eq!(replayed_human.value.seq, human.value.seq);
+
+    runtime.shutdown().await.unwrap();
 }

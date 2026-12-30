@@ -79,6 +79,14 @@ impl ControlOperationsRow {
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
+        let command = Command::new(
+            pending.identity(),
+            "change-space-lifecycle",
+            (&pending.scope, pending.lifecycle),
+        )?;
+        if pending.event != command.revocation_event_id(0) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         Ok((pending, receipt))
     }
 }
@@ -210,10 +218,10 @@ impl ControlService {
             return Err(access_denied());
         }
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,saved,enqueued,replayed)=budget.run(async {
             let actor=user(tx.inner_mut(),ctx.auth().principal().as_str()).await?;
             self.live_human(tx.inner_mut(),ctx.auth(),&actor).await?;
-            if let Some((revision,saved))=command.replay::<ResultOperation>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            if let Some((revision,saved))=command.replay::<ResultOperation>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
             let current=admission(tx.inner_mut(),&ctx.scope().space_id,true).await?;
             expect_space(&current,request.expected)?;
             require_owner_for_lifecycle(tx.inner_mut(),ctx.auth(),&ctx.scope().space_id,&current.state).await?;
@@ -221,7 +229,7 @@ impl ControlService {
             let now=self.clock.now_ms()?;
             let revision=next(current.revision)?;
             let epoch=next(current.admission_epoch)?;
-            let event=super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Space(ctx.scope().space_id.clone()),RevocationReason::SpaceClosed,epoch,now).await?;
+            let event=super::outbox::enqueue_at(tx.inner_mut(),command.revocation_event_id(0),RevocationSelector::Space(ctx.scope().space_id.clone()),RevocationReason::SpaceClosed,epoch,now).await?;
             execute!(tx.inner_mut(),"UPDATE space_admission SET state='closing',revision=$1,admission_epoch=$2 WHERE space_id=$3","UPDATE v1_control.space_admission SET state='closing',revision=$1,admission_epoch=$2 WHERE space_id=$3";revision,epoch,ctx.scope().space_id.as_str())?;
             let id=RequestId::from_bytes(token::random()?);
             let pending=PendingLifecycle{version:1,owner:ctx.auth().principal().clone(),key:command.identity.key.clone(),hash:digest,expected:request.expected,scope:ctx.scope().clone(),lifecycle:request.lifecycle,revision,epoch,event:event.clone()};
@@ -232,10 +240,14 @@ impl ControlService {
             let enqueued = vec![event.clone()];
             let saved=SavedResult{value:ResultOperation{operation:id.clone()},events:vec![event]};
             command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&id),now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
         let delivered_locally = !enqueued.is_empty();
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
         let current =
             Box::pin(self.finish_lifecycle(&budget, &saved.value.operation, delivered_locally))
                 .await?;
@@ -256,6 +268,7 @@ impl ControlService {
                 history: current.history,
                 last_seq: current.last_seq,
             },
+            replayed,
         })
     }
     pub(super) async fn resume_pending_lifecycles(

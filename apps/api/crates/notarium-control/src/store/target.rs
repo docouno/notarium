@@ -76,22 +76,25 @@ macro_rules! impl_parse_brand {
 }
 
 impl_parse_brand!(
-    InstallationId,
     PrincipalId,
     SpaceId,
+    KeyId,
+    FolderId,
+    NoteId,
+    ChatThreadId,
+    EpisodeId,
+    InstallationId,
     AuthSessionId,
     OAuthGrantId,
     OAuthFamilyId,
-    KeyId,
     CredentialId,
     ProviderResourceId,
     ModelProfileId,
-    FolderId,
     AgentRunId,
-    NoteId,
-    ChatThreadId,
     ScheduleId,
-    EpisodeId,
+    RequestId,
+    CommandKey,
+    ContextSetId,
 );
 
 macro_rules! check_col {
@@ -113,6 +116,9 @@ macro_rules! check_col {
     };
     (hex12, $val:expr) => {
         hex12($val)
+    };
+    (opt_hex12, $val:expr) => {
+        $val.as_deref().map_or(Ok(0), hex12)
     };
     (key_hash, $val:expr) => {
         key_hash($val)
@@ -303,7 +309,11 @@ macro_rules! target_tables {
         pub enum TargetRecord {
             $(
                 $variant {
-                    $( $(#[$col_meta])* $col: $col_ty, )+
+                    $(
+                        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required")]
+                        $(#[$col_meta])*
+                        $col: $col_ty,
+                    )+
                 },
             )+
         }
@@ -317,7 +327,12 @@ macro_rules! target_tables {
         }
 
         #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-        #[serde(tag = "table", content = "key", rename_all = "snake_case")]
+        #[serde(
+            tag = "table",
+            content = "key",
+            rename_all = "snake_case",
+            deny_unknown_fields
+        )]
         pub enum TargetPosition {
             $(
                 $variant {
@@ -573,7 +588,7 @@ target_tables! {
             password_hash: Option<String> => opt_text,
             is_admin: i64 => num,
             disabled_at: Option<i64> => num,
-            personal_space_id: Option<String> => opt_text,
+            personal_space_id: Option<String> => opt_id(SpaceId),
             revision: i64 => num,
             metadata_revision: i64 => num,
             auth_version: i64 => num,
@@ -795,7 +810,7 @@ target_tables! {
             expires_at: i64 => num,
             used_at: Option<i64> => num,
             revoked_at: Option<i64> => num,
-            rotated_to: Option<String> => opt_text,
+            rotated_to: Option<String> => opt_hex12,
         ]
         pk(sqlite_order: "token_id", pg_order: "token_id COLLATE \"C\"", sqlite_gt: "token_id > $1", pg_gt: "token_id COLLATE \"C\" > $1", limit_param: "$2"): [
             token_id: String,
@@ -813,7 +828,7 @@ target_tables! {
             token_hash: Vec<u8> => blob,
             grant_id: String => id(OAuthGrantId),
             family_id: Option<String> => opt_id(OAuthFamilyId),
-            refresh_id: Option<String> => opt_text,
+            refresh_id: Option<String> => opt_hex12,
             resource_uri: String => text,
             scope: String => text,
             selected_spaces: Option<String> => opt_text,
@@ -853,7 +868,7 @@ target_tables! {
     },
     OidcTransactions (OidcTransactionsRow, "oidc_transactions") {
         cols("transaction_id,state_hash,nonce_hash,flow_context_hash,key_id,issuer,client_id,redirect_uri,purpose,bound_user,browser_binding_hash,expires_at,consumed_at,created_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14"): [
-            transaction_id: String => text,
+            transaction_id: String => id(RequestId),
             state_hash: Vec<u8> => blob,
             nonce_hash: Vec<u8> => blob,
             flow_context_hash: Vec<u8> => blob,
@@ -862,7 +877,7 @@ target_tables! {
             client_id: String => text,
             redirect_uri: String => text,
             purpose: String => text,
-            bound_user: Option<String> => opt_text,
+            bound_user: Option<String> => opt_id(PrincipalId),
             browser_binding_hash: Vec<u8> => blob,
             expires_at: i64 => num,
             consumed_at: Option<i64> => num,
@@ -1028,12 +1043,12 @@ target_tables! {
     },
     ProviderCallLog (ProviderCallLogRow, "provider_call_log") {
         cols("call_id,owner_id,principal,run_id,scope_id,intent_key,request_hash,resource_id,credential_id,policy_epochs,participating_spaces,model_id,reserved_tokens,bucket_keys,delivery_state,outcome,usage_source,input_tokens,output_tokens,diagnostic,dispatch_owner,created_at,settled_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23"): [
-            call_id: String => text,
+            call_id: String => id(RequestId),
             owner_id: String => id(PrincipalId),
-            principal: String => text,
+            principal: String => id(PrincipalId),
             run_id: Option<String> => opt_id(AgentRunId),
             scope_id: String => text,
-            intent_key: String => text,
+            intent_key: String => id(CommandKey),
             request_hash: Vec<u8> => blob,
             resource_id: String => id(ProviderResourceId),
             credential_id: Option<String> => opt_id(CredentialId),
@@ -1048,7 +1063,7 @@ target_tables! {
             input_tokens: Option<i64> => num,
             output_tokens: Option<i64> => num,
             diagnostic: Option<String> => opt_text,
-            dispatch_owner: Option<String> => opt_text,
+            dispatch_owner: Option<String> => opt_id(RequestId),
             created_at: i64 => num,
             settled_at: Option<i64> => num,
         ]
@@ -1378,7 +1393,7 @@ target_tables! {
             claimed_schedule_revision: i64 => num,
             reserved_next_slot: Option<i64> => num,
             approved_skills: String => text,
-            keeper_log_id: Option<String> => opt_id(ChatThreadId),
+            keeper_log_id: String => id(ChatThreadId),
             keeper_project_folder_id: Option<String> => opt_id(FolderId),
             status: String => text,
             started_at: i64 => num,
@@ -1459,6 +1474,7 @@ target_tables! {
             event_id: String,
         ]
         indexes(|r| {
+            crate::service::validate_revocation_event_row(&r)?;
             validate_index(r.event_id.len())?;
             validate_index(8 + 8 + r.event_id.len())?;
             if r.delivered_at.is_none() {

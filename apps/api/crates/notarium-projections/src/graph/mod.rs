@@ -29,14 +29,27 @@ pub(crate) trait GraphAdjacency {
     fn note_id_str(&self, node: u32) -> Option<&str>;
     fn outgoing(&self, node: u32) -> impl Iterator<Item = u32> + Send + '_;
     fn incoming(&self, node: u32) -> impl Iterator<Item = u32> + Send + '_;
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>>;
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey>;
 
     fn cluster_members(&self, cluster: &ClusterId) -> DomainResult<Option<Bitmap>> {
-        let target = ClusterKey::from_borrowed(cluster);
+        let Some(target) = ClusterKey::try_from_id(cluster) else {
+            return Ok(None);
+        };
         let members = (0..self.node_count())
             .filter(|&node| self.cluster_key(node) == Some(target))
             .collect::<Bitmap>();
         Ok((!members.is_empty()).then_some(members))
+    }
+
+    fn visible_cluster_members(
+        &self,
+        cluster: &ClusterId,
+        authorized: &Bitmap,
+    ) -> DomainResult<Bitmap> {
+        // A cluster without an authorized member is indistinguishable from a missing one.
+        self.cluster_members(cluster)?
+            .filter(|members| authorized.and_cardinality(members) != 0)
+            .ok_or(DomainError::ResourceNotFound)
     }
 }
 
@@ -69,7 +82,7 @@ impl GraphAdjacency for IndexView {
         self.incoming(node)
     }
 
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>> {
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey> {
         self.cluster_key(node)
     }
 
@@ -119,9 +132,9 @@ impl GraphAdjacency for SettledGraph<'_> {
         self.index.incoming(node)
     }
 
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>> {
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey> {
         match self.settlement {
-            Some(settlement) => settlement.cluster(node).map(ClusterKey::from_borrowed),
+            Some(settlement) => settlement.cluster(node).and_then(ClusterKey::try_from_id),
             None => self.index.cluster_key(node),
         }
     }
@@ -185,11 +198,11 @@ impl GraphAdjacency for GraphBuild<'_> {
             .copied()
     }
 
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>> {
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey> {
         self.sections
             .clusters
             .get(node as usize)
-            .and_then(|entry| entry.as_ref().map(ClusterKey::from_borrowed))
+            .and_then(|entry| entry.as_ref().and_then(ClusterKey::try_from_id))
     }
 }
 
@@ -266,14 +279,7 @@ pub(crate) fn plan_graph(
                 eligible.to_mut().and_inplace(scope);
             }
             if let Some(cluster) = cluster {
-                let members = adjacency
-                    .cluster_members(cluster)?
-                    .ok_or(DomainError::ResourceNotFound)?;
-                // Require at least one authorized note in the cluster so callers
-                // cannot probe existence of unauthorized clusters.
-                if authorized.and_cardinality(&members) == 0 {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+                let members = adjacency.visible_cluster_members(cluster, authorized)?;
                 eligible.to_mut().and_inplace(&members);
             }
             let hidden = authorized.cardinality() - eligible.cardinality();
@@ -298,7 +304,7 @@ fn superclusters(
     hidden: u64,
     scan: &mut GraphScan<'_>,
 ) -> Result<GraphPlan, PortError> {
-    let mut cluster_slots = HashMap::<ClusterKey<'_>, usize>::new();
+    let mut cluster_slots = HashMap::<ClusterKey, usize>::new();
     let mut clusters: Vec<(ClusterId, Bitmap)> = Vec::new();
     let mut unclustered = 0u64;
     for dense in visible.iter() {

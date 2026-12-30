@@ -88,14 +88,14 @@ impl ControlStore {
                 async {
                     operation.configure(&mut tx).await?;
                     match &mut tx {
-                        Transaction::Sqlite(tx) => sqlx::query_as::<_, (i64, String)>(
-                            "SELECT epoch_version,state FROM v1_storage_epoch WHERE singleton=1",
+                        Transaction::Sqlite(tx) => sqlx::query_as::<_, (i64, String, String)>(
+                            "SELECT epoch_version,installation_id,state FROM v1_storage_epoch WHERE singleton=1",
                         )
                         .fetch_optional(&mut **tx)
                         .await
                         .map_err(database),
-                        Transaction::Postgres(tx) => sqlx::query_as::<_, (i64, String)>(
-                            "SELECT epoch_version,state FROM v1_control.v1_storage_epoch WHERE singleton=1",
+                        Transaction::Postgres(tx) => sqlx::query_as::<_, (i64, String, String)>(
+                            "SELECT epoch_version,installation_id,state FROM v1_control.v1_storage_epoch WHERE singleton=1",
                         )
                         .fetch_optional(&mut **tx)
                         .await
@@ -105,8 +105,11 @@ impl ControlStore {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        if epoch != Some((1, "ready".into())) {
-            return Err(invalid(ValidationReason::InvalidState));
+        match epoch {
+            Some((1, installation_id, state)) if state == "ready" => {
+                notarium_core::ids::InstallationId::parse(&installation_id)?;
+            }
+            _ => return Err(invalid(ValidationReason::InvalidState)),
         }
         let exported_bytes = Arc::new(AtomicU64::new(0));
         let bytes = exported_bytes.clone();

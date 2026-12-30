@@ -8,6 +8,28 @@ extern crate self as notarium_canonical;
 
 use std::{future::Future, pin::Pin};
 
+#[cfg(feature = "test-support")]
+pub mod test_pause {
+    use std::{cell::Cell, future::Future, sync::Arc};
+    use tokio::sync::Barrier;
+
+    tokio::task_local! {
+        static PAUSE: Cell<Option<Arc<Barrier>>>;
+    }
+
+    /// Pause once between transactions so tests can interleave a second operation.
+    pub async fn pause_once<T>(barrier: Arc<Barrier>, command: impl Future<Output = T>) -> T {
+        PAUSE.scope(Cell::new(Some(barrier)), command).await
+    }
+
+    pub(crate) async fn pause() {
+        if let Ok(Some(barrier)) = PAUSE.try_with(Cell::take) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+}
+
 pub mod backup;
 pub mod blobs;
 mod catalog;
@@ -47,6 +69,7 @@ pub use backup::{
 
 #[cfg(feature = "test-support")]
 pub use catalog::MEMORY_UNDONE_SLOT_SQL;
+pub use catalog::memory::fixed_note_id;
 pub use changes::{
     BroadcastSignal as SpaceSignal, ChangedNoteSummaryV1, CommittedTargets, EFFECT_CODEC_V1,
     EffectBodyV1, EffectEnvelopeV1, ProjectionCatalogSubscription, StoredAwaitReasonV1,
@@ -91,8 +114,8 @@ pub use peers::{
 pub use projection_fence::FenceCensusFixture;
 pub use projection_fence::{
     FenceMemoryUsage, LiveDenseLookup, LiveLifecycleFence, LiveNoteStatus, LiveReadPermit,
-    LiveSpaceHandle, ProjectionErasures, ProjectionOwnerIdentity, ProjectionOwnerWitness,
-    ProjectionRedactedEntry, StoppedProjectionOwner,
+    LiveSpaceHandle, PreparedPlacementFilter, ProjectionErasures, ProjectionOwnerIdentity,
+    ProjectionOwnerWitness, ProjectionRedactedEntry, StoppedProjectionOwner,
 };
 #[cfg(feature = "test-support")]
 pub use projection_read::{PROJECTION_RANKS_BATCH_PG_SQL, PROJECTION_RANKS_BATCH_SQLITE_SQL};

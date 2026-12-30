@@ -15,9 +15,11 @@ struct SavedScheduleReceipt {
     id: ScheduleId,
     owner: PrincipalId,
     approved_skills: Vec<AbilityRef>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     paused_reason: Option<SchedulePauseReason>,
     revision: ControlRevision,
     config_revision: ControlRevision,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     next_slot: Option<Timestamp>,
 }
 
@@ -33,15 +35,24 @@ impl ControlCommandsRow {
     pub(in crate::service) fn check_schedule_receipt(&self, raw: &str) -> Result<(), PortError> {
         let saved: SavedResult<Option<SavedScheduleReceipt>> =
             crate::store::values::closed_json(raw)?;
+        let expected_event = crate::service::commands::command_revocation_event_id(
+            &self.owner,
+            &self.actor,
+            &self.command_key,
+            &self.request_hash,
+            &self.target,
+            0,
+        );
         let receipt = match (self.target.as_str(), saved.value, saved.events.as_slice()) {
-            ("delete-schedule", None, [_]) => return Ok(()),
+            ("delete-schedule", None, [event]) if *event == expected_event => return Ok(()),
             ("create-schedule", Some(value), [])
                 if value.next_slot.is_some() && value.revision == value.config_revision =>
             {
                 value
             }
-            ("update-schedule", Some(value), [_])
-                if value.config_revision > ControlRevision::ZERO
+            ("update-schedule", Some(value), [event])
+                if *event == expected_event
+                    && value.config_revision > ControlRevision::ZERO
                     && value.config_revision <= value.revision =>
             {
                 value
@@ -125,6 +136,11 @@ impl ControlService {
         change: Change,
     ) -> PortFuture<'a, ControlCommit<Option<AgentSchedule>>> {
         Box::pin(async move {
+            match &change {
+                Change::Create(input) => ScheduleId::parse(input.id.as_str())?,
+                Change::Update(input) => ScheduleId::parse(input.schedule.as_str())?,
+                Change::Delete(input) => ScheduleId::parse(input.schedule.as_str())?,
+            };
             ctx.auth().authorize_human_management()?;
             command.require(ctx.auth().principal(), ctx.auth().principal())?;
             let budget = OperationBudget::new(ctx.budget.clone());
@@ -287,7 +303,7 @@ impl ControlService {
                 command.replay::<Option<SavedScheduleReceipt>>(tx.inner_mut()).await?
             {
                 let replayed = replay_schedule(saved.value, change)?;
-                return Ok((revision, replayed, saved.events, Vec::new()));
+                return Ok((revision, replayed, saved.events, Vec::new(), true));
             }
             expect_revision(&owner,command.identity.expected)?;
             let now = self.clock.now_ms()?;
@@ -535,7 +551,19 @@ impl ControlService {
             let revision = next(owner.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
             let mut events = Vec::new();
-            if let Some(schedule_version) = revoke {events.push(super::super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Schedule(id.clone()),RevocationReason::PermissionChanged,schedule_version,now).await?);}
+            if let Some(schedule_version) = revoke {
+                events.push(
+                    super::super::outbox::enqueue_at(
+                        tx.inner_mut(),
+                        command.revocation_event_id(0),
+                        RevocationSelector::Schedule(id.clone()),
+                        RevocationReason::PermissionChanged,
+                        schedule_version,
+                        now,
+                    )
+                    .await?,
+                );
+            }
             let revision = ControlRevision::new(revision as u64)?;
             let saved_receipt = committed_schedule.as_ref().map(|info| SavedScheduleReceipt {
                 id: info.id.clone(),
@@ -552,22 +580,27 @@ impl ControlService {
             };
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             let enqueued = events.clone();
-            Ok((revision,committed_schedule,events,enqueued))
+            Ok((revision,committed_schedule,events,enqueued,false))
         },CommitEffect::NotCommitted).await;
-            let (revision, committed_value, events, enqueued) = match body_res {
+            let (revision, committed_value, events, enqueued, replayed) = match body_res {
                 Ok(values) => values,
                 Err(err) => {
                     write_budget.rollback_tx(tx).await;
                     return Err(err);
                 }
             };
-            self.commit_revocations(tx, &write_budget, &enqueued)
-                .await?;
+            if replayed {
+                write_budget.rollback_tx(tx).await;
+            } else {
+                self.commit_revocations(tx, &write_budget, &enqueued)
+                    .await?;
+            }
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;
             Ok(ControlCommit {
                 revision,
                 value: committed_value,
+                replayed,
             })
         })
     }
@@ -590,6 +623,7 @@ impl ControlService {
             value: commit
                 .value
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
+            replayed: commit.replayed,
         })
     }
     pub async fn update_schedule(
@@ -611,6 +645,7 @@ impl ControlService {
             value: commit
                 .value
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
+            replayed: commit.replayed,
         })
     }
     pub async fn delete_schedule(
@@ -625,6 +660,7 @@ impl ControlService {
         Ok(ControlCommit {
             revision: commit.revision,
             value: (),
+            replayed: commit.replayed,
         })
     }
 }

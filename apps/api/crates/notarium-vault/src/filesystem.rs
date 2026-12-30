@@ -1,5 +1,6 @@
 //! Capability-scoped access to a private data root and an optional Markdown vault.
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{File, TryLockError},
     io::{self, Read, Write},
@@ -20,7 +21,7 @@ mod recovery;
 mod roots;
 #[cfg(test)]
 #[forbid(unsafe_code)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -33,7 +34,7 @@ use windows as platform;
 
 pub(crate) use recovery::CaptureCleanup;
 pub(crate) fn open_private_state_dir(parent: &Dir, name: &str) -> io::Result<Dir> {
-    let dir = roots::open_or_create_private_dir(parent, OsStr::new(name))?;
+    let (dir, _) = roots::open_or_create_private_dir(parent, OsStr::new(name))?;
     platform::verify_private_dir(&dir)?;
     Ok(dir)
 }
@@ -42,6 +43,84 @@ pub(crate) fn open_existing_private_state_dir(parent: &Dir, name: &OsStr) -> io:
     platform::require_same_mount(parent, &dir)?;
     platform::verify_private_dir(&dir)?;
     Ok(dir)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedGenerationDir {
+    space_dir: String,
+    generation_dir: String,
+    space_identity: FileIdentity,
+    generation_identity: FileIdentity,
+    created: bool,
+}
+
+impl PreparedGenerationDir {
+    pub(crate) fn prepare(
+        private: &Dir,
+        space_dir: String,
+        generation_dir: String,
+    ) -> io::Result<Self> {
+        let space = open_private_state_dir(private, &space_dir)?;
+        let space_identity = platform::directory_identity(&space)?;
+        let gen_name = OsStr::new(&generation_dir);
+        let (dir, created) = roots::open_or_create_private_dir(&space, gen_name)?;
+        let generation_identity = match platform::verify_private_dir(&dir)
+            .and_then(|()| platform::directory_identity(&dir))
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                if created && let Ok(opened_id) = platform::directory_identity(&dir) {
+                    drop(dir);
+                    let _ = roots::remove_verified_empty_dir(&space, gen_name, opened_id);
+                }
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            space_dir,
+            generation_dir,
+            space_identity,
+            generation_identity,
+            created,
+        })
+    }
+
+    pub(crate) fn verify(&self, private: &Dir) -> io::Result<()> {
+        let space = open_existing_private_state_dir(private, OsStr::new(&self.space_dir))?;
+        if platform::directory_identity(&space)? != self.space_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private vault state directory was replaced",
+            ));
+        }
+        let dir = open_existing_private_state_dir(&space, OsStr::new(&self.generation_dir))?;
+        if platform::directory_identity(&dir)? != self.generation_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private vault generation directory was replaced",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cleanup_empty(&self, private: &Dir) {
+        if !self.created {
+            return;
+        }
+        let Ok(space) = platform::open_child_dir(private, OsStr::new(&self.space_dir)) else {
+            return;
+        };
+        if platform::require_same_mount(private, &space).is_err()
+            || platform::directory_identity(&space).ok() != Some(self.space_identity)
+        {
+            return;
+        }
+        let _ = roots::remove_verified_empty_dir(
+            &space,
+            OsStr::new(&self.generation_dir),
+            self.generation_identity,
+        );
+    }
 }
 pub use roots::{ValidatedRoots, platform_data_root};
 
@@ -175,15 +254,31 @@ pub(crate) struct VaultEntry {
     pub(crate) fingerprint: EntryFingerprint,
 }
 
+#[derive(Default)]
+pub(crate) struct SiblingInventory {
+    // None marks a key with more than one distinct spelling.
+    spellings: HashMap<String, Option<OsString>>,
+}
+
+impl SiblingInventory {
+    pub(crate) fn has_alias(&self, name: &OsStr) -> bool {
+        self.spellings
+            .get(&logical_name(name))
+            .is_some_and(|spelling| spelling.as_deref() != Some(name))
+    }
+}
+
 macro_rules! publication_types {
     ($visibility:vis) => {
         #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+        #[serde(deny_unknown_fields)]
         $visibility struct FileIdentity {
             $visibility volume: u64,
             $visibility file: u128,
         }
 
         #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(deny_unknown_fields)]
         $visibility struct FileStamp {
             $visibility identity: FileIdentity,
             $visibility size: u64,
@@ -272,7 +367,9 @@ macro_rules! slot_methods {
             {
                 return Err(invalid("invalid filesystem operation id"));
             }
-            Ok(target.with_file_name(format!("{STAGE_PREFIX}{operation_id}")))
+            let slot = target.with_file_name(format!("{STAGE_PREFIX}{operation_id}"));
+            validate_relative_path(&slot)?;
+            Ok(slot)
         }
 
         /// Writes an exclusive sibling. The caller records the intent before calling
@@ -611,6 +708,46 @@ impl VaultDir {
         Ok(platform::file_name_matches(&file, leaf)?.then_some(kind))
     }
 
+    /// Return the alias verdict for this leaf and only cache a complete listing.
+    pub(crate) fn scan_sibling_aliases(
+        &self,
+        path: &Path,
+    ) -> io::Result<(bool, Option<SiblingInventory>)> {
+        let (parent, leaf) = split_target(path)?;
+        let Some(dir) = self.open_dir_exact(parent)? else {
+            return Ok((false, None));
+        };
+        let mut inventory = SiblingInventory::default();
+        for entry in dir.entries()? {
+            let entry = match present(entry) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
+                // A single-leaf scan would have stopped at the earlier alias.
+                Err(_) if inventory.has_alias(leaf) => return Ok((true, None)),
+                Err(error) => return Err(error),
+            };
+            let actual = entry.file_name();
+            let Some(name) = actual.to_str() else {
+                continue;
+            };
+            let key = if name.is_ascii() {
+                name.to_ascii_lowercase()
+            } else {
+                lookup_key(name)
+            };
+            inventory
+                .spellings
+                .entry(key)
+                .and_modify(|spelling| {
+                    if spelling.as_ref() != Some(&actual) {
+                        *spelling = None;
+                    }
+                })
+                .or_insert(Some(actual));
+        }
+        Ok((inventory.has_alias(leaf), Some(inventory)))
+    }
+
     /// Returns only a held directory whose components have the requested spelling.
     fn open_dir_exact(&self, path: &Path) -> io::Result<Option<Dir>> {
         validate_relative_path(path)?;
@@ -662,16 +799,18 @@ impl VaultDir {
     }
 
     pub(crate) fn validate_publication_path(&self, path: &Path) -> io::Result<()> {
-        validate_relative_path(path)?;
-        #[cfg(target_os = "linux")]
+        const PLACEHOLDER: &str =
+            "0000000000000000000000000000000000000000000000000000000000000000";
+        let slot = Self::operation_slot(path, PLACEHOLDER)?;
+        #[cfg(unix)]
         {
-            let placeholder = "0".repeat(64);
-            let slot = Self::operation_slot(path, &placeholder)?;
             let length = |path: &Path| self.path.join(path).as_os_str().as_encoded_bytes().len();
             if length(path).max(length(&slot)) >= libc::PATH_MAX as usize {
                 return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
             }
         }
+        #[cfg(not(unix))]
+        let _ = slot;
         Ok(())
     }
 
@@ -854,6 +993,7 @@ impl VaultDir {
         expected: &FileStamp,
         before_namespace_change: impl FnOnce(),
     ) -> io::Result<Withdrawal> {
+        self.validate_publication_path(target)?;
         let Some((parent, target_name, slot_name)) = present(self.publication_names(target, slot))?
         else {
             return Ok(Withdrawal::Missing);
@@ -1059,10 +1199,13 @@ fn logical_name(name: &OsStr) -> String {
     lookup_key(name.to_str().expect("validated UTF-8 name"))
 }
 
-fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Result<()> {
+fn has_alias_entry(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Result<bool> {
     let key = logical_name(name);
     for entry in parent.entries()? {
-        let actual = entry?.file_name();
+        let Some(entry) = present(entry)? else {
+            continue;
+        };
+        let actual = entry.file_name();
         if actual != name
             && Some(actual.as_os_str()) != former
             && actual.to_str().is_some_and(|actual| {
@@ -1075,8 +1218,15 @@ fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Resul
                 }
             })
         {
-            return Err(conflict("case or Unicode filename collision"));
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Result<()> {
+    if has_alias_entry(parent, name, former)? {
+        return Err(conflict("case or Unicode filename collision"));
     }
     Ok(())
 }

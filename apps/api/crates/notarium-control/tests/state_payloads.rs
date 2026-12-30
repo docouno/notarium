@@ -70,9 +70,11 @@ async fn payloads(pg: bool) {
                 class: DocClass::UserDoc,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
     let call_id_str = RequestId::from_bytes([20; 16]).to_string();
@@ -149,7 +151,13 @@ async fn payloads(pg: bool) {
                 expires_at: 300_000,
                 claimed_schedule_revision: 0,
                 approved_skills: "[]".into(),
-                keeper_log_id: None,
+                keeper_log_id: notarium_control::service::schedule_log_id(
+                    &schedule_id,
+                    &owner,
+                    &space,
+                    None,
+                )
+                .to_string(),
                 keeper_project_folder_id: None,
                 reserved_next_slot: Some(reserved_next_slot),
                 status: "claimed".into(),
@@ -318,6 +326,35 @@ async fn payloads(pg: bool) {
             ),
         ));
     }
+    let mut invalid_keeper_log = make_run(
+        AgentRunId::from_bytes([36; 16]).to_string(),
+        1_700_000_012_000,
+        1_700_000_013_000,
+        base_history.clone(),
+    );
+    if let TargetRecord::AgentScheduleRuns {
+        ref mut keeper_log_id,
+        ..
+    } = invalid_keeper_log
+    {
+        *keeper_log_id = String::new();
+    }
+    cases.push(("empty keeper_log_id", vec![], invalid_keeper_log));
+    let wrong_space_history = serde_json::to_string(&HistoryScope {
+        space_id: SpaceId::from_bytes([99; 16]),
+        incarnation: HistoryIncarnation::from_bytes([1; 16]),
+    })
+    .unwrap();
+    cases.push((
+        "mismatched history_scope space_id",
+        vec![],
+        make_run(
+            AgentRunId::from_bytes([37; 16]).to_string(),
+            1_700_000_014_000,
+            1_700_000_015_000,
+            wrong_space_history,
+        ),
+    ));
     let mut accepted = vec![];
     for (i, (label, mut prefix, row)) in cases.into_iter().enumerate() {
         prefix.push(TargetRecord::Favorites {
@@ -334,14 +371,54 @@ async fn payloads(pg: bool) {
             .await
             .unwrap();
         import.append(&prefix).await.unwrap();
-        if import.append(&[row]).await.is_ok() {
-            import.finish().await.unwrap();
-            accepted.push((i, label));
-        } else {
-            assert!(
-                import.finish().await.is_err(),
-                "a failed page cannot later commit"
-            );
+        let append_res = import.append(&[row]).await;
+        match label {
+            "empty keeper_log_id" => {
+                let err = append_res.expect_err("empty keeper_log_id must fail in append");
+                assert!(
+                    matches!(
+                        err,
+                        notarium_core::error::PortError::Domain(
+                            notarium_core::DomainError::ValidationFailed { ref diagnostic }
+                        ) if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
+                    ),
+                    "expected ValidationReason::InvalidId for empty keeper_log_id, got {err:?}"
+                );
+                assert!(
+                    import.finish().await.is_err(),
+                    "a failed page cannot later commit"
+                );
+            }
+            "mismatched history_scope space_id" => {
+                append_res
+                    .expect("mismatched history_scope space_id is cross-table and fails in finish");
+                let err = import
+                    .finish()
+                    .await
+                    .expect_err("mismatched history_scope space_id must fail in finish");
+                assert!(
+                    matches!(
+                        err,
+                        notarium_core::error::PortError::Domain(
+                            notarium_core::DomainError::ValidationFailed { ref diagnostic }
+                        ) if diagnostic.reason
+                            == notarium_core::error::ValidationReason::InvalidState
+                    ),
+                    "expected ValidationReason::InvalidState for mismatched history_scope space_id, got {err:?}"
+                );
+            }
+            _ => {
+                if append_res.is_ok() {
+                    if import.finish().await.is_ok() {
+                        accepted.push((i, label));
+                    }
+                } else {
+                    assert!(
+                        import.finish().await.is_err(),
+                        "a failed page cannot later commit"
+                    );
+                }
+            }
         }
     }
     assert!(
@@ -448,7 +525,7 @@ async fn payloads(pg: bool) {
             request_key: "not-a-command-key".into(),
             request_hash: vec![0x52; 32],
             operation: "create_note".into(),
-            safe_result: "{}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: "write".into(),
             expires_at: 1000,
             state: "committed".into(),
@@ -460,7 +537,7 @@ async fn payloads(pg: bool) {
             request_key: valid_key.clone(),
             request_hash: vec![0x52; 32],
             operation: "create_note".into(),
-            safe_result: "{}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: "bogus".into(),
             expires_at: 1000,
             state: "committed".into(),
@@ -472,7 +549,7 @@ async fn payloads(pg: bool) {
             request_key: valid_key.clone(),
             request_hash: vec![0x52; 32],
             operation: "create_note".into(),
-            safe_result: "{}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: "write".into(),
             expires_at: 1000,
             state: "committed".into(),
@@ -484,7 +561,7 @@ async fn payloads(pg: bool) {
             request_key: valid_key.clone(),
             request_hash: vec![0x52; 32],
             operation: "x".repeat(129),
-            safe_result: "{}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: "write".into(),
             expires_at: 1000,
             state: "committed".into(),
@@ -496,7 +573,7 @@ async fn payloads(pg: bool) {
             request_key: valid_key.clone(),
             request_hash: vec![0x52; 16],
             operation: "create_note".into(),
-            safe_result: "{}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: "write".into(),
             expires_at: 1000,
             state: "committed".into(),
@@ -508,7 +585,7 @@ async fn payloads(pg: bool) {
             request_key: valid_key.clone(),
             request_hash: vec![0x52; 32],
             operation: "create_note".into(),
-            safe_result: "{}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: "write".into(),
             expires_at: 1000,
             state: "tentative".into(),
@@ -520,7 +597,7 @@ async fn payloads(pg: bool) {
             request_key: valid_key.clone(),
             request_hash: vec![0x52; 32],
             operation: "create_note".into(),
-            safe_result: "{}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: "write".into(),
             expires_at: 1000,
             state: "shared".into(),
@@ -548,7 +625,7 @@ async fn payloads(pg: bool) {
         request_key: valid_key,
         request_hash: vec![0x52; 32],
         operation: "create_note".into(),
-        safe_result: "{}".into(),
+        safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
         effect: "write".into(),
         expires_at: 1000,
         state: "committed".into(),

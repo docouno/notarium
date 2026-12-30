@@ -14,10 +14,10 @@ use notarium_control::{
 use notarium_core::{
     DomainError,
     auth::*,
-    classes::DocClass,
+    classes::{AbilityKind, DocClass},
     error::{PortError, ValidationReason},
     ids::*,
-    model::{FolderRef, NoteRef},
+    model::{FolderRef, Lifecycle, NoteRef},
     ports::{control::*, *},
 };
 use provider::*;
@@ -208,11 +208,12 @@ async fn instance_space_and_ability_mutes(pg: bool) {
     let sys_id = AbilityIdentity::System {
         name: "research".into(),
     };
+    let space_note = NoteRef {
+        space_id: shared_space.clone(),
+        note_id: NoteId::from_bytes([51; 16]),
+    };
     let note_id = AbilityIdentity::Note {
-        note: NoteRef {
-            space_id: shared_space.clone(),
-            note_id: NoteId::from_bytes([51; 16]),
-        },
+        note: space_note.clone(),
     };
     let inst_note_id = AbilityIdentity::Note {
         note: NoteRef {
@@ -234,7 +235,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         input: SetAbilityMute {
             ability: sys_id.clone(),
             muted: true,
-            expected_revision: None,
+            expected: None,
         },
     };
     let c1 = service
@@ -256,7 +257,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: note_id.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -270,7 +271,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: inst_note_id.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -300,7 +301,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: inst_note_id.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -317,7 +318,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: note_id.clone(),
                         muted: true,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -356,7 +357,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: sys_id.clone(),
                         muted: false,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -420,7 +421,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: sys_id.clone(),
                         muted: false,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -436,7 +437,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: note_id.clone(),
                         muted: false,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -453,7 +454,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: inst_note_id.clone(),
                         muted: false,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -476,7 +477,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: inst_note_id.clone(),
                         muted: false,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -493,7 +494,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: sys_id.clone(),
                     muted: false,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -501,10 +502,10 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         .unwrap();
     assert!(!c_unmute.value.muted);
     let mutes_after = service.list_ability_mutes(owner_ctx.clone()).await.unwrap();
-    assert_eq!(mutes_after, BTreeSet::from([note_id, inst_note_id]));
+    assert_eq!(mutes_after, BTreeSet::from([note_id.clone(), inst_note_id]));
 
-    // Project-pinned caller calling `list_ability_mutes` sees only muted notes inside
-    // its pinned project (hiding muted notes in sibling projects of the same Space).
+    // Both the Space-scope skill and the nested project's skill have the
+    // root project as a physical ancestor. Its pin must hide both mutes.
     let p1 = FolderRef {
         space_id: shared_space.clone(),
         folder_id: FolderId::from_bytes([0x71; 16]),
@@ -523,20 +524,38 @@ async fn instance_space_and_ability_mutes(pg: bool) {
     };
     {
         let mut notes = fixture.catalog.note_entries.lock().unwrap();
-        for (nref, proj_id) in [(&p1_note, &p1.folder_id), (&p2_note, &p2.folder_id)] {
+        for (nref, project, ancestors) in [
+            (
+                &p1_note,
+                Some(p1.folder_id.clone()),
+                vec![p1.folder_id.clone()],
+            ),
+            (
+                &p2_note,
+                Some(p2.folder_id.clone()),
+                vec![p2.folder_id.clone(), p1.folder_id.clone()],
+            ),
+            (
+                &space_note,
+                None,
+                vec![FolderId::from_bytes([0x75; 16]), p1.folder_id.clone()],
+            ),
+        ] {
             notes.insert(
                 (shared_space.clone(), nref.note_id.clone()),
                 CatalogNote {
                     reference: nref.clone(),
-                    lifecycle: notarium_core::model::Lifecycle::Active,
+                    lifecycle: Lifecycle::Active,
                     facts: ResourceFacts {
                         space: shared.value.space.clone(),
                         class: DocClass::Skill,
-                        project: Some(proj_id.clone()),
-                        ancestor_folders: vec![proj_id.clone()],
+                        project,
+                        ancestor_folders: ancestors,
+                        space_ability: false,
                         folder_write_locked: false,
                         note: Some(nref.note_id.clone()),
                     },
+                    fixed_memory: false,
                 },
             );
         }
@@ -555,13 +574,13 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: p1_mute_id.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
         .await
         .unwrap();
-    let _c_p2_mute = service
+    let c_p2_mute = service
         .set_ability_mute(
             owner_ctx.clone(),
             AccountMutation {
@@ -569,7 +588,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: p2_mute_id.clone(),
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -582,10 +601,227 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         p1_mutes.contains(&p1_mute_id),
         "project-pinned caller must see muted ability note inside its own project: {p1_mutes:?}"
     );
+    assert!(!p1_mutes.contains(&p2_mute_id));
+    assert!(!p1_mutes.contains(&note_id));
+
+    // Moving a containing folder can change an ability's scope without
+    // changing the note revision. Check the scope under the canonical pin.
+    let revision = RevisionId::from_bytes([0x76; 16]);
+    let mut skill = AbilitySummary {
+        reference: AbilityRef {
+            identity: p1_mute_id.clone(),
+            scope: AbilityScope::Project(p2.clone()),
+            revision: revision.clone(),
+        },
+        kind: AbilityKind::Skill,
+        name: "test-skill".into(),
+        description: None,
+        healthy: true,
+        lifecycle: Lifecycle::Active,
+        skill_links: vec![],
+        metadata: None,
+    };
+    let request = AccountMutation {
+        identity: command(&owner_id, &owner_id, 35, c_p2_mute.revision),
+        input: SetAbilityMute {
+            ability: p1_mute_id,
+            muted: false,
+            expected: Some(AbilityVersion {
+                scope: AbilityScope::Project(p1.clone()),
+                revision,
+            }),
+        },
+    };
+    let unmute = || service.set_ability_mute(owner_ctx.clone(), request.clone());
+    let entries = &fixture.catalog.ability_entries;
+    entries.lock().unwrap().push(skill.clone());
+    assert!(matches!(
+        unmute().await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    skill.reference.scope = AbilityScope::Project(p1);
+    entries.lock().unwrap().push(skill.clone());
+    let receipt = unmute().await.unwrap();
+    assert!(!receipt.value.muted);
+
+    skill.reference.revision = RevisionId::from_bytes([0x77; 16]);
+    entries.lock().unwrap().push(skill.clone());
+    assert_eq!(unmute().await.unwrap().revision, receipt.revision);
+    skill.reference.scope = AbilityScope::Project(p2);
+    entries.lock().unwrap().push(skill);
+    assert!(matches!(
+        unmute().await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    // An active note outside any ability directory is different from deletion.
+    entries.lock().unwrap().clear();
+    assert!(matches!(
+        unmute().await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    fixture
+        .catalog
+        .note_entries
+        .lock()
+        .unwrap()
+        .get_mut(&(p1_note.space_id, p1_note.note_id))
+        .unwrap()
+        .lifecycle = Lifecycle::Trashed;
+    assert_eq!(unmute().await.unwrap().revision, receipt.revision);
+
+    // Pure replay of `set_ability_mute` with `expected: Some(...)` must report
+    // `CommitEffect::NotCommitted` when `check_mute_replay` hits a deadline.
+    fixture
+        .catalog
+        .ability_tip_gate
+        .enabled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut short_budget = budget();
+    short_budget.remaining = std::time::Duration::from_millis(250);
+    let short_ctx = AccountContext::new(owner_auth.clone(), short_budget);
+    let mut replay_fut = std::pin::pin!(service.set_ability_mute(short_ctx, request.clone()));
+    tokio::select! {
+        permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.catalog.ability_tip_gate.entered.acquire(),
+        ) => {
+            permit
+                .expect("timed out waiting for check_mute_replay to enter ability_tip_gate")
+                .unwrap()
+                .forget();
+        }
+        early = &mut replay_fut => {
+            panic!("check_mute_replay exited before entering ability_tip_gate: {early:?}");
+        }
+    }
+    let replay_err = replay_fut
+        .await
+        .expect_err("expired deadline during check_mute_replay must fail");
+    fixture.catalog.ability_tip_gate.release.add_permits(1);
     assert!(
-        !p1_mutes.contains(&p2_mute_id),
-        "project-pinned caller must NOT see muted ability note from sibling project: {p1_mutes:?}"
+        matches!(
+            replay_err,
+            PortError::DeadlineExceeded(ref failure)
+                if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "pure replay check_mute_replay timeout must report CommitEffect::NotCommitted, got {replay_err:?}"
     );
+
+    // Strict DTO deserialization: `SetAbilityMute`, `StartEpisode`, and `MembershipResult`
+    // require explicit optional fields (`null` allowed, omission rejected) and reject
+    // unknown fields across nested types (`NoteRef`, `FolderRef`, `AbilityRef`, `AbilityScope`).
+    assert!(
+        serde_json::from_str::<SetAbilityMute>(
+            r#"{"ability":{"kind":"system","name":"helper"},"muted":true}"#
+        )
+        .is_err(),
+        "SetAbilityMute must reject JSON omitting expected"
+    );
+    let explicit_null: SetAbilityMute = serde_json::from_str(
+        r#"{"ability":{"kind":"system","name":"helper"},"muted":true,"expected":null}"#,
+    )
+    .expect("SetAbilityMute must accept explicit expected: null");
+    assert!(explicit_null.expected.is_none());
+    assert!(
+        serde_json::from_str::<SetAbilityMute>(
+            r#"{"ability":{"kind":"system","name":"helper","extra":1},"muted":true,"expected":null}"#
+        )
+        .is_err(),
+        "AbilityIdentity must reject unknown fields"
+    );
+    let synthetic_space = SpaceId::from_bytes([6; 16]);
+    let note_ref_json = serde_json::to_string(&NoteRef {
+        space_id: synthetic_space.clone(),
+        note_id: NoteId::from_bytes([7; 16]),
+    })
+    .unwrap();
+    let note_with_extra = note_ref_json.replacen('}', r#","extra":1}"#, 1);
+    assert!(
+        serde_json::from_str::<SetAbilityMute>(&format!(
+            r#"{{"ability":{{"kind":"note","note":{note_with_extra}}},"muted":true,"expected":null}}"#
+        ))
+        .is_err(),
+        "nested NoteRef inside AbilityIdentity::Note must reject unknown fields"
+    );
+    let base_mute_with_expected = SetAbilityMute {
+        ability: AbilityIdentity::System {
+            name: "helper".into(),
+        },
+        muted: true,
+        expected: Some(AbilityVersion {
+            scope: AbilityScope::Project(FolderRef {
+                space_id: synthetic_space.clone(),
+                folder_id: FolderId::from_bytes([8; 16]),
+            }),
+            revision: notarium_core::ids::RevisionId::from_bytes([10; 16]),
+        }),
+    };
+    let mute_val = serde_json::to_value(&base_mute_with_expected).unwrap();
+    serde_json::from_value::<SetAbilityMute>(mute_val.clone())
+        .expect("valid base SetAbilityMute with AbilityVersion must round-trip");
+    let mut mute_extra_folder = mute_val;
+    mute_extra_folder["expected"]["scope"]["Project"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), serde_json::json!(1));
+    assert!(
+        serde_json::from_value::<SetAbilityMute>(mute_extra_folder).is_err(),
+        "nested FolderRef inside AbilityScope::Project must reject unknown fields"
+    );
+
+    let base_start_ep = StartEpisode {
+        selector: EpisodeSelector::Id(EpisodeId::from_bytes([11; 16])),
+        active_role: None,
+        project_hint: None,
+        expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+    };
+    let start_ep_val = serde_json::to_value(&base_start_ep).unwrap();
+    serde_json::from_value::<StartEpisode>(start_ep_val.clone())
+        .expect("valid base StartEpisode must round-trip");
+    let mut start_missing_role = start_ep_val.clone();
+    start_missing_role
+        .as_object_mut()
+        .unwrap()
+        .remove("active_role");
+    assert!(
+        serde_json::from_value::<StartEpisode>(start_missing_role).is_err(),
+        "StartEpisode must reject JSON omitting active_role"
+    );
+    let mut start_missing_hint = start_ep_val;
+    start_missing_hint
+        .as_object_mut()
+        .unwrap()
+        .remove("project_hint");
+    assert!(
+        serde_json::from_value::<StartEpisode>(start_missing_hint).is_err(),
+        "StartEpisode must reject JSON omitting project_hint"
+    );
+    let base_egress = notarium_core::ports::BranchEgressScope::default();
+    let egress_val = serde_json::to_value(&base_egress).unwrap();
+    serde_json::from_value::<notarium_core::ports::BranchEgressScope>(egress_val.clone())
+        .expect("valid BranchEgressScope must round-trip");
+    let mut egress_typo = egress_val;
+    egress_typo
+        .as_object_mut()
+        .unwrap()
+        .insert("skill_space".into(), serde_json::json!([synthetic_space]));
+    assert!(
+        serde_json::from_value::<notarium_core::ports::BranchEgressScope>(egress_typo).is_err(),
+        "BranchEgressScope must reject unknown fields such as typo key skill_space"
+    );
+    let member_id = PrincipalId::from_bytes([9; 16]);
+    assert!(
+        serde_json::from_str::<MembershipResult>(&format!(
+            r#"{{"space":"{synthetic_space}","member":"{member_id}"}}"#,
+        ))
+        .is_err(),
+        "MembershipResult must reject JSON omitting role"
+    );
+    let explicit_removed: MembershipResult = serde_json::from_str(&format!(
+        r#"{{"space":"{synthetic_space}","member":"{member_id}","role":null}}"#,
+    ))
+    .expect("MembershipResult must accept explicit role: null");
+    assert!(explicit_removed.role.is_none());
 
     fixture.close().await;
 }
@@ -662,11 +898,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (proj_a.space_id.clone(), proj_a.folder_id.clone()),
-        ProjectInfo {
-            folder: proj_a.clone(),
-            name: "ProjA".into(),
-            project_slug: "proj-a".into(),
-        },
+        project_info(proj_a.clone(), "ProjA", "proj-a"),
     );
 
     let owner_auth = service
@@ -1550,19 +1782,11 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         let mut projects = fixture.catalog.project_entries.lock().unwrap();
         projects.insert(
             (proj_a.space_id.clone(), proj_a.folder_id.clone()),
-            ProjectInfo {
-                folder: proj_a.clone(),
-                name: "ProjA".into(),
-                project_slug: "proj-a".into(),
-            },
+            project_info(proj_a.clone(), "ProjA", "proj-a"),
         );
         projects.insert(
             (s2_proj.space_id.clone(), s2_proj.folder_id.clone()),
-            ProjectInfo {
-                folder: s2_proj.clone(),
-                name: "ProjS2".into(),
-                project_slug: "proj-s2".into(),
-            },
+            project_info(s2_proj.clone(), "ProjS2", "proj-s2"),
         );
     }
     let empty_s2_auth = owner_ctx
@@ -1573,6 +1797,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     let listed = service
         .list_projects(
             empty_s2_ctx.clone(),
+            ProjectVisibility::ActiveOnly,
             ControlPageRequest::new(10, None).unwrap(),
         )
         .await
@@ -1601,6 +1826,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     let skipped_archived = service
         .list_projects(
             owner_ctx.clone(),
+            ProjectVisibility::ActiveOnly,
             ControlPageRequest::new(10, None).unwrap(),
         )
         .await
@@ -1699,7 +1925,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                         input: SetAbilityMute {
                             ability: s2_ability.clone(),
                             muted: true,
-                            expected_revision: None
+                            expected: None,
                         },
                     },
                 )
@@ -1748,7 +1974,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                         input: SetAbilityMute {
                             ability: s2_ability,
                             muted: true,
-                            expected_revision: None
+                            expected: None,
                         },
                     },
                 )
@@ -2319,7 +2545,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
             .unwrap(),
         budget(),
     );
-    let new_ep_id = EpisodeId::parse("ses_RaceNew00001").unwrap();
+    let new_ep_id = EpisodeId::from_bytes([0xa1; 16]);
     fixture
         .catalog
         .ability_tip_gate
@@ -2385,7 +2611,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
             .unwrap(),
         budget(),
     );
-    let clean_ep_id = EpisodeId::parse("ses_RaceUpd00001").unwrap();
+    let clean_ep_id = EpisodeId::from_bytes([0xa2; 16]);
     let created_ep = service
         .start_or_resume_episode(
             member_ctx_2.clone(),

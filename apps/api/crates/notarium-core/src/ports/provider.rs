@@ -11,7 +11,7 @@ use crate::{
     classes::{DocClass, ProviderCurrentContent, ProviderMessage, ProviderOrigin},
     error::ValidationReason,
     ids::*,
-    model::FolderRef,
+    model::{FolderRef, NoteRef},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,8 +22,10 @@ use std::{
 
 /// The configurations that can change the output of a provider model.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderRuntimeEpochs {
     pub resource: NonZeroU64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub credential: Option<NonZeroU64>,
 }
 
@@ -36,6 +38,7 @@ pub enum ProviderWireKind {
 
 /// Model capabilities are explicit; a compatible URL does not infer a dialect.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderModelSpec {
     pub id: ModelProfileId,
     pub wire_name: String,
@@ -46,6 +49,7 @@ pub struct ProviderModelSpec {
     pub tools: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderModelKind {
     Completion,
     Embedding { dimension: u32 },
@@ -65,11 +69,15 @@ pub enum PreferenceModelKind {
     Embedding,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderLimits {
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub requests_per_minute: Option<u32>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub tokens_per_minute: Option<u64>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialInjection {
     pub header: String,
     pub prefix: String,
@@ -93,6 +101,7 @@ pub struct UpdateProviderCredential {
     pub disabled: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderCredentialInfo {
     pub id: CredentialId,
     pub name: String,
@@ -126,12 +135,14 @@ pub struct UpdateProviderResource {
     pub disabled: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderResourceInfo {
     pub id: ProviderResourceId,
     pub owner: PrincipalId,
     pub name: String,
     pub wire: ProviderWireKind,
     pub base_url: String,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub credential: Option<CredentialId>,
     /// Names only. Neither encrypted nor plaintext values are read back.
     pub secret_headers: Vec<String>,
@@ -140,6 +151,7 @@ pub struct ProviderResourceInfo {
     pub disabled: bool,
     pub consent_epoch: u64,
     pub revision: ControlRevision,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub default_model: Option<ModelProfileId>,
 }
 #[derive(Clone, Debug)]
@@ -150,6 +162,7 @@ pub struct PutProviderModel {
     pub default: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderModelInfo {
     pub resource: ProviderResourceId,
     pub model: ProviderModelSpec,
@@ -173,12 +186,14 @@ pub struct DeleteProviderCredential {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderAttachmentTarget {
     Personal { owner: PrincipalId, space: SpaceId },
     Space(SpaceId),
     Project(FolderRef),
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderDisclosure {
     pub classes: BTreeSet<DocClass>,
 }
@@ -228,6 +243,7 @@ pub enum ProviderAttachmentState {
     Revoked,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderAttachmentInfo {
     pub id: RequestId,
     pub resource: ProviderResourceId,
@@ -235,7 +251,9 @@ pub struct ProviderAttachmentInfo {
     pub disclosure: ProviderDisclosure,
     pub state: ProviderAttachmentState,
     pub resource_consent_epoch: u64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub credential_consent_epoch: Option<u64>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub expires_at_ms: Option<i64>,
     pub revision: ControlRevision,
 }
@@ -266,15 +284,16 @@ pub struct NarrowProviderAuth {
     pub primary_project: Option<FolderRef>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderPreferenceScope {
     Personal,
     Space(SpaceId),
     Project(FolderRef),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetProviderPreference {
     pub scope: ProviderPreferenceScope,
-    #[serde(default)]
     pub kind: PreferenceModelKind,
     pub resource: ProviderResourceId,
     pub model: ModelProfileId,
@@ -348,6 +367,7 @@ impl From<ProviderToolCallId> for String {
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderToolCall {
     pub id: ProviderToolCallId,
     pub name: String,
@@ -362,13 +382,16 @@ impl fmt::Debug for ProviderToolCall {
 }
 /// A closed schema subset: no remote refs, regex programs or executable values.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderToolSchema {
     String {
         choices: Vec<String>,
     },
     Number,
     Integer {
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         minimum: Option<i64>,
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         maximum: Option<i64>,
     },
     Boolean,
@@ -376,7 +399,7 @@ pub enum ProviderToolSchema {
     Null,
     Array {
         items: Box<ProviderToolSchema>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         minimum: Option<u32>,
         maximum: u32,
     },
@@ -386,15 +409,16 @@ pub enum ProviderToolSchema {
     },
     Map {
         values: Box<ProviderToolSchema>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         min_properties: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         max_properties: Option<u32>,
     },
     JsonValue,
     AnyOf(Vec<ProviderToolSchema>),
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderToolDefinition {
     pub name: String,
     pub description: String,
@@ -408,6 +432,7 @@ impl fmt::Debug for ProviderToolDefinition {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderUsage {
     Exact {
         input_tokens: u64,
@@ -454,17 +479,22 @@ pub enum ProviderErrorCode {
     BudgetMismatch,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderCallStatus {
     pub id: RequestId,
     pub resource: ProviderResourceId,
     /// None identifies a non-inference connection check.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub model: Option<ModelProfileId>,
     pub state: ProviderDeliveryState,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub outcome: Option<ProviderOutcome>,
     pub usage: ProviderUsage,
     pub reserved_tokens: u64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub diagnostic: Option<ProviderErrorCode>,
     pub created_at_ms: i64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub settled_at_ms: Option<i64>,
 }
 #[derive(Clone, Debug)]
@@ -636,6 +666,22 @@ impl ProviderRevocationScope {
     }
 }
 
+/// Live canonical classification and placement of a note referenced in a chat
+/// branch's `BranchEgressScope::disclosed_notes`, resolved atomically under the
+/// canonical egress snapshot and forwarded to Control for provider policy
+/// validation (`allowed_classes`, `project_only`, `space_ability`, `Profile`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedDisclosedNote {
+    pub class: DocClass,
+    pub project: Option<FolderId>,
+    pub space_ability: bool,
+}
+impl ResolvedDisclosedNote {
+    pub fn matches_project(&self, space_id: &SpaceId, project: &FolderRef) -> bool {
+        space_id == &project.space_id && self.project.as_ref() == Some(&project.folder_id)
+    }
+}
+
 /// The canonical owner verifies current metadata (class, lifecycle, provenance,
 /// project ancestry and current ability revisions) atomically under a short
 /// read-only snapshot. On local SQLite, an in-memory Space disclosure pin
@@ -666,11 +712,15 @@ pub trait ProviderEgressLease: Send {
     /// Verified active Spaces pinned by this egress snapshot, including Spaces
     /// referenced only through chat branch egress scopes.
     fn verified_spaces(&self) -> &[crate::auth::Space];
+    /// Live resolved classification and placement for every `NoteRef` present
+    /// in any chat branch's `BranchEgressScope::disclosed_notes`, verified under
+    /// the canonical egress snapshot.
+    fn verified_disclosed_notes(&self) -> &BTreeMap<NoteRef, ResolvedDisclosedNote>;
     fn check(&self) -> DomainResult<()>;
 }
 pub const MAX_APPROVED_EGRESS_ABILITIES: usize = super::MAX_ATTACHED_SKILLS + 1;
 
-/// Keeper approved abilities whose live tips and `.abilities/` placements must
+/// Keeper approved abilities whose live tips and ability scopes must
 /// match their approved revisions inside the same canonical egress snapshot
 /// (including query-only embedding requests that carry no instruction parts).
 #[derive(Clone, Debug)]

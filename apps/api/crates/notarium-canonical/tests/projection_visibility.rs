@@ -181,7 +181,8 @@ async fn verify_folder_lifecycle(
     {
         let view = held.try_read().unwrap();
         assert!(matches!(
-            view.classify(&ctx, &note, true).unwrap(),
+            view.classify(&ctx, &note, true, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
         assert_eq!(view.memory_usage().dense_slots, 1);
@@ -256,11 +257,13 @@ async fn verify_folder_lifecycle(
         let view = held.read(&projection.budget).await.unwrap();
         assert_eq!(view.head(), trashed_cut);
         assert_eq!(
-            view.classify(&ctx, &note, true).unwrap(),
+            view.classify(&ctx, &note, true, Default::default())
+                .unwrap(),
             LiveNoteStatus::PurgedOrAbsent
         );
         assert!(matches!(
-            view.classify(&ctx, &note, false).unwrap(),
+            view.classify(&ctx, &note, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::TrashedVisible(_)
         ));
     }
@@ -279,7 +282,7 @@ async fn verify_folder_lifecycle(
     assert!(matches!(
         held.try_read()
             .unwrap()
-            .classify(&ctx, &note, true)
+            .classify(&ctx, &note, true, Default::default())
             .unwrap(),
         LiveNoteStatus::ActiveVisible(_)
     ));
@@ -316,7 +319,7 @@ async fn sqlite_fence_remains_current_and_releases_old_handles() {
         reopened
             .try_read()
             .unwrap()
-            .classify(&owner_ctx(&space), &note, true)
+            .classify(&owner_ctx(&space), &note, true, Default::default())
             .unwrap(),
         LiveNoteStatus::PurgedOrAbsent,
     );
@@ -422,7 +425,9 @@ async fn purge_advances_required_erasure_seq_even_when_space_is_suspended() {
     let permit = fresh.try_read().unwrap();
     assert_eq!(permit.required_erasure_seq(), purge_seq);
     assert_eq!(
-        permit.classify(&owner_ctx(&space), &note, true).unwrap(),
+        permit
+            .classify(&owner_ctx(&space), &note, true, Default::default())
+            .unwrap(),
         LiveNoteStatus::PurgedOrAbsent,
     );
     drop(permit);
@@ -519,12 +524,14 @@ fn queued_owner_write(space: &SpaceRecord) -> PreparedWriteIntent {
                         rev_id: notarium_canonical::codec::new_revision_id()?,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: None,
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: Vec::new(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: CanonicalStore::encode_command_outcome(&seq.get())?,
+                    receipt_only: false,
                 })
             })
         }),
@@ -576,8 +583,7 @@ async fn postgres_next_epoch_requires_the_previous_runtime_to_drain() {
     // reply wait. The command has passed its early local lease check while
     // drain holds the topology gate and waits for the old delivery permit.
     let budget = maintenance_ctx(ServicePurpose::Projection).budget;
-    let mut queued =
-        pin!(first.submit_fixture_write_command::<u64>(&budget, queued_owner_write(&space)));
+    let mut queued = pin!(first.submit_fixture_write_command(&budget, queued_owner_write(&space)));
     poll_fn(|cx| {
         assert!(queued.as_mut().poll(cx).is_pending());
         Poll::Ready(())
@@ -764,7 +770,9 @@ async fn suspend_revokes_queued_writer_gate_and_re_admission_observes_post_write
     let fresh_permit = fresh.try_read().unwrap();
     assert!(fresh_permit.head() >= purged.receipt.seq());
     assert!(matches!(
-        fresh_permit.classify(&owner, &note, false).unwrap(),
+        fresh_permit
+            .classify(&owner, &note, false, Default::default())
+            .unwrap(),
         LiveNoteStatus::PurgedOrAbsent
     ));
     drop(fresh_permit);
@@ -1202,10 +1210,7 @@ async fn postgres_pool_size_one_back_to_back_writes_racing_admit_never_abba_dead
                 let space_rec = space.clone();
                 writers.push(tokio::spawn(async move {
                     store
-                        .submit_fixture_write_command::<u64>(
-                            &budget,
-                            queued_owner_write(&space_rec),
-                        )
+                        .submit_fixture_write_command(&budget, queued_owner_write(&space_rec))
                         .await
                 }));
             }
@@ -1287,7 +1292,7 @@ async fn postgres_multi_space_trickle_writes_never_starve_admit() {
             while !stop.load(Ordering::Acquire) {
                 seq += 1;
                 store
-                    .submit_fixture_write_command::<u64>(&budget, queued_owner_write(&space_rec))
+                    .submit_fixture_write_command(&budget, queued_owner_write(&space_rec))
                     .await
                     .unwrap_or_else(|err| panic!("trickle writer {idx} seq {seq} failed: {err:?}"));
                 if seq == 1 {
@@ -1352,7 +1357,7 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
     // purge and ordinary write together on the next mailbox drain.
     let hold = store.acquire_writer_safe_point().await.unwrap();
     tokio::select! {
-        result = store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space)) =>
+        result = store.submit_fixture_write_command(&projection.budget, queued_owner_write(&space)) =>
             panic!("writer bypassed safe point: {result:?}"),
         blocked = store.wait_for_writer_safe_point_block_for_test() => blocked.unwrap(),
         _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("writer did not reach safe point"),
@@ -1381,9 +1386,8 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
         }
     })
     .await;
-    let mut tail = pin!(
-        store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
-    );
+    let mut tail =
+        pin!(store.submit_fixture_write_command(&projection.budget, queued_owner_write(&space)));
     poll_fn(|cx| {
         assert!(tail.as_mut().poll(cx).is_pending());
         Poll::Ready(())
@@ -1425,7 +1429,7 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
     // A later ordinary batch must neither clear the delivery floor nor
     // force recovery to wait for unrelated commands at the current head.
     let later = store
-        .submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
+        .submit_fixture_write_command(&projection.budget, queued_owner_write(&space))
         .await
         .unwrap();
     assert!(later > through.get());
@@ -1706,7 +1710,9 @@ async fn invalidated_dense_lookup_state_never_resurrects_readable_on_subsequent_
     {
         let permit = admitted.try_read().unwrap();
         assert!(matches!(
-            permit.classify(&ctx, &note_1, false).unwrap(),
+            permit
+                .classify(&ctx, &note_1, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
     }
@@ -1784,11 +1790,15 @@ async fn invalidated_dense_lookup_state_never_resurrects_readable_on_subsequent_
     {
         let permit = re_admitted.try_read().unwrap();
         assert!(matches!(
-            permit.classify(&ctx, &note_1, false).unwrap(),
+            permit
+                .classify(&ctx, &note_1, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
         assert!(matches!(
-            permit.classify(&ctx, &note_2, false).unwrap(),
+            permit
+                .classify(&ctx, &note_2, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
     }
@@ -2041,6 +2051,165 @@ async fn post_restore_unadmitted_space_allows_suspend_and_pg_drain_and_preserves
 
         rt_a.shutdown().await.unwrap();
         rt_b.shutdown().await.unwrap();
+        fixtures.drop_pg_schema(&schema).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_page_create_does_not_classify_as_superseding_prior_revision() {
+    use notarium_core::ports::CreateNote;
+
+    async fn verify(store: &CanonicalStore, seed: u8) {
+        let space = create_space(store, seed).await;
+        let (folder, _rev, existing) = folder_and_note(store, &space).await;
+        let projection = maintenance_ctx(ServicePurpose::Projection);
+        let held = store
+            .admit_projection_space(&projection, &space.scope)
+            .await
+            .unwrap();
+        let initial_cut = held.try_read().unwrap().head();
+        let ctx = owner_ctx(&space);
+
+        // Mutate the existing note so it enters the live supersession journal.
+        let edited = store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: space.scope.clone(),
+                        actor: space.owner.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: existing.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let edited_seq = edited.receipt.seq();
+        assert!(
+            !held
+                .try_read()
+                .unwrap()
+                .revision_unchanged_since(&existing, initial_cut)
+        );
+        assert!(
+            held.try_read()
+                .unwrap()
+                .revision_unchanged_since(&existing, edited_seq)
+        );
+
+        // Create a brand-new folder page (`folder_page: true`), which allocates
+        // two sequences (`created_seq = S`, `updated_seq = S + 1`). Because its
+        // sole note event is `op_kind='create'`, `NOTES_DELTA` must emit
+        // `supersedes_prior = false` and must NOT record `cover_note` as
+        // superseding a prior revision.
+        let cover_note = sample_note_id(seed.wrapping_add(50));
+        let created_cover = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: space.scope.clone(),
+                        actor: space.owner.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed.wrapping_add(1); 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: cover_note.clone(),
+                        parent: Some(folder.clone()),
+                        slug: "index".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Folder Cover\nIntro".into(),
+                        folder_page: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let cover_seq = created_cover.receipt.seq();
+        assert!(cover_seq > edited_seq);
+        assert!(
+            held.try_read()
+                .unwrap()
+                .revision_unchanged_since(&cover_note, edited_seq),
+            "brand-new CreateNote(folder_page=true) must NOT be recorded as superseding a prior revision"
+        );
+        assert!(
+            !held
+                .try_read()
+                .unwrap()
+                .revision_unchanged_since(&existing, initial_cut)
+        );
+
+        // Positive control: a subsequent non-create mutation on the folder cover
+        // MUST record `supersedes_prior = true` so `revision_unchanged_since(cover, cover_seq)` flips to false.
+        let trashed_cover = store
+            .delete_note(
+                ctx,
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: space.scope.clone(),
+                        actor: space.owner.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed.wrapping_add(2); 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: cover_note.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(trashed_cover.receipt.seq() > cover_seq);
+        assert!(
+            !held
+                .try_read()
+                .unwrap()
+                .revision_unchanged_since(&cover_note, cover_seq),
+            "subsequent non-create mutation on folder cover must mark prior revision superseded"
+        );
+    }
+
+    // SQLite
+    {
+        let root = TempDataRoot::new("folder-page-fence-sqlite");
+        let (store, rt) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            sample_installation_id(103),
+            root.data_root(),
+        ))
+        .await
+        .unwrap();
+        verify(&store, 103).await;
+        rt.shutdown().await.unwrap();
+    }
+
+    // PostgreSQL + S3
+    {
+        let fixtures = StorageTestFixtures::load_required();
+        let schema = fixtures.fresh_pg_schema();
+        let (store, rt) = CanonicalRuntime::open(
+            fixtures
+                .open_pg_s3_config(sample_installation_id(104), &schema)
+                .await,
+        )
+        .await
+        .unwrap();
+        verify(&store, 104).await;
+        rt.shutdown().await.unwrap();
         fixtures.drop_pg_schema(&schema).await;
     }
 }

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/project_boundaries.rs"]
+mod project_boundaries;
 mod support;
 
 use std::{
@@ -3727,6 +3729,457 @@ async fn room_apply_command_unknown_commit_does_not_retry_after_cancel_or_deadli
         );
     }
 
+    hub.shutdown(&budget()).await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn board_move_replay_without_revision_change_preserves_dirty_room_state() {
+    use notarium_core::ports::{
+        BoardGroupFieldKind, BoardMoveFacts, BoardMoveFactsSpec, BoardMutationFactsProvider,
+        BoardPlannerAuthority, EvaluatedBoardGroup, EvaluatedBoardRow, GroupKey,
+        InterceptedOutcome, MoveBoardCard, RankExpectation, SemanticPlacement, ViewRef,
+    };
+    use notarium_core::value::ScalarValue;
+
+    struct StaticBoardPlanner {
+        store: notarium_canonical::CanonicalStore,
+        saved_facts: Mutex<Option<BoardMoveFacts>>,
+    }
+    impl BoardMutationFactsProvider for StaticBoardPlanner {
+        fn evaluate_move<'a>(
+            &'a self,
+            authority: &'a BoardPlannerAuthority,
+            ctx: SpaceContext,
+            cutoff: Option<SpaceSeq>,
+            card: MoveBoardCard,
+        ) -> PortFuture<'a, BoardMoveFacts> {
+            Box::pin(async move {
+                let current = self.store.read_space(&ctx.scope().space_id).await?.last_seq;
+                let group = GroupKey::Value(ScalarValue::String("done".into()));
+                let binding = notarium_syntax::content_digest(card.note.as_str());
+                let facts = BoardMoveFacts::attest(
+                    authority,
+                    BoardMoveFactsSpec {
+                        scope: ctx.scope().clone(),
+                        cutoff: cutoff.unwrap_or(current),
+                        view: card.view,
+                        view_revision: card.expected_view,
+                        schema_revision: None,
+                        descriptor_fingerprint: ContentDigest::from_bytes([0; 32]),
+                        group_field: "status".into(),
+                        group_field_kind: BoardGroupFieldKind::String,
+                        groups: vec![EvaluatedBoardGroup {
+                            group: group.clone(),
+                            rows: vec![EvaluatedBoardRow {
+                                note: card.note,
+                                expected_note: card.expected_note,
+                                expected_rank: card.expected_rank,
+                                base_order_binding: binding,
+                            }],
+                        }],
+                        before_placement: SemanticPlacement::InGroup {
+                            group,
+                            predecessor: None,
+                            successor: None,
+                        },
+                        base_order_binding: binding,
+                        after_eligible_in_group: true,
+                    },
+                );
+                *self.saved_facts.lock().unwrap() = Some(facts.clone());
+                Ok(facts)
+            })
+        }
+    }
+
+    let mut cfg = CollabConfig::default();
+    cfg.idle_unload = Duration::from_secs(60);
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("board-move-replay-dirty-room", cfg).await;
+    let card = create_note(&store, &owner, 241, "---\nstatus: done\n---\nCard.\n", None).await;
+    let view = create_note(&store, &owner, 242, "# Board\n", None).await;
+    let planner = Arc::new(StaticBoardPlanner {
+        store: store.clone(),
+        saved_facts: Mutex::new(None),
+    });
+    store
+        .register_board_facts_provider(planner.clone())
+        .unwrap();
+    let (mut peer, _) = synced_client(&hub, &owner, &card.note, 243).await;
+
+    let view_ref = ViewRef {
+        note: view.note,
+        key: ViewKey::from_bytes([0xF1; 16]),
+    };
+    let move_card = MoveBoardCard {
+        view: view_ref,
+        note: card.note.clone(),
+        group: GroupKey::Value(ScalarValue::String("done".into())),
+        before: None,
+        after: None,
+        fields: BTreeMap::new(),
+        expected_note: card.revision.clone(),
+        expected_view: view.revision.clone(),
+        expected_rank: RankExpectation::Absent,
+    };
+    let req = mutation(&owner, move_card.clone());
+    // 1. Commit rank-only MoveBoardCard (carrier & head_rev_id remain unchanged).
+    let committed = store
+        .move_board_card(owner.clone(), req.clone())
+        .await
+        .expect("initial rank-only move_board_card must succeed");
+    assert_eq!(committed.value.revision.revision, card.revision);
+
+    // 2. Peer applies net-no-op dirty WAL edits (carrier_dirty=1, matches_base=true).
+    let u1 = peer.update(|txn| {
+        peer.fields.insert(txn, "status", "todo");
+    });
+    peer.send_update(&u1).await;
+    peer.ack().await;
+    let u2 = peer.update(|txn| {
+        peer.fields.insert(txn, "status", "done");
+    });
+    peer.send_update(&u2).await;
+    peer.ack().await;
+
+    // 3. Deliver a concurrent duplicate MoveBoardCard directly into Room::apply_command
+    //    (simulating two requests passing preflight_or_replay_tx before commit 1).
+    let facts = planner
+        .saved_facts
+        .lock()
+        .unwrap()
+        .take()
+        .expect("planner must have captured attested BoardMoveFacts");
+    let intercepted = hub
+        .intercept(InterceptedMutation {
+            context: owner.clone(),
+            identity: req.identity,
+            preconditions: req.preconditions,
+            payload: InterceptedPayload::MoveBoardCard {
+                card: move_card,
+                facts: Box::new(facts),
+            },
+        })
+        .await
+        .expect("intercepted replay must succeed");
+    match intercepted {
+        InterceptionResult::Applied(outcome) => match *outcome {
+            InterceptedOutcome::BoardMove(res) => {
+                assert!(res.replayed);
+                assert_eq!(res.receipt, committed.receipt);
+            }
+            other => panic!("expected replayed BoardMove outcome, got {other:?}"),
+        },
+        other => panic!("expected Applied outcome, got {other:?}"),
+    }
+
+    // 4. Disconnect peer and shut down hub cleanly. If `Room::apply_command`
+    //    erroneously cleared `first_dirty`, `close_clean()` would leave
+    //    `carrier_dirty=1` in DB and brick subsequent direct writes.
+    drop(peer);
+    hub.shutdown(&budget()).await.unwrap();
+
+    let (_, current_carrier) = note_head(&store, &owner, &card.note).await;
+    let edited = store
+        .edit_note(
+            owner.clone(),
+            edit(
+                &owner,
+                &card.note,
+                &current_carrier,
+                CarrierEditOrigin::Body,
+                current_carrier.len(),
+                current_carrier.len(),
+                "Post-replay direct edit.\n",
+            ),
+        )
+        .await
+        .expect(
+            "direct edit_note must succeed after clean hub shutdown (room must not be bricked)",
+        );
+    assert!(
+        note_head(&store, &owner, &card.note)
+            .await
+            .1
+            .contains("Post-replay direct edit.")
+    );
+    assert_ne!(edited.value.revision, card.revision);
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interceptor_checks_canonical_effect_and_bounds_reserve_rollback() {
+    use notarium_core::{
+        error::CommitEffect,
+        ports::{AuthorityGuard, Cancellation, LiveCollabInterceptor, RevocationLease},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct ToggleLease(Arc<AtomicBool>);
+    impl RevocationLease for ToggleLease {
+        fn check(&self) -> Result<(), PortError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(PortError::Domain(DomainError::ResourceNotFound));
+            }
+            Ok(())
+        }
+    }
+
+    struct CountdownLease {
+        calls: Arc<AtomicUsize>,
+        fail_on: usize,
+    }
+    impl RevocationLease for CountdownLease {
+        fn check(&self) -> Result<(), PortError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= self.fail_on {
+                return Err(PortError::Domain(DomainError::ResourceNotFound));
+            }
+            Ok(())
+        }
+    }
+
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("interceptor-fencing", CollabConfig::default()).await;
+    let scope = owner.scope().clone();
+    let owner_id = owner.auth().principal().clone();
+    let note = create_note(&store, &owner, 1, "Initial.\n", None)
+        .await
+        .note;
+
+    let cred_auth = notarium_core::auth::EngineAuthContext::for_human(
+        notarium_core::auth::VerifiedHuman::attest(
+            owner_id.clone(),
+            owner.auth().grant().clone(),
+            owner.auth().spaces().clone(),
+            false,
+        )
+        .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+    );
+    let cred_owner =
+        SpaceContext::new(cred_auth.clone(), scope.clone(), owner.budget.clone()).unwrap();
+    let owner_account = notarium_core::ports::AccountContext::new(cred_auth, owner.budget.clone());
+
+    // 1. Revoked AuthorityGuard aborts `filename_pin` and `reserve_rollback` immediately.
+    let revoked = Arc::new(AtomicBool::new(true));
+    let revoked_ctx = cred_owner
+        .clone()
+        .with_canonical_effect(
+            &owner_account,
+            AuthorityGuard::new(
+                Cancellation::default(),
+                None,
+                Arc::new(ToggleLease(Arc::clone(&revoked))),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        hub.filename_pin(revoked_ctx.clone(), note.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        hub.reserve_rollback(
+            revoked_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE5; 16]),
+                hash: ContentDigest::from_bytes([0xE5; 32]),
+            },
+        )
+        .await
+        .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+
+    // 2. Post-I/O canonical-effect rechecks in `filename_pin` (after `recover()` and after
+    //    `read_active_room_pin_info()`): mark room active in local fence table so
+    //    `local_fast_unpinned` is false and `filename_pin` executes `recover_checked` then
+    //    `read_active_room_pin_info`, failing on the exact post-recover (call #5) and
+    //    post-pin-info (call #6) checks.
+    store.room_fences().open_room(&scope, &note).await.unwrap();
+    for (label, fail_on) in [
+        ("post-recover", 5usize),
+        ("post-read-active-room-pin-info", 6),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let countdown_ctx = cred_owner
+            .clone()
+            .with_canonical_effect(
+                &owner_account,
+                AuthorityGuard::new(
+                    Cancellation::default(),
+                    None,
+                    Arc::new(CountdownLease {
+                        calls: Arc::clone(&calls),
+                        fail_on,
+                    }),
+                ),
+            )
+            .unwrap();
+        let err = hub
+            .filename_pin(countdown_ctx, note.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PortError::Domain(DomainError::ResourceNotFound),
+            "{label} check_canonical_effect must reject revoked lease"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            fail_on,
+            "{label} must reach exactly check #{fail_on}"
+        );
+    }
+    store.room_fences().close_room(&scope, &note).await.unwrap();
+
+    // 3. Contended room fence mutex inside `reserve_rollback_checked`:
+    //    host the room via `synced_client` so `lock_slot_checked` succeeds immediately and
+    //    `reserve_rollback` enters `reserve_rollback_checked` and blocks on `fence.lock()`.
+    let (peer, _) = synced_client(&hub, &owner, &note, 1).await;
+    let fence = store.room_fences().get_or_init(&scope, &note);
+    let held_fence = fence.lock().await;
+
+    // 3a. Contended `DeadlineExceeded` via short `ctx.budget.remaining` (not pre-cancelled).
+    let mut short_ctx = cred_owner.clone();
+    short_ctx.budget.cancellation = Cancellation::default();
+    short_ctx.budget.remaining = Duration::from_millis(40);
+    let deadline_err = hub
+        .reserve_rollback(
+            short_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE6; 16]),
+                hash: ContentDigest::from_bytes([0xE6; 32]),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            deadline_err,
+            PortError::DeadlineExceeded(ref op) if op.effect() == CommitEffect::NotCommitted
+        ),
+        "contended reserve_rollback must return DeadlineExceeded(NotCommitted), got {deadline_err:?}"
+    );
+
+    // 3b. Contended mid-wait `guard.cancellation().cancel()`.
+    let guard_cancel = Cancellation::default();
+    let mut guard_ctx = cred_owner
+        .clone()
+        .with_canonical_effect(
+            &owner_account,
+            AuthorityGuard::new(
+                guard_cancel.clone(),
+                None,
+                Arc::new(ToggleLease(Arc::new(AtomicBool::new(false)))),
+            ),
+        )
+        .unwrap();
+    guard_ctx.budget.cancellation = Cancellation::default();
+    guard_ctx.budget.remaining = Duration::from_secs(5);
+    let (guard_res, ()) = tokio::join!(
+        hub.reserve_rollback(
+            guard_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE7; 16]),
+                hash: ContentDigest::from_bytes([0xE7; 32]),
+            },
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            guard_cancel.cancel();
+        }
+    );
+    assert!(
+        matches!(
+            guard_res,
+            Err(PortError::Cancelled(ref op)) if op.effect() == CommitEffect::NotCommitted
+        ),
+        "mid-wait guard cancellation must return Cancelled(NotCommitted), got {guard_res:?}"
+    );
+
+    // 3c. Contended mid-wait `ctx.budget.cancellation.cancel()`.
+    let budget_cancel = Cancellation::default();
+    let mut budget_ctx = cred_owner.clone();
+    budget_ctx.budget.cancellation = budget_cancel.clone();
+    budget_ctx.budget.remaining = Duration::from_secs(5);
+    let (budget_res, ()) = tokio::join!(
+        hub.reserve_rollback(
+            budget_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE8; 16]),
+                hash: ContentDigest::from_bytes([0xE8; 32]),
+            },
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            budget_cancel.cancel();
+        }
+    );
+    assert!(
+        matches!(
+            budget_res,
+            Err(PortError::Cancelled(ref op)) if op.effect() == CommitEffect::NotCommitted
+        ),
+        "mid-wait budget cancellation must return Cancelled(NotCommitted), got {budget_res:?}"
+    );
+
+    // 3d. Post-wait revocation: flip lease to revoked while waiting, then release the fence
+    //     so `room_fences().reserve_rollback` completes and the post-wait `check_canonical_effect`
+    //     rejects with `ResourceNotFound`.
+    let post_revoked = Arc::new(AtomicBool::new(false));
+    let mut post_ctx = cred_owner
+        .clone()
+        .with_canonical_effect(
+            &owner_account,
+            AuthorityGuard::new(
+                Cancellation::default(),
+                None,
+                Arc::new(ToggleLease(Arc::clone(&post_revoked))),
+            ),
+        )
+        .unwrap();
+    post_ctx.budget.cancellation = Cancellation::default();
+    post_ctx.budget.remaining = Duration::from_secs(5);
+    let (post_res, ()) = tokio::join!(
+        hub.reserve_rollback(
+            post_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE9; 16]),
+                hash: ContentDigest::from_bytes([0xE9; 32]),
+            },
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            post_revoked.store(true, Ordering::SeqCst);
+            drop(held_fence);
+        }
+    );
+    assert_eq!(
+        post_res.unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "revocation completing while blocked on room fence must fail post-wait check"
+    );
+
+    drop(peer);
     hub.shutdown(&budget()).await.unwrap();
     runtime.shutdown().await.unwrap();
 }

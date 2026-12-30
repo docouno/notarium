@@ -13,13 +13,13 @@ use notarium_core::{
     },
     receipt::CommandIdentity,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::{
     chats::prompt,
     completion::{
-        CompletionActor, CompletionRunBudget, bounded_tool_text_within, call_key, complete_step,
+        CompletionActor, CompletionRunBudget, bounded_tool_error_within, call_key, complete_step,
         step_tool_display_budget,
     },
     mcp::{
@@ -129,6 +129,17 @@ pub(super) async fn run_keeper_turn(
             notarium_control::service::provider::completion_input_estimate(&request)?;
         let (branch, request, compacts_through) = history.plan(request, budget.input_ceiling())?;
         let egress_delta = prompt::prompt_egress_delta(&request);
+        let inherited_egress = branch
+            .entries
+            .last()
+            .is_some_and(|entry| entry.run.as_ref() == Some(turn.run))
+            .then_some(branch.leaf_egress.as_ref())
+            .flatten();
+        BranchEgressScope::validate_merged(
+            Some(&abilities_ctx.scope().space_id),
+            inherited_egress,
+            egress_delta.as_ref(),
+        )?;
         let compacting = compacts_through.is_some();
         let target_tokens = request.budget.max_output_tokens;
         let step_ctx = turn.context(&budget)?;
@@ -211,8 +222,23 @@ pub(super) async fn run_keeper_turn(
             if current.head != head || current.revision != expected_revision || head_redacted {
                 return Err(conflict(&current));
             }
+            // Keeper logs reset egress on run boundaries, so inherit the leaf's
+            // egress scope only when the leaf belongs to this Keeper run.
+            let inherited_egress = branch_now
+                .entries
+                .last()
+                .is_some_and(|entry| entry.run.as_ref() == Some(turn.run))
+                .then_some(branch_now.leaf_egress)
+                .flatten();
             let (display, egress) = turn
-                .invoke(&budget, &selection, call, key.clone(), tool_display_budget)
+                .invoke(
+                    &budget,
+                    &selection,
+                    inherited_egress,
+                    call,
+                    key.clone(),
+                    tool_display_budget,
+                )
                 .await?;
             let appended_tool = turn
                 .append(
@@ -502,6 +528,7 @@ impl KeeperTurn<'_> {
         &self,
         budget: &CompletionRunBudget,
         selection: &ProviderSelection,
+        inherited_egress: Option<BranchEgressScope>,
         call: ProviderToolCall,
         key: CommandKey,
         display_budget: (usize, u64),
@@ -519,12 +546,13 @@ impl KeeperTurn<'_> {
                     },
                     request_key: key,
                 },
+                inherited_egress,
                 &call.name,
                 Value::Object(call.arguments.into_iter().collect()),
             )
             .await;
         if let Err(failure) = &result
-            && should_abort_tool_failure(failure)
+            && failure.aborts_runtime()
         {
             return Err(failure.error.clone());
         }
@@ -532,20 +560,12 @@ impl KeeperTurn<'_> {
         self.lease.check()?;
         match result {
             Ok(result) if result.proposal().is_none() => Ok((
-                bounded_tool_text_within(
-                    &result.content[0].text,
-                    display_budget.0,
-                    display_budget.1,
-                ),
+                result.bounded_display(display_budget.0, display_budget.1),
                 result.egress,
             )),
             Ok(_) => Err(invalid(ValidationReason::InvalidAuthority)),
             Err(failure) => Ok((
-                bounded_tool_text_within(
-                    &json!({"error":failure.error.code()}).to_string(),
-                    display_budget.0,
-                    display_budget.1,
-                ),
+                bounded_tool_error_within(failure.error.code(), display_budget.0, display_budget.1),
                 failure.egress,
             )),
         }
@@ -612,10 +632,6 @@ fn conflict(thread: &ChatThread) -> PortError {
     .into()
 }
 
-fn should_abort_tool_failure(failure: &crate::mcp::ToolCallFailure) -> bool {
-    unknown(&failure.error) || failure.egress_overflowed
-}
-
 fn invalid(reason: ValidationReason) -> PortError {
     DomainError::validation(reason).into()
 }
@@ -633,8 +649,17 @@ mod tests {
             egress_overflowed: true,
         };
         assert!(
-            should_abort_tool_failure(&overflow_failure),
+            overflow_failure.aborts_runtime(),
             "egress_overflowed must abort KeeperTurn without returning tool error to model"
+        );
+        let auth_failure = crate::mcp::ToolCallFailure {
+            error: PortError::Domain(DomainError::AuthenticationFailed),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: false,
+        };
+        assert!(
+            auth_failure.aborts_runtime(),
+            "AuthenticationFailed must abort KeeperTurn without returning a tool error to the model"
         );
         let normal_budget_failure = crate::mcp::ToolCallFailure {
             error: invalid(ValidationReason::BudgetExceeded),
@@ -642,7 +667,7 @@ mod tests {
             egress_overflowed: false,
         };
         assert!(
-            !should_abort_tool_failure(&normal_budget_failure),
+            !normal_budget_failure.aborts_runtime(),
             "ordinary non-overflow BudgetExceeded should return bounded tool error to model"
         );
     }

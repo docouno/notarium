@@ -19,7 +19,7 @@ use crate::{
     writer::{BatchEventDraft, ItemExecCtx},
 };
 
-pub(crate) const SLUG: &str = "index";
+pub(crate) const SLUG: &str = notarium_syntax::ability::FOLDER_COVER_SLUG;
 
 pub(super) fn validate_create(input: &CreateNote) -> Result<String, PortError> {
     validate_create_fields(&input.slug, input.class, input.folder_page)
@@ -49,10 +49,10 @@ pub(super) async fn authorize_cover_folder_mutation_tx(
     folder: &FolderId,
     require_active: bool,
 ) -> Result<(), PortError> {
-    let class = super::folders::folder_mutation_class(auth, &space.id)?;
-    let (facts, _) =
-        super::common::build_resource_facts_tx(tx, space, folder, class, None, require_active)
-            .await?;
+    let class = auth.folder_mutation_class(&space.id)?;
+    let facts = super::common::load_folder_ancestry_tx(tx, &space.id, folder, require_active)
+        .await?
+        .for_folder(space, class);
     auth.authorize_direct_write(&facts, &facts)?;
     Ok(())
 }
@@ -131,21 +131,11 @@ pub(super) async fn assign(
         ));
     }
     let lifecycle = row.lifecycle;
+    let previous = row.head_rev_id.clone();
     let payload =
         RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(FolderRevisionMetadata {
-            confirmation: None,
-            folder_id: folder.clone(),
-            parent_folder_id: row.parent_folder_id,
-            is_root: row.is_root,
-            slug: row.slug,
-            slug_fold: row.slug_fold,
-            display_name: row.display_name,
-            is_project: row.is_project,
-            project_slug: row.project_slug,
-            description: row.description,
             cover_note_id: cover.cloned(),
-            write_locked: row.write_locked,
-            lifecycle,
+            ..row.into()
         }))
         .encode()?;
     insert_revision_row(
@@ -156,7 +146,7 @@ pub(super) async fn assign(
         folder.as_str(),
         seq,
         visibility,
-        Some(&row.head_rev_id),
+        Some(&previous),
         None,
         None,
         &payload,
@@ -173,6 +163,7 @@ pub(super) async fn assign(
         rev_id: revision,
         lifecycle,
         doc_class: None,
+        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
     }))
 }
 

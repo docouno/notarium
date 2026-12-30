@@ -3,17 +3,18 @@ use std::sync::Arc;
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
-    ids::{AgentRunId, FolderId, NoteId, SpaceSeq},
+    ids::{AgentRunId, FolderId, NoteId},
     model::{FolderRef, SnapshotCut},
     ports::{
         AcceptBatch, AppendMemory, BatchResult, BoardMoveResult, BoardMutationFactsProvider,
         BoardPlannerAuthority, ChangeRead, ChangeReadResult, ChildFolders, Committed, CreateNote,
         CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, EnsureFolderPath,
-        ExternalObservation, ExternalObservationResult, FolderRevision, FolderSnapshot, GetNote,
-        Link, LinkBatch, LiveCollabInterceptor, MemoryAppendResult, MintAndPurge,
-        MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, MoveNoteTo, Mutation, NoteCard,
-        NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PageLimit, PortFuture,
-        RenameFolder, RenameNote, RenameProject, RollbackResult, SpaceContext,
+        ExternalObservation, ExternalObservationResult, FolderRevision, FolderSnapshot,
+        FolderWriteOutcome, GetNote, Link, LinkBatch, LiveCollabInterceptor, MarkProject,
+        MemoryAppendResult, MintAndPurge, MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote,
+        MoveNoteTo, Mutation, NoteCard, NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort,
+        PortFuture, RenameFolder, RenameNote, RenameProject, RollbackResult, SetProjectArchived,
+        SpaceContext,
     },
 };
 
@@ -25,7 +26,7 @@ pub mod common;
 pub(crate) mod folder_cover;
 pub(crate) mod folder_paths;
 pub mod folders;
-mod memory;
+pub(crate) mod memory;
 pub mod notes;
 pub mod purge;
 pub mod rollback;
@@ -50,7 +51,7 @@ impl NoteWritePort for CanonicalStore {
         request: Mutation<CreateNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
-        Box::pin(async move { notes::create_note_impl(&store, ctx, request).await })
+        Box::pin(async move { notes::create_note_impl(&store, ctx, request, None).await })
     }
 
     fn create_note_at(
@@ -60,6 +61,28 @@ impl NoteWritePort for CanonicalStore {
     ) -> PortFuture<'_, Committed<NotePlacement>> {
         let store = self.clone();
         Box::pin(async move { notes::create_note_at_impl(&store, ctx, request).await })
+    }
+
+    fn replay_create_note_at(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<notarium_core::ports::CreateNoteAtProof>,
+    ) -> PortFuture<'_, Option<Committed<NotePlacement>>> {
+        Box::pin(notes::replay_create_note_at_impl(self, ctx, request))
+    }
+    fn replay_note_placement_parent(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<notarium_core::ports::NotePlacementReplayProof>,
+    ) -> PortFuture<'_, Option<FolderRef>> {
+        Box::pin(notes::replay_note_placement_parent_impl(self, ctx, request))
+    }
+    fn replay_note_write(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<notarium_core::ports::NoteWriteProof>,
+    ) -> PortFuture<'_, Option<Committed<NoteRevision>>> {
+        Box::pin(notes::replay_note_write_impl(self, ctx, request))
     }
 
     fn edit_note(
@@ -80,7 +103,7 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move {
             match request.input.disposition {
                 DeleteDisposition::Trash | DeleteDisposition::Restore => {
-                    notes::delete_note_impl(&store, ctx, request).await
+                    notes::delete_note_impl(&store, ctx, request, None).await
                 }
                 DeleteDisposition::Purge => purge::purge_note_impl(&store, ctx, request).await,
             }
@@ -102,7 +125,7 @@ impl NoteWritePort for CanonicalStore {
         request: Mutation<MoveNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
-        Box::pin(async move { notes::move_note_impl(&store, ctx, request).await })
+        Box::pin(async move { notes::move_note_impl(&store, ctx, request, None).await })
     }
 
     fn move_note_to(
@@ -127,27 +150,40 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<MoveFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>> {
-        let store = self.clone();
-        Box::pin(async move { folders::move_folder_impl(&store, ctx, request).await })
+    ) -> PortFuture<'_, FolderWriteOutcome> {
+        folders::write_outcome(self, ctx, request, folders::FolderChange::Move)
     }
 
     fn rename_folder(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameFolder>,
-    ) -> PortFuture<'_, Committed<FolderRevision>> {
-        let store = self.clone();
-        Box::pin(async move { folders::rename_folder_impl(&store, ctx, request).await })
+    ) -> PortFuture<'_, FolderWriteOutcome> {
+        folders::write_outcome(self, ctx, request, folders::FolderChange::Rename)
     }
 
     fn rename_project(
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameProject>,
+    ) -> PortFuture<'_, FolderWriteOutcome> {
+        folders::write_outcome(self, ctx, request, folders::FolderChange::RenameProject)
+    }
+
+    fn mark_project(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MarkProject>,
     ) -> PortFuture<'_, Committed<FolderRevision>> {
-        let store = self.clone();
-        Box::pin(async move { folders::rename_project_impl(&store, ctx, request).await })
+        folders::write_committed(self, ctx, request, folders::FolderChange::Mark)
+    }
+
+    fn set_project_archived(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<SetProjectArchived>,
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
+        folders::write_committed(self, ctx, request, folders::FolderChange::Archive)
     }
 
     fn accept_batch(
@@ -168,7 +204,11 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move { memory::append(&store, ctx, request).await })
     }
 
-    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>> {
+    fn link(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<Link>,
+    ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
         Box::pin(async move { notes::link_impl(&store, ctx, request).await })
     }
@@ -177,7 +217,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: LinkBatch,
-    ) -> PortFuture<'_, BatchResult<Link>> {
+    ) -> PortFuture<'_, BatchResult<NoteRevision>> {
         let store = self.clone();
         Box::pin(async move { notes::link_many_impl(&store, ctx, request).await })
     }
@@ -197,7 +237,9 @@ impl NoteWritePort for CanonicalStore {
         request: Mutation<ExternalObservation>,
     ) -> PortFuture<'_, ExternalObservationResult> {
         let store = self.clone();
-        Box::pin(async move { notes::accept_external_observation_impl(&store, ctx, request).await })
+        Box::pin(async move {
+            notes::accept_external_observation_impl(&store, ctx, request, None).await
+        })
     }
 }
 
@@ -214,12 +256,9 @@ impl CanonicalStore {
     pub async fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: notarium_core::ports::ChildFoldersRequest,
     ) -> Result<ChildFolders, PortError> {
-        folder_paths::list_children(self, ctx, base, after, at_seq, limit).await
+        folder_paths::list_children(self, ctx, request).await
     }
 
     pub async fn note_claims_authored_link(

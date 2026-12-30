@@ -61,9 +61,9 @@ use crate::{
     },
     domain::{
         common::{
-            BatchNoteHead, FolderAncestryCache, NoteHeadRow, build_resource_facts_tx,
-            derive_command_identity_spec, load_current_space_schema_tx, load_note_head_row_tx,
-            note_rank_version_digest, validate_mutation_identity,
+            BatchNoteHead, FolderAncestryCache, NoteHeadRow, derive_command_identity_spec,
+            load_current_space_schema_tx, load_note_head_row_tx, note_rank_version_digest,
+            validate_mutation_identity,
         },
         notes::{
             analyze_and_prepare_carrier_async, changed_revision_fields_tx,
@@ -135,7 +135,12 @@ impl JobReadRegistry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 enum StoredJobPayloadV1 {
     Import { artifact: ArtifactId },
     Export { notes: Vec<NoteId>, encrypted: bool },
@@ -232,11 +237,13 @@ impl From<StoredJobStateV1> for JobState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredContentJobV1 {
     id: JobId,
     kind: StoredJobPayloadV1,
     state: StoredJobStateV1,
     completed_units: u64,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     total_units: Option<u64>,
     lease: LeaseEpoch,
     artifacts: Vec<ArtifactId>,
@@ -272,6 +279,7 @@ impl From<StoredContentJobV1> for ContentJob {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedJobV1 {
     value: StoredContentJobV1,
     receipt: MutationReceiptToken,
@@ -599,10 +607,12 @@ impl CanonicalStore {
         let scope = scope.clone();
         let id = id.clone();
         let owner = owner.to_owned();
+        let inner = std::sync::Arc::clone(&self.inner);
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
+                inner.check_writer_epoch(&scope.space_id, space.active_epoch)?;
                 let (_, _, erased, _) =
                     require_active_job_lease_tx(tx, &scope, &id, &owner, epoch).await?;
                 if erased || space.space.lifecycle != SpaceLifecycle::Active {

@@ -13,6 +13,7 @@ pub(super) enum UserInputReceipt {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum StoredUserChatSubmissionV1 {
     Appended(StoredCommittedChatEntryV1),
@@ -20,7 +21,10 @@ pub(super) enum StoredUserChatSubmissionV1 {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct StoredQueuedChatMetadataV1 {
+    pub(super) receipt: MutationReceiptToken,
+    pub(super) thread: ChatThreadId,
     pub(super) id: PendingInputId,
     pub(super) sender: PrincipalId,
     pub(super) queued_base_leaf: ThreadEntrySeq,
@@ -259,7 +263,12 @@ pub(super) async fn submit(
         };
         let ticket = match deadline
             .prepare(&ctx.budget, || {
-                store.stage_blob_for_batch(&space.scope, space.active_epoch, &prepared)
+                store.stage_blob_for_batch(
+                    &space.scope,
+                    space.active_epoch,
+                    &prepared,
+                    ctx.canonical_effect(),
+                )
             })
             .await
         {
@@ -273,7 +282,6 @@ pub(super) async fn submit(
         None
     };
 
-    let discard = staged.as_ref().and_then(StagedBlobTicket::discard);
     let owned = store.clone();
     let auth = ctx.auth().clone();
     let tx_boundary = boundary.clone();
@@ -293,7 +301,6 @@ pub(super) async fn submit(
     let result = deadline
         .submit_with_replay::<StoredUserChatSubmissionV1>(store, &ctx.budget, intent)
         .await;
-    settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
     match result {
         Ok((stored, replayed)) => Ok(stored.into_outcome_with_replay(ctx.auth(), replayed)),
         Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
@@ -425,6 +432,7 @@ async fn submit_tx(
             },
             format: content::BodyFormat::Plain,
             proposal: None,
+            verified_model_blob: None,
             staged,
             receipt_kind: UserInputReceipt::Submission,
             boundary,

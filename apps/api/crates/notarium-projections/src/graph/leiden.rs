@@ -100,7 +100,7 @@ impl LeidenSnapshot {
         check_cancel(cancel)?;
 
         let mut anchors = BTreeMap::<u32, &str>::new();
-        let mut prev_keys = std::collections::HashMap::<crate::index::ClusterKey<'_>, usize>::new();
+        let mut prev_keys = std::collections::HashMap::<crate::index::ClusterKey, usize>::new();
         let mut prev_ids = Vec::<ClusterId>::new();
         let mut raw_overlaps = std::collections::HashMap::<(u32, usize), u32>::new();
         for (idx, (&dense, &community)) in connected_originals.iter().zip(&partition).enumerate() {

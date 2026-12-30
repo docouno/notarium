@@ -33,23 +33,42 @@ use support::{
     sample_space_id,
 };
 
-async fn run_projection_reads(store: &CanonicalStore) {
-    let actor = sample_principal_id(1);
-    let epoch = LeaseEpoch::new(1).unwrap();
-    let space = store
+const PLAIN_CARRIER: &str = "---\npriority: high\n---\n# Plain\n";
+
+async fn projection_space(store: &CanonicalStore) -> notarium_canonical::SpaceRecord {
+    store
         .create_space(CreateSpaceSpec {
             space_id: sample_space_id(1),
             incarnation: sample_incarnation(1),
             root_folder_id: sample_folder_id(1),
             slug: "projection-reads".into(),
             kind: SpaceKind::Shared,
-            owner: actor.clone(),
-            active_epoch: epoch,
+            owner: sample_principal_id(1),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
             initial_last_seq: SpaceSeq::ZERO,
             created_at: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+fn plain_note() -> SyntheticNoteSpec {
+    SyntheticNoteSpec {
+        note_id: sample_note_id(10),
+        parent_folder: None,
+        slug: "plain".into(),
+        title: "Plain".into(),
+        doc_class: DocClass::UserDoc,
+        lifecycle: Lifecycle::Active,
+        carrier: PLAIN_CARRIER.into(),
+        fields: BTreeMap::new(),
+    }
+}
+
+async fn run_projection_reads(store: &CanonicalStore) {
+    let space = projection_space(store).await;
+    let actor = space.owner.clone();
+    let epoch = space.active_epoch;
     let projection = maintenance_ctx(ServicePurpose::Projection);
     let wrong_purpose = maintenance_ctx(ServicePurpose::Search);
     let scope = &space.scope;
@@ -78,23 +97,13 @@ async fn run_projection_reads(store: &CanonicalStore) {
 
     let clear = sample_note_id(10);
     let encrypted = sample_note_id(11);
-    let carrier = "---\npriority: high\n---\n# Plain\n";
     let (batch, _) = store
         .commit_synthetic_note_batch_for_test(
             scope,
             epoch,
             &actor,
             vec![
-                SyntheticNoteSpec {
-                    note_id: clear.clone(),
-                    parent_folder: None,
-                    slug: "plain".into(),
-                    title: "Plain".into(),
-                    doc_class: DocClass::UserDoc,
-                    lifecycle: Lifecycle::Active,
-                    carrier: carrier.into(),
-                    fields: BTreeMap::new(),
-                },
+                plain_note(),
                 SyntheticNoteSpec {
                     note_id: encrypted.clone(),
                     parent_folder: None,
@@ -139,7 +148,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
             .await
             .unwrap()
             .as_deref(),
-        Some(carrier)
+        Some(PLAIN_CARRIER)
     );
     let page2 = store
         .read_projection_notes_page(
@@ -265,6 +274,22 @@ async fn run_projection_reads(store: &CanonicalStore) {
         })
         .await
         .unwrap();
+    let abilities_folder = sample_folder_id(5);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: abilities_folder.clone(),
+            parent: None,
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
     let after_keeper_folder = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let skill = sample_note_id(12);
     let skill_create = store
@@ -276,10 +301,29 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 input: CreateNote {
                     folder_page: false,
                     note: skill.clone(),
-                    parent: None,
+                    parent: Some(abilities_folder.clone()),
                     slug: "skill".into(),
                     class: DocClass::Skill,
                     carrier: "---\nclass: skill\ntitle: Audit Skill\n---\n# Audit Skill\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let stray_skill = sample_note_id(19);
+    let stray_create = store
+        .create_note(
+            human.clone(),
+            Mutation {
+                identity: identity(3),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: stray_skill.clone(),
+                    parent: None,
+                    slug: "stray-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\ntitle: Stray Skill\n---\n# Stray Skill\n".into(),
                 },
             },
         )
@@ -289,8 +333,17 @@ async fn run_projection_reads(store: &CanonicalStore) {
         space_id: scope.space_id.clone(),
         note_id: skill.clone(),
     };
+    let stray_ref = NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id: stray_skill.clone(),
+    };
     let old = store
         .read_projection_note(&projection, scope, skill_create.receipt.seq(), &skill)
+        .await
+        .unwrap()
+        .unwrap();
+    let stray_old = store
+        .read_projection_note(&projection, scope, stray_create.receipt.seq(), &stray_skill)
         .await
         .unwrap()
         .unwrap();
@@ -301,7 +354,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 AgentRunId::from_bytes([4; 16]),
                 scope.space_id.clone(),
                 Some(keeper_project.clone()),
-                BTreeSet::from([skill_ref]),
+                BTreeSet::from([skill_ref, stray_ref]),
             )
             .unwrap(),
         scope.clone(),
@@ -312,28 +365,48 @@ async fn run_projection_reads(store: &CanonicalStore) {
         let cut = SnapshotCut {
             scope: scope.clone(),
             generation: ProjectionGeneration::new(1).unwrap(),
-            projected_seq: skill_create.receipt.seq(),
-            canonical_seq: skill_create.receipt.seq(),
+            projected_seq: stray_create.receipt.seq(),
+            canonical_seq: stray_create.receipt.seq(),
         };
         let cards = store
-            .hydrate_cards(keeper.clone(), cut, vec![skill.clone()])
+            .hydrate_cards(
+                keeper.clone(),
+                cut,
+                vec![skill.clone(), stray_skill.clone()],
+            )
             .await
             .unwrap();
         let carriers = store
-            .read_authorized_documents_for_search(
+            .read_authorized_documents_for_search_bounded(
                 keeper.clone(),
-                vec![notarium_canonical::changes::search::SearchDocumentTarget {
-                    note_id: skill.clone(),
-                    revision: old.revision_id.clone(),
-                    projected_at: Some(skill_create.receipt.seq()),
-                }],
+                vec![
+                    notarium_canonical::changes::search::SearchDocumentTarget {
+                        note_id: skill.clone(),
+                        revision: old.revision_id.clone(),
+                        projected_at: Some(skill_create.receipt.seq()),
+                    },
+                    notarium_canonical::changes::search::SearchDocumentTarget {
+                        note_id: stray_skill.clone(),
+                        revision: stray_old.revision_id.clone(),
+                        projected_at: Some(stray_create.receipt.seq()),
+                    },
+                ],
+                16 * 1024 * 1024,
             )
             .await
             .unwrap();
         assert!(carriers[0].is_some());
         assert!(
+            carriers[1].is_none(),
+            "stray root skill outside .abilities must stay hidden from project-pinned Keeper"
+        );
+        assert!(
             cards[0].is_some(),
             "historical cards must bind the skill note visible at the command cut"
+        );
+        assert!(
+            cards[1].is_none(),
+            "stray root skill card must stay hidden from project-pinned Keeper"
         );
     }
 
@@ -547,6 +620,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
             human.clone(),
             schema.receipt.seq(),
             vec![(sample_note_id(13), moved.value.revision)],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )
         .await
         .unwrap();
@@ -698,7 +772,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 None,
             )
             .await
@@ -710,7 +784,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 Some(keeper_project.clone()),
             )
             .await
@@ -733,14 +807,14 @@ async fn run_projection_reads(store: &CanonicalStore) {
         )
         .await
         .unwrap();
-    let after_move_seq = moved_folder.receipt.seq();
+    let after_move_seq = moved_folder.receipt().unwrap().seq();
     assert!(
         !store
             .can_index_remote_search_note(
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 None,
             )
             .await
@@ -753,7 +827,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 Some(keeper_project.clone()),
             )
             .await
@@ -774,6 +848,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 scope,
                 cut,
                 std::slice::from_ref(parent),
+                None,
             )
             .await
             .unwrap();
@@ -834,7 +909,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
         "trashed folder ancestry must return None"
     );
     let hidden_projected = store
-        .read_authorized_documents_for_search(
+        .read_authorized_documents_for_search_bounded(
             human.clone(),
             vec![
                 notarium_canonical::changes::search::SearchDocumentTarget {
@@ -848,6 +923,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                     projected_at: None,
                 },
             ],
+            16 * 1024 * 1024,
         )
         .await
         .unwrap();
@@ -862,6 +938,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
             human.clone(),
             after_move_seq,
             vec![(nested_note, nested_created.value.revision)],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )
         .await
         .unwrap();
@@ -869,6 +946,87 @@ async fn run_projection_reads(store: &CanonicalStore) {
         hidden_overlay[0].1.is_none(),
         "notes under a trashed folder must be hidden from search overlay reads"
     );
+}
+
+#[tokio::test]
+async fn projection_carrier_retries_one_expired_snapshot() {
+    use std::time::Duration;
+
+    let root = TempDataRoot::new("projection-carrier-retry");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(1), root.data_root());
+    let notarium_canonical::SqlBackendConfig::Sqlite { read_pool_size, .. } = &mut config.sql
+    else {
+        unreachable!();
+    };
+    *read_pool_size = 1;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let space = projection_space(&store).await;
+    let ctx = maintenance_ctx(ServicePurpose::Projection);
+    let (batch, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &space.scope,
+            space.active_epoch,
+            &space.owner,
+            vec![plain_note()],
+        )
+        .await
+        .unwrap();
+    let page = store
+        .read_projection_notes_page(
+            &ctx,
+            &space.scope,
+            batch.last_seq,
+            None,
+            PageLimit::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let read =
+        || store.read_projection_note_carrier(&ctx, &space.scope, batch.last_seq, &page.rows[0]);
+
+    // Exhaust the pool until the first read has actually failed. The retry
+    // must use the original witness, with the failed attempt still counted.
+    let reader = store.hold_sqlite_reader_for_test().await;
+    store.reset_projection_read_metrics_for_test();
+    let release = async {
+        while store
+            .projection_read_metrics_for_test()
+            .non_successful_reads
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drop(reader);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(read(), release)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().as_deref(), Some(PLAIN_CARRIER));
+    assert_eq!(
+        store
+            .projection_read_metrics_for_test()
+            .non_successful_reads,
+        1
+    );
+
+    let reader = store.hold_sqlite_reader_for_test().await;
+    store.reset_projection_read_metrics_for_test();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read())
+            .await
+            .unwrap(),
+        Err(notarium_core::error::PortError::DeadlineExceeded(_))
+    ));
+    assert_eq!(
+        store
+            .projection_read_metrics_for_test()
+            .non_successful_reads,
+        2
+    );
+    drop(reader);
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]

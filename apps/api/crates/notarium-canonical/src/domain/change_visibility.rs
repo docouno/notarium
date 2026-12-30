@@ -1,5 +1,5 @@
 //! Authority for log metadata and bounded overlay versions at one command boundary.
-use super::common::{BatchNoteHead, FolderAncestryCache, combine_lifecycle};
+use super::common::{BatchNoteHead, FolderAncestryCache, HistoricalFolderCache, combine_lifecycle};
 use crate::{
     CanonicalStore, SpaceRecord,
     changes::LogRevision,
@@ -12,7 +12,7 @@ use notarium_core::{
     auth::{EngineAuthContext, PendingTaint, PrincipalKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{JobId, NoteId, RevisionId, SpaceSeq},
+    ids::{FolderId, JobId, NoteId, RevisionId, SpaceSeq},
     model::Lifecycle,
     ports::{
         Change, ChangeKind, ContentJobKind, EntityId, MaintenanceContext, NoteProvenance,
@@ -26,7 +26,6 @@ use std::{
 };
 
 pub(crate) struct ChangePagePreload {
-    pub(crate) folder_cuts: Vec<i64>,
     pub(crate) preloaded_notes: HashSet<NoteId>,
     pub(crate) fenced_notes: HashSet<NoteId>,
     pub(crate) note_heads: Option<BTreeMap<NoteId, BatchNoteHead>>,
@@ -36,10 +35,8 @@ pub(crate) struct ChangeVisibility<'a> {
     space: &'a SpaceRecord,
     auth: &'a EngineAuthContext,
     live: FolderAncestryCache,
-    historical: FolderAncestryCache,
+    historical: HistoricalFolderCache,
     cut: SpaceSeq,
-    folder_cuts: Option<Vec<i64>>,
-    historical_epoch: Option<usize>,
     preloaded_notes: Option<HashSet<NoteId>>,
     fenced_notes: Option<HashSet<NoteId>>,
     preloaded_heads: Option<BTreeMap<NoteId, BatchNoteHead>>,
@@ -63,8 +60,6 @@ impl<'a> ChangeVisibility<'a> {
             live: Default::default(),
             historical: Default::default(),
             cut: SpaceSeq::ZERO,
-            folder_cuts: None,
-            historical_epoch: None,
             preloaded_notes: None,
             fenced_notes: None,
             preloaded_heads: None,
@@ -75,11 +70,23 @@ impl<'a> ChangeVisibility<'a> {
     }
 
     pub(crate) fn with_preload(mut self, preload: ChangePagePreload) -> Self {
-        self.folder_cuts = Some(preload.folder_cuts);
         self.preloaded_notes = Some(preload.preloaded_notes);
         self.fenced_notes = Some(preload.fenced_notes);
         self.preloaded_heads = preload.note_heads;
         self
+    }
+
+    pub(crate) async fn preload_live_folders_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        folders: &[FolderId],
+    ) -> Result<(), PortError> {
+        if !folders.is_empty() {
+            self.live
+                .preload_batch_tx(tx, &self.space.space.id, folders)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn all_notes_visible(&self) -> bool {
@@ -134,6 +141,7 @@ impl<'a> ChangeVisibility<'a> {
                             &self.space.space,
                             &head.parent_folder_id,
                             head.doc_class,
+                            head.memory_slot.as_ref(),
                             Some(head.note_id.clone()),
                             false,
                         )
@@ -144,12 +152,12 @@ impl<'a> ChangeVisibility<'a> {
             } else {
                 false
             }
-        } else if let Some((facts, _)) = self
+        } else if let Some(live) = self
             .live
             .live_note_facts(tx, &self.space.space, note, false)
             .await?
         {
-            self.auth.can_view_resource(&facts).is_ok()
+            self.auth.can_view_resource(&live.facts).is_ok()
         } else {
             false
         };
@@ -205,21 +213,28 @@ impl<'a> ChangeVisibility<'a> {
             };
             let (facts, ancestry) = self
                 .historical
-                .build_resource_facts_tx(
+                .build_resource_facts_at_cut_tx(
                     tx,
+                    &self.space.scope,
                     &self.space.space,
+                    self.cut,
+                    &self.live,
                     parent,
                     *class,
+                    revision.memory_slot.as_ref(),
                     Some(note.clone()),
                     false,
                 )
                 .await?;
             let taint = self.auth.check_read(&facts)?;
-            let provenance = if want_provenance {
+            let mut provenance = if want_provenance {
                 revision.provenance(&ancestry, note)
             } else {
                 None
             };
+            if let Some(value) = &mut provenance {
+                value.path = self.auth.visible_note_path(&facts, &value.path)?;
+            }
             Ok((revision.revision_id.clone(), provenance, taint))
         }
         .await;
@@ -285,14 +300,6 @@ impl<'a> ChangeVisibility<'a> {
         Ok(taint)
     }
 
-    pub(crate) async fn filter(
-        &mut self,
-        tx: &mut BackendConn<'_>,
-        change: &mut Change,
-    ) -> Result<Option<PendingTaint>, PortError> {
-        self.filter_page_change(tx, change, None, false).await
-    }
-
     pub(crate) async fn filter_page_change(
         &mut self,
         tx: &mut BackendConn<'_>,
@@ -304,17 +311,6 @@ impl<'a> ChangeVisibility<'a> {
         if self.cut != cut {
             self.cut = cut;
             self.visible_versions.clear();
-            let keep_historical = self.folder_cuts.as_ref().is_some_and(|cuts| {
-                let epoch = cuts.partition_point(|&v| v <= cut.get() as i64);
-                let can_keep = self.historical_epoch == Some(epoch);
-                if !can_keep {
-                    self.historical_epoch = Some(epoch);
-                }
-                can_keep
-            });
-            if !keep_historical {
-                self.historical = FolderAncestryCache::at_cut(&self.space.scope, cut);
-            }
         }
         let record = self.space;
         let space = &record.space;
@@ -341,9 +337,7 @@ impl<'a> ChangeVisibility<'a> {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                     }
-                    Ok(self
-                        .auth
-                        .check_folder_read(space, &record.root_folder_id, &[])?)
+                    Ok(self.auth.check_space_wide_read(space)?)
                 }
                 EntityId::Note(_) if change.kind == ChangeKind::Purge => {
                     let grant = self
@@ -360,9 +354,7 @@ impl<'a> ChangeVisibility<'a> {
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    Ok(self
-                        .auth
-                        .check_folder_read(space, &record.root_folder_id, &[])?)
+                    Ok(self.auth.check_space_wide_read(space)?)
                 }
                 EntityId::Note(note) => {
                     let (version, provenance, mut taint) = self
@@ -404,26 +396,33 @@ impl<'a> ChangeVisibility<'a> {
                     }
                     Ok(taint)
                 }
-                EntityId::Folder(folder)
+                EntityId::Folder(_)
                     if self
                         .auth
                         .spaces()
                         .get(&space.id)
                         .is_some_and(|g| g.project_root.is_none()) =>
                 {
-                    Ok(self.auth.check_folder_read(space, folder, &[])?)
+                    Ok(self.auth.check_space_wide_read(space)?)
                 }
                 EntityId::Folder(folder) => {
                     let live = self
                         .live
                         .load_ancestry_tx(tx, &space.id, folder, false)
                         .await?;
-                    self.auth.can_view_folder(space, folder, &live.ancestors)?;
+                    self.auth.can_view_folder(space, live.project.as_ref())?;
                     let old = self
                         .historical
-                        .load_ancestry_tx(tx, &space.id, folder, false)
+                        .load_ancestry_at_cut_tx(
+                            tx,
+                            &self.space.scope,
+                            cut,
+                            &self.live,
+                            folder,
+                            false,
+                        )
                         .await?;
-                    Ok(self.auth.check_folder_read(space, folder, &old.ancestors)?)
+                    Ok(self.auth.check_folder_read(space, old.project.as_ref())?)
                 }
                 EntityId::Thread(id) => {
                     let live_mask =
@@ -493,11 +492,22 @@ impl<'a> ChangeVisibility<'a> {
                 };
                 if let Some(revision) = revision
                     && revision.revision_id == change.revision
-                    && let Some((parent, _)) = &revision.note
+                    && let Some((parent, class)) = &revision.note
                 {
-                    let ancestry = self
+                    let (_, ancestry) = self
                         .historical
-                        .load_ancestry_tx(tx, &self.space.scope.space_id, parent, false)
+                        .build_resource_facts_at_cut_tx(
+                            tx,
+                            &self.space.scope,
+                            space,
+                            cut,
+                            &self.live,
+                            parent,
+                            *class,
+                            revision.memory_slot.as_ref(),
+                            Some(note.clone()),
+                            false,
+                        )
                         .await?;
                     change.provenance = revision.provenance(&ancestry, note);
                 }
@@ -549,8 +559,11 @@ impl CanonicalStore {
                 let record = load_space_record(tx, &change.cursor.scope.space_id).await?;
                 change.cursor.check(&record.scope)?;
                 require_command_end_tx(tx, &record.scope, change.command_range.last_seq).await?;
+                // A projection may have captured the full Space-relative path.
+                // Rebuild supplied provenance at the cut for this subscriber.
+                let with_provenance = change.provenance.take().is_some();
                 let taint = ChangeVisibility::new(&record, &auth)
-                    .filter(tx, &mut change)
+                    .filter_page_change(tx, &mut change, None, with_provenance)
                     .await?;
                 Ok(taint.map(|t| (change, t)))
             })

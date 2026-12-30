@@ -1,5 +1,6 @@
 use super::*;
 use notarium_core::ports::EnsureFolderPath;
+use notarium_core::ports::{ChildFolderContent, ChildFoldersRequest};
 
 pub(super) async fn check(
     store: &CanonicalStore,
@@ -416,10 +417,12 @@ pub(super) async fn check(
     let listed = store
         .list_child_folders(
             ctx.clone(),
-            Some(batch_parent.folder_id.clone()),
-            None,
-            None,
-            PageLimit::new(100).unwrap(),
+            ChildFoldersRequest::Open {
+                at_seq: None,
+                folder: Some(batch_parent.folder_id.clone()),
+                content: ChildFolderContent::All,
+                limit: PageLimit::new(100).unwrap(),
+            },
         )
         .await
         .unwrap();
@@ -434,9 +437,8 @@ pub(super) async fn check(
         );
     }
 
-    // Folder cover notes must be `DocClass::UserDoc` at creation, and even for a legacy
-    // non-`UserDoc` cover note a memory-only Keeper must not mutate `folder_heads.cover_note_id`
-    // via `move_note`, `delete_note`, or `purge_note`.
+    // A folder page must be a UserDoc. A Keeper cannot change a binding even
+    // if the stored class of that page is inconsistent.
     let bad_cover_dir = FolderId::from_bytes([0xD1; 16]);
     let other_cover_dir = FolderId::from_bytes([0xD2; 16]);
     for (fid, slug) in [
@@ -479,7 +481,7 @@ pub(super) async fn check(
         .await;
     assert_validation_err(&mem_cover_create, ValidationReason::InvalidState);
 
-    let legacy_mem_cover = sample_note_id(246);
+    let inconsistent_cover = sample_note_id(246);
     store
         .create_note(
             owner_ctx_again.clone(),
@@ -488,7 +490,7 @@ pub(super) async fn check(
                 owner,
                 CreateNote {
                     parent: Some(bad_cover_dir.clone()),
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     slug: "index".into(),
                     folder_page: true,
                     class: DocClass::UserDoc,
@@ -498,12 +500,12 @@ pub(super) async fn check(
         )
         .await
         .unwrap();
-    // Simulate a legacy non-UserDoc cover row so defense-in-depth guards on move/delete/purge are exercised.
+    // Corrupt the class without touching the parent folder or the revision.
     let updated = store
         .execute_diagnostic_write_sql_for_test(&format!(
             "UPDATE note_heads SET doc_class='agent-memory' WHERE space_id='{}' AND note_id='{}'",
             scope.space_id.as_str(),
-            legacy_mem_cover.as_str()
+            inconsistent_cover.as_str()
         ))
         .await
         .unwrap();
@@ -525,7 +527,7 @@ pub(super) async fn check(
                 scope,
                 owner,
                 MoveNote {
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     parent: Some(other_cover_dir),
                     slug: "index".into(),
                 },
@@ -546,7 +548,7 @@ pub(super) async fn check(
                 scope,
                 owner,
                 DeleteNote {
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     disposition: DeleteDisposition::Trash,
                 },
             ),
@@ -566,7 +568,7 @@ pub(super) async fn check(
                 scope,
                 owner,
                 DeleteNote {
-                    note: legacy_mem_cover.clone(),
+                    note: inconsistent_cover.clone(),
                     disposition: DeleteDisposition::Purge,
                 },
             ),
@@ -579,13 +581,29 @@ pub(super) async fn check(
         ),
         "memory-only Keeper must not purge a folder cover note, got {keeper_purge:?}"
     );
+    let folder = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: bad_cover_dir,
+    };
     assert_eq!(
-        cover_at(&FolderRef {
-            space_id: scope.space_id.clone(),
-            folder_id: bad_cover_dir,
-        })
-        .await,
-        Some(legacy_mem_cover),
+        cover_at(&folder).await,
+        None,
+        "only UserDoc pages are visible"
+    );
+    // Restore only the class. The original binding must become readable again
+    // without repairing the folder or re-creating its note.
+    let restored = store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE note_heads SET doc_class='user-doc' WHERE space_id='{}' AND note_id='{}' AND doc_class='agent-memory'",
+            scope.space_id.as_str(),
+            inconsistent_cover.as_str()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(
+        cover_at(&folder).await,
+        Some(inconsistent_cover),
         "failed Keeper mutations must leave folder cover binding intact"
     );
 
@@ -860,8 +878,8 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(renamed.value.folder, leaf_snap.reference);
-    assert_eq!(renamed.value.revision, renamed_snap.revision);
+    assert_eq!(renamed.value().folder, leaf_snap.reference);
+    assert_eq!(renamed.value().revision, renamed_snap.revision);
 
     // Replay create_note_at after its created folder was renamed still returns the original placement.
     let replayed_create = store
@@ -895,17 +913,17 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(moved_folder.value.revision, moved_folder_snap.revision);
-    assert_ne!(moved_folder.value.revision, renamed.value.revision);
+    assert_eq!(moved_folder.value().revision, moved_folder_snap.revision);
+    assert_ne!(moved_folder.value().revision, renamed.value().revision);
 
     // Replay earlier rename_folder after subsequent move_folder still returns original revision!
     let replayed_rename = store
         .rename_folder(ctx.clone(), rename_req)
         .await
         .expect("replay rename_folder");
-    assert!(!renamed.replayed);
-    assert!(replayed_rename.replayed);
-    assert_eq!(replayed_rename.value, renamed.value);
+    assert!(!renamed.replayed());
+    assert!(replayed_rename.replayed());
+    assert_eq!(replayed_rename.value(), renamed.value());
 
     // Replay move_note_to after renaming its target folder still returns original placement.
     let rename_moved_dir = store
@@ -922,7 +940,7 @@ async fn check_atomic_note_placement_and_folder_revisions(
         )
         .await
         .unwrap();
-    assert_eq!(rename_moved_dir.value.folder, moved_dir.reference);
+    assert_eq!(rename_moved_dir.value().folder, moved_dir.reference);
     let replayed_move = store
         .move_note_to(ctx.clone(), valid_move)
         .await
@@ -961,7 +979,7 @@ async fn check_atomic_note_placement_and_folder_revisions(
                 owner,
                 RenameProject {
                     folder: proj_id.clone(),
-                    name: "atomic-proj-v2".into(),
+                    project_slug: Some("atomic-proj-v2".into()),
                     display_name: Some("Atomic Proj V2".into()),
                 },
             ),
@@ -969,10 +987,155 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .expect("rename_project");
     let proj_snap = store
-        .resolve_folder_path(ctx, Some(proj_id), String::new())
+        .resolve_folder_path(ctx.clone(), Some(proj_id), String::new())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(renamed_proj.value.folder, proj_ref);
-    assert_eq!(renamed_proj.value.revision, proj_snap.revision);
+    assert_eq!(renamed_proj.value().folder, proj_ref);
+    assert_eq!(renamed_proj.value().revision, proj_snap.revision);
+
+    // 4. Cover-only mutations without folder creation (`create_note`, `delete_note(Trash)`,
+    //    `restore_note`, `move_note`, and `mint_and_purge`) must all emit
+    //    `MutationEffect::AwaitProjection { reason: AwaitReason::Structural }`.
+    let cover_dir_a = FolderId::from_bytes([0xce; 16]);
+    let cover_dir_b = FolderId::from_bytes([0xcf; 16]);
+    for (fid, slug) in [(&cover_dir_a, "cover-eff-a"), (&cover_dir_b, "cover-eff-b")] {
+        store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch,
+                folder_id: fid.clone(),
+                parent: None,
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let cover_note_id = NoteId::from_bytes([0xce; 16]);
+    let assert_structural_effect = |label: &str, effect: &MutationEffect| {
+        assert!(
+            matches!(
+                effect,
+                MutationEffect::AwaitProjection {
+                    reason: AwaitReason::Structural
+                }
+            ),
+            "{label} must emit AwaitProjection(Structural), got {effect:?}"
+        );
+    };
+    let created_cover = store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: true,
+                    note: cover_note_id.clone(),
+                    parent: Some(cover_dir_a.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cover A\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([created_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("create_note cover", &eff[0].effect);
+
+    let trashed_cover = store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                DeleteNote {
+                    note: cover_note_id.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([trashed_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("trash cover", &eff[0].effect);
+
+    let restored_cover = store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                DeleteNote {
+                    note: cover_note_id.clone(),
+                    disposition: DeleteDisposition::Restore,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([restored_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("restore cover", &eff[0].effect);
+
+    let moved_cover = store
+        .move_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MoveNote {
+                    note: cover_note_id.clone(),
+                    parent: Some(cover_dir_b.clone()),
+                    slug: "index".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([moved_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("move_note cover", &eff[0].effect);
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let minted_cover = store
+        .mint_and_purge(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MintAndPurge {
+                    old_note: cover_note_id,
+                    expected_revision: moved_cover.value.revision.clone(),
+                    new_note: NoteId::from_bytes([0xcf; 16]),
+                    new_slug: Some("encrypted-cover".into()),
+                    encrypted_carrier: format!(
+                        "---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n"
+                    ),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([minted_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("mint_and_purge cover", &eff[0].effect);
 }

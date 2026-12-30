@@ -12,8 +12,8 @@ use notarium_core::{
     ids::{NoteId, ProjectionGeneration, SpaceSeq},
     ports::{
         GraphNodeId, GraphQuery, GraphTier, GroupKey, MaintenanceContext, MoveBoardCard,
-        MoveFolder, NoteWritePort, RankExpectation, RankNeighbor, ServiceAuthority, ServicePurpose,
-        ViewGraphPort, ViewResult, ViewRow,
+        RankExpectation, RankNeighbor, ServiceAuthority, ServicePurpose, ViewGraphPort, ViewResult,
+        ViewRow,
     },
     query::{FieldFilterAstV1, Predicate, ReadRequest},
     receipt::{AwaitWatermarks, CausalBasis, MutationReceiptToken, ReceiptSet},
@@ -30,6 +30,7 @@ use super::{
         open_canonical, projection_context,
     },
     observations::Observer,
+    projects,
     report::{
         Backend, BackendMeasurements, CORPUS_NOTES, FIELDS_PER_NOTE, LAGGED_BATCH_NOTES,
         LINKS_PER_NOTE, MINIMUM_SAMPLES, TAIL_NOTES, Timing,
@@ -37,13 +38,13 @@ use super::{
 };
 
 const SAMPLE_COUNT: usize = MINIMUM_SAMPLES;
-const PHASE_WAIT: Duration = Duration::from_secs(600);
+pub(super) const PHASE_WAIT: Duration = Duration::from_secs(600);
 
 fn generation() -> ProjectionGeneration {
     ProjectionGeneration::new(1).unwrap()
 }
 
-fn time_ns(start: Instant) -> u64 {
+pub(super) fn time_ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).expect("duration fits in u64 nanoseconds")
 }
 
@@ -92,7 +93,7 @@ async fn start(
     .expect("start projection reactor")
 }
 
-async fn wait(engine: &ProjectionEngine, fixture: &Corpus, seq: SpaceSeq) {
+pub(super) async fn wait(engine: &ProjectionEngine, fixture: &Corpus, seq: SpaceSeq) {
     let mut budget = budget();
     budget.remaining = PHASE_WAIT;
     let cut = engine
@@ -100,6 +101,27 @@ async fn wait(engine: &ProjectionEngine, fixture: &Corpus, seq: SpaceSeq) {
         .await
         .unwrap_or_else(|error| panic!("wait for projected command-end {seq:?}: {error:?}"));
     assert!(cut.projected_seq >= seq);
+}
+
+// A projected graph change can still have a scheduled settlement. Wait
+// outside the timed interval so it cannot pin or reopen a cold mapping.
+pub(super) async fn wait_for_graph(derived: &DerivedStore, fixture: &Corpus, seq: SpaceSeq) {
+    tokio::time::timeout(PHASE_WAIT, async {
+        loop {
+            let watermark = derived
+                .watermarks(&fixture.space.scope.space_id)
+                .await
+                .expect("read graph watermark")
+                .expect("projected Space watermark");
+            if watermark.graph_settled_seq == seq {
+                assert_eq!(watermark.snapshot_seq, seq);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("settle the benchmark graph at {seq:?}"));
 }
 
 async fn reopen(
@@ -188,20 +210,12 @@ pub(crate) async fn backend_profile(
     }
     let cold_board = Timing::from_samples(cold_board_samples);
     report_timing(backend, "cold board", &cold_board);
+    drop(checkpoint);
 
-    watched.watch_folder_move().await;
-    let mut folder_move = fixture.command(MoveFolder {
-        folder: fixture.moved_folder.clone(),
-        new_parent: Some(fixture.destination_folder.clone()),
-    });
-    folder_move.preconditions.revision = Some(fixture.moved_folder_revision.clone());
-    let moved = store
-        .move_folder(fixture.ctx(), folder_move)
-        .await
-        .expect("move the 100k-note source subtree");
-    wait(&engine, &fixture, moved.receipt.seq()).await;
-    let (unqualified_move_rewrites, candidate_move_rewrites) = watched.folder_move_touches().await;
-    drop(watched);
+    eprintln!("projection benchmark {backend:?}: measuring project counts, search and movement");
+    let projects = projects::run(&fixture, &store, &engine, &derived, &watched, &cache).await;
+    eprintln!("projection benchmark {backend:?} projects: {projects:?}");
+    watched.finish_folder_move().await;
 
     eprintln!("projection benchmark {backend:?}: checking exact reads during the import");
     let (warm_ranked_board, cold_ranked_board, first_done) =
@@ -211,31 +225,12 @@ pub(crate) async fn backend_profile(
     eprintln!(
         "projection benchmark {backend:?} receipt updates: {stale_frames} stale frames of {ryow_frames}"
     );
-    drop(checkpoint);
-
     eprintln!("projection benchmark {backend:?}: recovering the durable projection tail");
     let base = engine
         .checkpoint_for_test(&fixture.space.scope, imported)
         .await
         .expect("checkpoint the completed import before producing a replay tail");
-    // The import may have checkpointed structural rows ahead of the graph.
-    // Let its scheduled settlement finish before making a graph-neutral tail.
-    tokio::time::timeout(PHASE_WAIT, async {
-        loop {
-            let watermark = derived
-                .watermarks(&fixture.space.scope.space_id)
-                .await
-                .expect("read replay fixture watermark")
-                .expect("projected Space watermark");
-            if watermark.graph_settled_seq == imported {
-                assert_eq!(watermark.snapshot_seq, imported);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("settle the import graph before measuring replay");
+    wait_for_graph(&derived, &fixture, imported).await;
     let final_notes = CORPUS_NOTES + LAGGED_BATCH_NOTES;
     let first_tail_note = final_notes - TAIL_NOTES;
     // One new tag tests recovered metadata without changing the benchmark
@@ -300,6 +295,7 @@ pub(crate) async fn backend_profile(
         .await;
     let (frame_before, _) = open_board(&engine, &fixture, None, no_receipts()).await;
     let board_before = board_witness(&frame_before);
+    projects::verify_rebuild(&engine, &fixture, tail, final_notes).await;
 
     drop(engine);
     projector
@@ -347,6 +343,7 @@ pub(crate) async fn backend_profile(
     });
     let watched = observer(backend, &cache, pool).await;
     let (frame_after, _) = open_board(&engine, &fixture, None, no_receipts()).await;
+    projects::verify_rebuild(&engine, &fixture, tail, final_notes).await;
     let identical_rebuild = watched.counts().await == (final_notes, final_edges, final_edges)
         && digest
             == watched
@@ -386,8 +383,7 @@ pub(crate) async fn backend_profile(
         failed_rebuild_reads: metadata.non_successful_reads,
         rebuild_sqlite_busy,
         identical_rebuild,
-        unqualified_move_rewrites,
-        candidate_move_rewrites,
+        projects,
     }
 }
 

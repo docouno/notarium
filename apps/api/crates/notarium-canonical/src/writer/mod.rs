@@ -16,9 +16,9 @@ use notarium_core::{
         SpaceSeq,
     },
     model::{HistoryScope, Lifecycle},
-    ports::{AuthorityGuard, CallBudget, ConfirmedChatStep},
+    ports::{AuthorityGuard, CallBudget, ConfirmedChatStep, FolderChangeEffects},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use sqlx::Row;
 use tokio::{
     sync::{Mutex, Notify, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot},
@@ -91,6 +91,7 @@ pub struct BatchEventDraft {
     pub rev_id: RevisionId,
     pub lifecycle: Lifecycle,
     pub doc_class: Option<DocClass>,
+    pub folder_effects: FolderChangeEffects,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +112,7 @@ pub struct ItemCommitArtifacts {
     pub receipt_sanitized_blob: Vec<u8>,
     pub receipt_owner_note_ids: Vec<NoteId>,
     pub response_bytes: Vec<u8>,
+    pub receipt_only: bool,
 }
 
 pub(crate) enum CommitAction {
@@ -139,6 +141,21 @@ impl ItemCommitArtifacts {
             receipt_sanitized_blob: Vec::new(),
             receipt_owner_note_ids: Vec::new(),
             response_bytes,
+            receipt_only: false,
+        }
+    }
+
+    pub(crate) fn no_op_receipt(response_bytes: Vec<u8>, receipt_sanitized_blob: Vec<u8>) -> Self {
+        Self {
+            command_id: String::new(),
+            command_kind: String::new(),
+            events: Vec::new(),
+            change_payload: None,
+            receipt_detail_blob: None,
+            receipt_sanitized_blob,
+            receipt_owner_note_ids: Vec::new(),
+            response_bytes,
+            receipt_only: true,
         }
     }
 }
@@ -1489,7 +1506,7 @@ impl crate::CanonicalStore {
         intent: PreparedWriteIntent,
     ) -> Result<R, PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let deadline =
             crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
@@ -1498,14 +1515,11 @@ impl crate::CanonicalStore {
     }
 
     #[cfg(feature = "test-support")]
-    pub async fn submit_fixture_write_command<R>(
+    pub async fn submit_fixture_write_command(
         &self,
         budget: &CallBudget,
         intent: PreparedWriteIntent,
-    ) -> Result<R, PortError>
-    where
-        R: Serialize + DeserializeOwned + Send + 'static,
-    {
+    ) -> Result<u64, PortError> {
         self.submit_write_command(budget, intent).await
     }
 
@@ -1517,7 +1531,7 @@ impl crate::CanonicalStore {
         pretracked_guard: Option<ActiveWriteOpGuard>,
     ) -> Result<R, PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         self.submit_write_command_until_with_effect(
             budget,
@@ -1537,7 +1551,7 @@ impl crate::CanonicalStore {
         pretracked_guard: Option<ActiveWriteOpGuard>,
     ) -> Result<(R, bool), PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         self.submit_write_command_until_with_effect_replay(
             budget,
@@ -1558,7 +1572,7 @@ impl crate::CanonicalStore {
         pretracked_guard: Option<ActiveWriteOpGuard>,
     ) -> Result<R, PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         self.submit_write_command_until_with_effect_replay(
             budget,
@@ -1580,7 +1594,7 @@ impl crate::CanonicalStore {
         pretracked_guard: Option<ActiveWriteOpGuard>,
     ) -> Result<(R, bool), PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let mut batch_intent: BatchWriteIntent = intent.into();
         batch_intent.canonical_effect = canonical_effect;
@@ -1595,7 +1609,7 @@ impl crate::CanonicalStore {
         intent: PreparedWriteIntent,
     ) -> Result<(R, bool), PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let mut batch_intent: BatchWriteIntent = intent.into();
         batch_intent.is_purge = true;
@@ -1611,7 +1625,7 @@ impl crate::CanonicalStore {
         pretracked_guard: Option<ActiveWriteOpGuard>,
     ) -> Result<(R, bool), PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let is_idempotent = intent.prepared.idempotency.is_some();
         let writer = self.inner.writer()?;
@@ -1627,13 +1641,25 @@ impl crate::CanonicalStore {
                 pretracked_guard,
             )
             .await?;
-        let decoded = rmp_serde::from_slice(&outcome.bytes).map_err(|err| {
-            if is_idempotent {
-                unknown_commit_outcome("decode_writer_command_outcome", err.to_string())
-            } else {
-                unknown_commit_non_idempotent("decode_writer_command_outcome", err.to_string())
+        let decoded: R = match crate::codec::decode_msgpack_bounded(
+            &outcome.bytes,
+            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+        ) {
+            Ok(val) => val,
+            Err(err) => {
+                if let Some(boxed) = outcome.delivery_taint {
+                    let (_, pending_taint) = *boxed;
+                    pending_taint.discard();
+                }
+                return Err(if outcome.replayed {
+                    internal_not_committed("decode_replayed_receipt", err.to_string())
+                } else if is_idempotent {
+                    unknown_commit_outcome("decode_writer_command_outcome", err.to_string())
+                } else {
+                    unknown_commit_non_idempotent("decode_writer_command_outcome", err.to_string())
+                });
             }
-        })?;
+        };
         if let Some(boxed) = outcome.delivery_taint {
             let (auth, pending_taint) = *boxed;
             pending_taint.commit(&auth);
@@ -1675,7 +1701,11 @@ impl crate::CanonicalStore {
                 None,
             )
             .await?;
-        let decoded = rmp_serde::from_slice(&raw.bytes).map_err(|error| {
+        let decoded = crate::codec::decode_msgpack_bounded(
+            &raw.bytes,
+            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+        )
+        .map_err(|error| {
             if replay_safe {
                 unknown_commit_outcome("decode_room_wal_outcome", error.to_string())
             } else {
@@ -1829,7 +1859,7 @@ impl crate::CanonicalStore {
         intents: Vec<PreparedWriteIntent>,
     ) -> Result<(Vec<Result<(R, bool), PortError>>, SpaceSeq), PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         self.submit_write_group(budget, space_id, intents, GroupMode::Shared)
             .await
@@ -1842,7 +1872,7 @@ impl crate::CanonicalStore {
         intents: Vec<PreparedWriteIntent>,
     ) -> Result<(Vec<Result<(R, bool), PortError>>, SpaceSeq), PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         self.submit_write_group(budget, space_id, intents, GroupMode::Isolated)
             .await
@@ -1855,7 +1885,7 @@ impl crate::CanonicalStore {
         intent: PreparedWriteIntent,
     ) -> Result<R, PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let mut budget = budget.clone();
         budget.remaining = deadline.remaining(&budget)?;
@@ -1871,7 +1901,7 @@ impl crate::CanonicalStore {
         intent: PreparedWriteIntent,
     ) -> Result<R, PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let mut budget = budget.clone();
         budget.remaining = deadline.remaining(&budget)?;
@@ -1897,7 +1927,7 @@ impl crate::CanonicalStore {
         mode: GroupMode,
     ) -> Result<R, PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let space = intent.scope.space_id.clone();
         let (mut items, _) = self
@@ -1917,20 +1947,81 @@ impl crate::CanonicalStore {
         mode: GroupMode,
     ) -> Result<(Vec<Result<(R, bool), PortError>>, SpaceSeq), PortError>
     where
-        R: Serialize + DeserializeOwned + Send + 'static,
+        R: Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
+        let is_idempotent_flags: Vec<bool> = intents
+            .iter()
+            .map(|intent| intent.idempotency.is_some())
+            .collect();
         let writer = self.inner.writer()?;
         let (raw_items, effective_cut) = writer
             .submit_batch_raw(&self.inner, budget, space_id, intents, mode)
             .await?;
         let mut decoded = Vec::with_capacity(raw_items.len());
-        let mut pending_taints = Vec::new();
-        for raw_res in raw_items {
+        let mut pending_taints: Vec<
+            Box<(
+                notarium_core::auth::EngineAuthContext,
+                notarium_core::auth::PendingTaint,
+            )>,
+        > = Vec::new();
+        let discard_all = |taints: Vec<
+            Box<(
+                notarium_core::auth::EngineAuthContext,
+                notarium_core::auth::PendingTaint,
+            )>,
+        >| {
+            for boxed in taints {
+                let (_, pending_taint) = *boxed;
+                pending_taint.discard();
+            }
+        };
+        let mut raw_iter = raw_items.into_iter().enumerate();
+        while let Some((idx, raw_res)) = raw_iter.next() {
             match raw_res {
                 Ok(outcome) => {
-                    let val = rmp_serde::from_slice(&outcome.bytes).map_err(|err| {
-                        unknown_commit_outcome("decode_writer_batch_item_outcome", err.to_string())
-                    })?;
+                    let val: R = match crate::codec::decode_msgpack_bounded(
+                        &outcome.bytes,
+                        crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            if let Some(boxed) = outcome.delivery_taint {
+                                let (_, pending_taint) = *boxed;
+                                pending_taint.discard();
+                            }
+                            if outcome.replayed {
+                                decoded.push(Err(internal_not_committed(
+                                    "decode_replayed_receipt",
+                                    err.to_string(),
+                                )));
+                                continue;
+                            }
+                            for (_, rest) in raw_iter {
+                                if let Ok(RawWriteOutcome {
+                                    delivery_taint: Some(boxed),
+                                    ..
+                                }) = rest
+                                {
+                                    let (_, pending_taint) = *boxed;
+                                    pending_taint.discard();
+                                }
+                            }
+                            discard_all(pending_taints);
+                            let is_idempotent =
+                                is_idempotent_flags.get(idx).copied().unwrap_or(false);
+                            return Err(if is_idempotent {
+                                unknown_commit_outcome(
+                                    "decode_writer_batch_item_outcome",
+                                    err.to_string(),
+                                )
+                            } else {
+                                unknown_commit_non_idempotent(
+                                    "decode_writer_batch_item_outcome",
+                                    err.to_string(),
+                                )
+                            });
+                        }
+                    };
                     if let Some(boxed) = outcome.delivery_taint {
                         pending_taints.push(boxed);
                     }
@@ -1948,8 +2039,19 @@ impl crate::CanonicalStore {
 
     /// Helper to encode a typed command response into both `receipt_response_blob` and `response_bytes`.
     pub fn encode_command_outcome<R: Serialize>(outcome: &R) -> Result<Vec<u8>, PortError> {
-        rmp_serde::to_vec_named(outcome)
-            .map_err(|err| internal_not_committed("encode_writer_command_outcome", err.to_string()))
+        crate::codec::encode_msgpack_bounded::<{ crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES }>(
+            outcome,
+            "encode_writer_command_outcome",
+        )?
+        .ok_or_else(|| {
+            internal_not_committed(
+                "command_outcome_too_large",
+                format!(
+                    "encoded command outcome exceeds limit ({} bytes)",
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES
+                ),
+            )
+        })
     }
 
     #[cfg(feature = "test-support")]
@@ -3286,7 +3388,7 @@ pub(crate) fn visibility_windows(
                 after: *persisted_initial_seq,
                 through: *effective_cut,
                 changes: if persisted_initial_seq < effective_cut {
-                    *changes
+                    changes.clone()
                 } else {
                     crate::projection_fence::VisibilityChanges::default()
                 },
@@ -3880,21 +3982,14 @@ async fn execute_single_item_in_savepoint(
     if let Some(guard) = &item_guard {
         guard.check().map_err(ItemFailure::Guard)?;
     }
-    if let Some(idemp) = &intent.idempotency {
-        idemp
-            .authorize_confirmed_chat_step(tx, &intent.scope, true)
-            .await?;
-    }
-
-    // 2. Idempotent command receipt lookup (`command_receipts`) BEFORE purge fence and stale head CAS
-    //    so idempotent retries of Purge / MintAndPurge replay their sanitized receipt rather than ResourceNotFound!
+    // 2. Idempotent command receipt lookup (`command_receipts`) with Phase 1 pre-lookup
+    //    authority gate BEFORE purge fence and stale head CAS so idempotent retries of
+    //    Purge / MintAndPurge replay their sanitized receipt while unauthorized callers
+    //    never probe `command_receipts` or `revision_purge_fences`.
     if let Some(idemp) = &intent.idempotency
-        && let Some(existing) = lookup_active_command_receipt_tx(tx, &intent.scope, idemp).await?
+        && let Some(existing) =
+            lookup_active_command_receipt_tx(tx, &intent.scope, idemp, true).await?
     {
-        if existing.command_hash != idemp.command_hash {
-            existing.pending_taint.discard();
-            return Err(DomainError::IdempotencyKeyReused.into());
-        }
         #[cfg(feature = "test-support")]
         maybe_pause_active_sql(faults, item_guard.as_ref()).await;
         if let Some(guard) = &item_guard
@@ -3946,12 +4041,8 @@ async fn execute_single_item_in_savepoint(
         };
     }
 
-    // 3. Space-level write authorization BEFORE purge-fence or entity probes so
-    //    foreign-pinned, read-only, tainted, or Archived-Space callers cannot
-    //    probe note existence or purge fences.
-    if let Some(idemp) = &intent.idempotency {
-        idemp.authorize_document_space_write(&space_rec.space)?;
-    }
+    // 3. Purge-fence gate (Phase 1 space-level write authorization already ran
+    //    inside `lookup_active_command_receipt_tx` when `idempotency` is present).
     if are_any_notes_purge_fenced_tx(tx, &intent.scope.space_id, &intent.source_note_ids).await? {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -3990,6 +4081,62 @@ async fn execute_single_item_in_savepoint(
     };
 
     let artifacts = (intent.execute)(tx, &mut item_ctx).await?;
+
+    // A no-op idempotent command records only its durable receipt at the
+    // current cut without allocating SpaceSeq values or emitting change events.
+    if artifacts.receipt_only {
+        let Some(idemp) = intent.idempotency.as_ref() else {
+            return Err(ItemFailure::Command(internal_not_committed(
+                "writer_noop_receipt_missing_idempotency",
+                "receipt-only item requires command idempotency",
+            )));
+        };
+        if room_wal.is_some()
+            || !artifacts.command_id.is_empty()
+            || item_ctx.allocated_count != 0
+            || !artifacts.events.is_empty()
+            || artifacts.change_payload.is_some()
+            || artifacts.receipt_detail_blob.is_some()
+            || !artifacts.receipt_owner_note_ids.is_empty()
+            || artifacts.receipt_sanitized_blob.is_empty()
+        {
+            return Err(ItemFailure::Command(internal_not_committed(
+                "writer_noop_receipt_invalid_effects",
+                "receipt-only item cannot allocate sequence numbers or publish change events",
+            )));
+        }
+        insert_receipt_only_tx(
+            tx,
+            &intent.scope,
+            idemp,
+            item_ctx.receipt_status,
+            &artifacts.receipt_sanitized_blob,
+            current_effective_cut,
+            expires_at_ms,
+        )
+        .await?;
+        #[cfg(feature = "test-support")]
+        maybe_pause_active_sql(faults, item_guard.as_ref()).await;
+        if let Some(guard) = &item_guard {
+            guard.check().map_err(ItemFailure::Guard)?;
+        }
+        return Ok(SingleItemSuccess {
+            response_bytes: artifacts.response_bytes,
+            replayed: false,
+            delivery_taint: item_ctx.delivery_taint,
+            new_effective_cut: current_effective_cut,
+            item_purge_seq: None,
+            committed_events: Vec::new(),
+            item_changes: Default::default(),
+            dir_syncs: item_ctx.pending_dir_syncs,
+            retained_tickets: item_ctx.retained_tickets,
+            retained_guards: item_ctx.retained_guards,
+            before_commit: item_ctx.before_commit,
+            archive_commit: item_ctx.archive_commit,
+            authority_guard: item_guard,
+            after_commit: item_ctx.after_commit,
+        });
+    }
 
     // An idempotency-free lookup can discover the existing resource inside
     // the writer transaction. It returns an unsequenced reply like room WAL.
@@ -4054,6 +4201,15 @@ async fn execute_single_item_in_savepoint(
                 ),
             )));
         }
+        if ev.entity_type != "folder" && !ev.folder_effects.is_empty() {
+            return Err(ItemFailure::Command(internal_not_committed(
+                "writer_non_folder_effects",
+                format!(
+                    "non-folder event '{}' cannot carry folder_effects",
+                    ev.entity_type
+                ),
+            )));
+        }
     }
 
     // 6. Persist `change_payloads` (if any), `change_commands`, `change_log`, and `command_receipts`.
@@ -4114,13 +4270,14 @@ async fn execute_single_item_in_savepoint(
 }
 
 pub(crate) struct StoredReceiptRow {
-    pub command_hash: ContentDigest,
     pub status: String,
+    pub canonical_seq: SpaceSeq,
     pub response_blob: Vec<u8>,
     pub pending_taint: notarium_core::auth::PendingTaint,
 }
 
-type RawReceiptRow = (Vec<u8>, String, Option<String>, Vec<u8>, i64);
+type MatchedReceiptRow = (SpaceRecord, String, Option<String>, Vec<u8>, SpaceSeq);
+type RawReceiptRow = (Vec<u8>, String, i64, Option<String>, Vec<u8>, i64);
 
 pub(crate) async fn lookup_command_receipt_tx(
     #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] inner: &CanonicalInner,
@@ -4131,7 +4288,7 @@ pub(crate) async fn lookup_command_receipt_tx(
     if let Some(guard) = idemp.canonical_effect() {
         guard.check()?;
     }
-    let receipt = lookup_active_command_receipt_tx(tx, scope, idemp).await?;
+    let receipt = lookup_active_command_receipt_tx(tx, scope, idemp, false).await?;
     #[cfg(feature = "test-support")]
     if receipt.is_some()
         && let Some(writer) = inner.writer_coord.get()
@@ -4144,15 +4301,17 @@ pub(crate) async fn lookup_command_receipt_tx(
     Ok(receipt)
 }
 
-async fn lookup_active_command_receipt_tx(
+async fn lookup_matching_command_receipt_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
-) -> Result<Option<StoredReceiptRow>, PortError> {
+    committing: bool,
+) -> Result<Option<MatchedReceiptRow>, PortError> {
+    let srec = idemp.authorize_pre_lookup_tx(tx, scope, committing).await?;
     let raw: Option<RawReceiptRow> = match tx {
         BackendConn::Sqlite(conn) => {
             let row = sqlx::query(
-                "SELECT command_hash, status, response_payload_id, sanitized_envelope_msgpack, canonical_seq
+                "SELECT command_hash, status, envelope_version, response_payload_id, sanitized_envelope_msgpack, canonical_seq
                  FROM command_receipts
                  WHERE space_id = ? AND history_incarnation = ? AND actor_id = ? AND idempotency_key = ?",
             )
@@ -4167,6 +4326,7 @@ async fn lookup_active_command_receipt_tx(
                 (
                     r.get("command_hash"),
                     r.get("status"),
+                    r.get::<i64, _>("envelope_version"),
                     r.get("response_payload_id"),
                     r.get("sanitized_envelope_msgpack"),
                     r.get("canonical_seq"),
@@ -4175,7 +4335,7 @@ async fn lookup_active_command_receipt_tx(
         }
         BackendConn::Postgres(conn) => {
             let row = sqlx::query(
-                "SELECT command_hash, status, response_payload_id, sanitized_envelope_msgpack, canonical_seq
+                "SELECT command_hash, status, envelope_version, response_payload_id, sanitized_envelope_msgpack, canonical_seq
                  FROM command_receipts
                  WHERE space_id = $1 AND history_incarnation = $2 AND actor_id = $3 AND idempotency_key = $4",
             )
@@ -4190,6 +4350,7 @@ async fn lookup_active_command_receipt_tx(
                 (
                     r.get("command_hash"),
                     r.get("status"),
+                    i64::from(r.get::<i32, _>("envelope_version")),
                     r.get("response_payload_id"),
                     r.get("sanitized_envelope_msgpack"),
                     r.get("canonical_seq"),
@@ -4198,22 +4359,65 @@ async fn lookup_active_command_receipt_tx(
         }
     };
 
-    let Some((hash_bytes, status, resp_payload_id, sanitized_blob, _canonical_seq)) = raw else {
+    let Some((
+        hash_bytes,
+        status,
+        envelope_version,
+        resp_payload_id,
+        sanitized_blob,
+        canonical_seq_raw,
+    )) = raw
+    else {
         return Ok(None);
     };
+    if envelope_version != 1 {
+        return Err(internal_not_committed(
+            "unsupported_receipt_envelope",
+            format!("unsupported command_receipts.envelope_version {envelope_version}"),
+        ));
+    }
+    let canonical_seq = u64::try_from(canonical_seq_raw)
+        .ok()
+        .and_then(|seq| SpaceSeq::new(seq).ok())
+        .ok_or_else(|| {
+            internal_not_committed("corrupt_receipt_seq", "invalid command_receipts seq")
+        })?;
     let arr: [u8; 32] = hash_bytes
         .try_into()
         .map_err(|_| internal_not_committed("corrupt_receipt_hash", "command_hash != 32B"))?;
 
     let hash = ContentDigest::from_bytes(arr);
-    let hash_matches = idemp.command_hash == hash;
-    let mut pending_taint = idemp.authorize_replay(tx, scope, hash_matches).await?;
-    let require_detail = idemp.require_receipt_detail && hash_matches;
+    if idemp.command_hash != hash {
+        idemp.authorize_replay_mismatch_tx(tx, &srec).await?;
+        return Err(DomainError::IdempotencyKeyReused.into());
+    }
+    Ok(Some((
+        srec,
+        status,
+        resp_payload_id,
+        sanitized_blob,
+        canonical_seq,
+    )))
+}
+
+async fn lookup_active_command_receipt_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    idemp: &CommandIdentitySpec,
+    committing: bool,
+) -> Result<Option<StoredReceiptRow>, PortError> {
+    let Some((srec, status, resp_payload_id, sanitized_blob, canonical_seq)) =
+        lookup_matching_command_receipt_tx(tx, scope, idemp, committing).await?
+    else {
+        return Ok(None);
+    };
+    let mut pending_taint = idemp.authorize_replay_match_tx(tx, &srec).await?;
+    let require_detail = idemp.require_receipt_detail;
     let effective_blob = if let Some(pid) = resp_payload_id {
-        let detail_opt: Option<(i32, Option<Vec<u8>>)> = match tx {
+        let detail_opt: Option<(i64, String, Option<Vec<u8>>, i64)> = match tx {
             BackendConn::Sqlite(conn) => {
                 let r = sqlx::query(
-                    "SELECT erased_by_purge, effect_msgpack FROM change_payloads
+                    "SELECT erased_by_purge, codec, effect_msgpack, created_seq FROM change_payloads
                      WHERE space_id = ? AND payload_id = ?",
                 )
                 .bind(scope.space_id.as_str())
@@ -4223,14 +4427,16 @@ async fn lookup_active_command_receipt_tx(
                 .map_err(|err| internal_not_committed("sqlite_lookup_rcpt_pay", err.to_string()))?;
                 r.map(|row| {
                     (
-                        row.get::<i64, _>("erased_by_purge") as i32,
+                        row.get::<i64, _>("erased_by_purge"),
+                        row.get("codec"),
                         row.get("effect_msgpack"),
+                        row.get("created_seq"),
                     )
                 })
             }
             BackendConn::Postgres(conn) => {
                 let r = sqlx::query(
-                    "SELECT erased_by_purge, effect_msgpack FROM change_payloads
+                    "SELECT erased_by_purge, codec, effect_msgpack, created_seq FROM change_payloads
                      WHERE space_id = $1 AND payload_id = $2",
                 )
                 .bind(scope.space_id.as_str())
@@ -4238,16 +4444,66 @@ async fn lookup_active_command_receipt_tx(
                 .fetch_optional(&mut **conn)
                 .await
                 .map_err(|err| crate::runtime::pg_read_error("pg_lookup_rcpt_pay", err))?;
-                r.map(|row| (row.get("erased_by_purge"), row.get("effect_msgpack")))
+                r.map(|row| {
+                    (
+                        i64::from(row.get::<i32, _>("erased_by_purge")),
+                        row.get("codec"),
+                        row.get("effect_msgpack"),
+                        row.get("created_seq"),
+                    )
+                })
             }
         };
         match detail_opt {
-            Some((0, Some(detail))) => detail,
-            _ if require_detail => {
+            Some((_, codec, _, _)) if codec != "receipt_detail_v1" => {
+                pending_taint.discard();
+                return Err(internal_not_committed(
+                    "corrupt_receipt_detail_codec",
+                    format!("unexpected receipt detail codec {codec}"),
+                ));
+            }
+            Some((_, _, _, created_seq)) if created_seq != canonical_seq.get() as i64 => {
+                pending_taint.discard();
+                return Err(internal_not_committed(
+                    "corrupt_receipt_detail_seq",
+                    format!(
+                        "receipt detail created_seq {created_seq} != canonical_seq {}",
+                        canonical_seq.get()
+                    ),
+                ));
+            }
+            Some((0, _, Some(detail), _)) => detail,
+            Some((0, _, None, _)) => {
+                pending_taint.discard();
+                return Err(internal_not_committed(
+                    "corrupt_receipt_detail",
+                    "non-erased receipt detail missing payload",
+                ));
+            }
+            Some((1, _, Some(_), _)) => {
+                pending_taint.discard();
+                return Err(internal_not_committed(
+                    "corrupt_receipt_detail",
+                    "erased receipt detail still carries payload",
+                ));
+            }
+            Some((1, _, None, _)) if require_detail => {
                 pending_taint.discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
-            _ => sanitized_blob,
+            Some((1, _, None, _)) => sanitized_blob,
+            Some((erased, _, _, _)) => {
+                pending_taint.discard();
+                return Err(internal_not_committed(
+                    "corrupt_receipt_detail",
+                    format!("invalid change_payloads.erased_by_purge {erased}"),
+                ));
+            }
+            None if require_detail => {
+                pending_taint.discard();
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            None => sanitized_blob,
         }
     } else if require_detail {
         pending_taint.discard();
@@ -4256,18 +4512,17 @@ async fn lookup_active_command_receipt_tx(
         sanitized_blob
     };
 
-    if hash == idemp.command_hash
-        && let Err(err) = idemp
-            .authorize_replayed_outcome(tx, scope, &status, &effective_blob)
-            .await
+    if let Err(err) = idemp
+        .authorize_replayed_outcome(tx, scope, canonical_seq, &status, &effective_blob)
+        .await
     {
         pending_taint.discard();
         return Err(err);
     }
 
     let mut receipt = StoredReceiptRow {
-        command_hash: hash,
         status,
+        canonical_seq,
         response_blob: effective_blob,
         pending_taint: notarium_core::auth::PendingTaint::CLEAN,
     };
@@ -4413,6 +4668,7 @@ async fn persist_payloads_command_events_and_receipt_tx(
         let mut ev_rev_ids: Vec<&str> = Vec::with_capacity(events.len());
         let mut ev_lcs: Vec<&str> = Vec::with_capacity(events.len());
         let mut ev_dclasses: Vec<Option<&str>> = Vec::with_capacity(events.len());
+        let mut ev_folder_effects: Vec<i32> = Vec::with_capacity(events.len());
         for ev in events {
             ev_seqs.push(ev.space_seq.get() as i64);
             ev_etypes.push(&ev.entity_type);
@@ -4421,6 +4677,7 @@ async fn persist_payloads_command_events_and_receipt_tx(
             ev_rev_ids.push(ev.rev_id.as_str());
             ev_lcs.push(lifecycle_to_db(ev.lifecycle));
             ev_dclasses.push(ev.doc_class.map(doc_class_to_db));
+            ev_folder_effects.push(i32::from(ev.folder_effects.to_bits()));
         }
 
         let zero_hash = [0u8; 32];
@@ -4458,16 +4715,18 @@ async fn persist_payloads_command_events_and_receipt_tx(
                 INSERT INTO change_log (
                     space_id, space_seq, history_incarnation, command_id,
                     command_first_seq, command_last_seq, entity_type, entity_id,
-                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
+                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms,
+                    folder_effects
                 )
                 SELECT
                     $1, u.seq, $2, $3,
                     $4, $5, u.etype, u.eid,
-                    u.op_kind, u.rev_id, u.lc, u.dclass, $11, $6
+                    u.op_kind, u.rev_id, u.lc, u.dclass, $11, $6,
+                    u.feffects
                 FROM UNNEST(
                     $12::BIGINT[], $13::TEXT[], $14::TEXT[], $15::TEXT[],
-                    $16::TEXT[], $17::TEXT[], $18::TEXT[]
-                ) AS u(seq, etype, eid, op_kind, rev_id, lc, dclass)
+                    $16::TEXT[], $17::TEXT[], $18::TEXT[], $30::INTEGER[]
+                ) AS u(seq, etype, eid, op_kind, rev_id, lc, dclass, feffects)
             ),
             ins_rcpt AS (
                 INSERT INTO command_receipts (
@@ -4511,6 +4770,7 @@ async fn persist_payloads_command_events_and_receipt_tx(
         .bind(own_pkinds)
         .bind(own_pids)
         .bind(own_nids)
+        .bind(ev_folder_effects)
         .execute(&mut **conn)
         .await
         .map_err(|err| internal_not_committed("pg_persist_cmd_cte", err.to_string()))?;
@@ -4598,6 +4858,63 @@ async fn persist_payloads_command_events_and_receipt_tx(
     Ok(())
 }
 
+async fn insert_receipt_only_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    idemp: &CommandIdentitySpec,
+    receipt_status: &str,
+    receipt_sanitized_blob: &[u8],
+    canonical_seq: SpaceSeq,
+    expires_at_ms: i64,
+) -> Result<(), PortError> {
+    let seq_i64 = canonical_seq.get() as i64;
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            sqlx::query(
+                "INSERT INTO command_receipts (
+                    space_id, history_incarnation, actor_id, idempotency_key, command_hash,
+                    status, envelope_version, response_payload_id, sanitized_envelope_msgpack,
+                    canonical_seq, expires_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?)",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(idemp.actor.as_str())
+            .bind(idemp.command_key.as_str())
+            .bind(idemp.command_hash.as_bytes().as_slice())
+            .bind(receipt_status)
+            .bind(receipt_sanitized_blob)
+            .bind(seq_i64)
+            .bind(expires_at_ms)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_insert_noop_receipt", err.to_string()))?;
+        }
+        BackendConn::Postgres(conn) => {
+            sqlx::query(
+                "INSERT INTO command_receipts (
+                    space_id, history_incarnation, actor_id, idempotency_key, command_hash,
+                    status, envelope_version, response_payload_id, sanitized_envelope_msgpack,
+                    canonical_seq, expires_at_ms
+                ) VALUES ($1, $2, $3, $4, $5, $6, 1, NULL, $7, $8, $9)",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(idemp.actor.as_str())
+            .bind(idemp.command_key.as_str())
+            .bind(idemp.command_hash.as_bytes().as_slice())
+            .bind(receipt_status)
+            .bind(receipt_sanitized_blob)
+            .bind(seq_i64)
+            .bind(expires_at_ms)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_insert_noop_receipt", err.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_change_command_and_events_tx(
     tx: &mut BackendConn<'_>,
@@ -4638,7 +4955,8 @@ async fn insert_change_command_and_events_tx(
                     "INSERT INTO change_log (
                         space_id, space_seq, history_incarnation, command_id,
                         command_first_seq, command_last_seq, entity_type, entity_id,
-                        op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
+                        op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms,
+                        folder_effects
                     ) ",
                 );
                 qb.push_values(chunk, |mut b, ev| {
@@ -4655,7 +4973,8 @@ async fn insert_change_command_and_events_tx(
                         .push_bind(lifecycle_to_db(ev.lifecycle))
                         .push_bind(ev.doc_class.map(doc_class_to_db))
                         .push_bind(payload_id)
-                        .push_bind(committed_at_ms);
+                        .push_bind(committed_at_ms)
+                        .push_bind(i64::from(ev.folder_effects.to_bits()));
                 });
                 qb.build().execute(&mut **conn).await.map_err(|err| {
                     internal_not_committed("sqlite_batch_insert_ev", err.to_string())
@@ -4688,6 +5007,7 @@ async fn insert_change_command_and_events_tx(
             let mut rev_ids: Vec<&str> = Vec::with_capacity(events.len());
             let mut lcs: Vec<&str> = Vec::with_capacity(events.len());
             let mut dclasses: Vec<Option<&str>> = Vec::with_capacity(events.len());
+            let mut feffects: Vec<i32> = Vec::with_capacity(events.len());
 
             for ev in events {
                 seqs.push(ev.space_seq.get() as i64);
@@ -4697,22 +5017,25 @@ async fn insert_change_command_and_events_tx(
                 rev_ids.push(ev.rev_id.as_str());
                 lcs.push(lifecycle_to_db(ev.lifecycle));
                 dclasses.push(ev.doc_class.map(doc_class_to_db));
+                feffects.push(i32::from(ev.folder_effects.to_bits()));
             }
 
             sqlx::query(
                 "INSERT INTO change_log (
                     space_id, space_seq, history_incarnation, command_id,
                     command_first_seq, command_last_seq, entity_type, entity_id,
-                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
+                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms,
+                    folder_effects
                 )
                 SELECT
                     $1, u.seq, $2, $3,
                     $4, $5, u.etype, u.eid,
-                    u.op_kind, u.rev_id, u.lc, u.dclass, $6, $7
+                    u.op_kind, u.rev_id, u.lc, u.dclass, $6, $7,
+                    u.feffects
                 FROM UNNEST(
                     $8::BIGINT[], $9::TEXT[], $10::TEXT[], $11::TEXT[],
-                    $12::TEXT[], $13::TEXT[], $14::TEXT[]
-                ) AS u(seq, etype, eid, op_kind, rev_id, lc, dclass)",
+                    $12::TEXT[], $13::TEXT[], $14::TEXT[], $15::INTEGER[]
+                ) AS u(seq, etype, eid, op_kind, rev_id, lc, dclass, feffects)",
             )
             .bind(scope.space_id.as_str())
             .bind(scope.incarnation.as_bytes().as_slice())
@@ -4728,6 +5051,7 @@ async fn insert_change_command_and_events_tx(
             .bind(rev_ids)
             .bind(lcs)
             .bind(dclasses)
+            .bind(feffects)
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_batch_insert_ev", err.to_string()))?;
@@ -5015,7 +5339,7 @@ mod tests {
             crate::blobs::PreparedBlobSource::prepare(b"expired-import", store.blob_codec())
                 .unwrap();
         let ticket = store
-            .stage_blob_for_batch(&rec.scope, rec.active_epoch, &payload)
+            .stage_blob_for_batch(&rec.scope, rec.active_epoch, &payload, None)
             .await
             .unwrap();
         let path = DataRoot::new(&root).blob(&rec.scope.space_id, ticket.publication_id());
@@ -5043,6 +5367,7 @@ mod tests {
                             rev_id: RevisionId::from_bytes([tag; 16]),
                             lifecycle: Lifecycle::Active,
                             doc_class: Some(DocClass::UserDoc),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         ..ItemCommitArtifacts::unsequenced(vec![tag])
                     })
@@ -5216,12 +5541,14 @@ mod tests {
                             rev_id: RevisionId::from_bytes([0xE7; 16]),
                             lifecycle: Lifecycle::Active,
                             doc_class: Some(DocClass::UserDoc),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: Vec::new(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: vec![10],
+                        receipt_only: false,
                     })
                 })
             }),
@@ -5231,7 +5558,7 @@ mod tests {
             crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
                 .unwrap();
         let staged_ticket = store
-            .stage_blob_for_batch(&rec.scope, epoch, &staged_payload)
+            .stage_blob_for_batch(&rec.scope, epoch, &staged_payload, None)
             .await
             .unwrap();
         let staged_pub_id = staged_ticket.publication_id().to_owned();
@@ -5267,12 +5594,14 @@ mod tests {
                                 rev_id: RevisionId::from_bytes([0xE8; 16]),
                                 lifecycle: Lifecycle::Active,
                                 doc_class: Some(DocClass::UserDoc),
+                                folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                             }],
                             change_payload: None,
                             receipt_detail_blob: None,
                             receipt_sanitized_blob: Vec::new(),
                             receipt_owner_note_ids: Vec::new(),
                             response_bytes: vec![1],
+                            receipt_only: false,
                         })
                     })
                 }),
@@ -5318,12 +5647,14 @@ mod tests {
                             rev_id: RevisionId::from_bytes([0xEA; 16]),
                             lifecycle: Lifecycle::Active,
                             doc_class: Some(DocClass::UserDoc),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: Vec::new(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: vec![20],
+                        receipt_only: false,
                     })
                 })
             }),
@@ -5394,7 +5725,7 @@ mod tests {
             crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
                 .unwrap();
         let live_ticket = store
-            .stage_blob_for_batch(&rec.scope, epoch, &live_payload)
+            .stage_blob_for_batch(&rec.scope, epoch, &live_payload, None)
             .await
             .unwrap();
         let live_pub_id = live_ticket.publication_id().to_owned();
@@ -5443,7 +5774,7 @@ mod tests {
         )
         .unwrap();
         let orphan_ticket = store
-            .stage_blob_for_batch(&rec.scope, epoch, &orphan_payload)
+            .stage_blob_for_batch(&rec.scope, epoch, &orphan_payload, None)
             .await
             .unwrap();
         let orphan_pub_id = orphan_ticket.publication_id().to_owned();
@@ -5509,12 +5840,14 @@ mod tests {
                                 rev_id: RevisionId::from_bytes([0xEB; 16]),
                                 lifecycle: Lifecycle::Active,
                                 doc_class: Some(DocClass::UserDoc),
+                                folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                             }],
                             change_payload: None,
                             receipt_detail_blob: None,
                             receipt_sanitized_blob: Vec::new(),
                             receipt_owner_note_ids: Vec::new(),
                             response_bytes: vec![30],
+                            receipt_only: false,
                         })
                     })
                 }),
@@ -5554,12 +5887,14 @@ mod tests {
                             rev_id: RevisionId::from_bytes([0xEC; 16]),
                             lifecycle: Lifecycle::Active,
                             doc_class: Some(DocClass::UserDoc),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: Vec::new(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: vec![40],
+                        receipt_only: false,
                     })
                 })
             }),

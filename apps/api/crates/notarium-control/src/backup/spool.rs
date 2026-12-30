@@ -458,42 +458,33 @@ mod tests {
 
     #[test]
     fn spool_reader_rejects_row_exceeding_export_page_bytes_within_max_frame() {
-        use crate::store::target::ProviderCallLogRow;
+        use crate::store::target::OidcTransactionsRow;
         use notarium_core::DomainError;
 
-        let mut row = ProviderCallLogRow {
-            call_id: "call_oversized".into(),
-            owner_id: PrincipalId::from_bytes([1; 16]).to_string(),
-            principal: "user".into(),
-            run_id: None,
-            scope_id: "scope".into(),
-            intent_key: "intent".into(),
-            request_hash: vec![1; 32],
-            resource_id: ProviderResourceId::from_bytes([2; 16]).to_string(),
-            credential_id: None,
+        let mut row = OidcTransactionsRow {
+            transaction_id: RequestId::from_bytes([1; 16]).to_string(),
+            state_hash: vec![1; 32],
+            nonce_hash: vec![2; 32],
+            flow_context_hash: vec![3; 32],
+            key_id: KeyId::from_derived([4; 12]).to_string(),
             // `\x01` expands 6x under JSON serialization (`\u0001`), keeping each
             // column <= 1 MiB while pushing serialized record size just above 8 MiB.
-            policy_epochs: "\x01".repeat(1_048_576),
-            participating_spaces: "\x01".repeat(349_400),
-            model_id: None,
-            reserved_tokens: 0,
-            bucket_keys: String::new(),
-            delivery_state: "settled".into(),
-            outcome: None,
-            usage_source: "provider".into(),
-            input_tokens: None,
-            output_tokens: None,
-            diagnostic: None,
-            dispatch_owner: None,
-            created_at: 1,
-            settled_at: Some(2),
+            issuer: "\x01".repeat(1_048_576),
+            client_id: "notarium-web".into(),
+            redirect_uri: "\x01".repeat(349_400),
+            purpose: "login".into(),
+            bound_user: None,
+            browser_binding_hash: vec![5; 32],
+            expires_at: 2_000,
+            consumed_at: None,
+            created_at: 1_000,
         };
         let base_len = serde_json::to_vec(&TargetRecord::from(row.clone()))
             .unwrap()
             .len();
-        let target_len = crate::store::EXPORT_PAGE_BYTES + 16;
+        let target_len = crate::store::EXPORT_PAGE_BYTES + 4;
         assert!(base_len < target_len);
-        row.bucket_keys = "a".repeat(target_len - base_len);
+        row.client_id = "a".repeat(row.client_id.len() + target_len - base_len);
         let record = TargetRecord::from(row);
         record
             .validate()
@@ -514,13 +505,13 @@ mod tests {
             let mut frames = decode_frames(&fixture());
             let tbl_idx = frames
                 .iter()
-                .position(|f| f["frame"] == "table" && f["table"] == "provider_call_log")
+                .position(|f| f["frame"] == "table" && f["table"] == "oidc_transactions")
                 .unwrap();
             frames.insert(tbl_idx + 1, row_frame);
             frames[tbl_idx + 2]["count"] = json!(1);
             let table_pos = TargetTable::ALL
                 .iter()
-                .position(|t| *t == TargetTable::ProviderCallLog)
+                .position(|t| *t == TargetTable::OidcTransactions)
                 .unwrap();
             frames.last_mut().unwrap()["counts"][table_pos] = json!(1);
             encode_frames(frames)
@@ -531,8 +522,8 @@ mod tests {
         })
         .unwrap();
         // Also strip all `null` Option fields from the wire frame so its length
-        // drops well below `EXPORT_PAGE_BYTES - 64` while `encoded_size()` stays
-        // above `EXPORT_PAGE_BYTES`.
+        // drops below `EXPORT_PAGE_BYTES` while `encoded_size()` stays above
+        // `EXPORT_PAGE_BYTES`.
         let mut sparse_frame = full_frame.clone();
         sparse_frame["record"]["row"]
             .as_object_mut()
@@ -540,23 +531,28 @@ mod tests {
             .retain(|_, value| !value.is_null());
         let sparse_len = serde_json::to_vec(&sparse_frame).unwrap().len();
         assert!(
-            sparse_len < crate::store::EXPORT_PAGE_BYTES - 64,
+            sparse_len < crate::store::EXPORT_PAGE_BYTES,
             "sparse wire frame ({sparse_len}) must exercise the omitted-Option path"
         );
 
-        for row_frame in [full_frame, sparse_frame] {
+        // Stripping `null` Option fields from the wire frame is rejected outright
+        // by strict `TargetRecord` deserialization (`InvalidState`), while a
+        // complete frame exceeding `EXPORT_PAGE_BYTES` fails with `InvalidLimit`.
+        for (row_frame, expected_reason) in [
+            (full_frame, ValidationReason::InvalidLimit),
+            (sparse_frame, ValidationReason::InvalidState),
+        ] {
             let bytes = build_stream(row_frame);
             let mut reader = SpoolReader::open(bytes.as_slice()).unwrap();
-            // Skip the fixture user row, then observe InvalidLimit on the oversized row.
             assert!(reader.next_record().unwrap().is_some());
             let err = reader.next_record().unwrap_err();
             assert!(
                 matches!(
                     &err,
                     PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                        if diagnostic.reason == ValidationReason::InvalidLimit
+                        if diagnostic.reason == expected_reason
                 ),
-                "expected InvalidLimit, got {err:?}"
+                "expected {expected_reason:?}, got {err:?}"
             );
         }
     }

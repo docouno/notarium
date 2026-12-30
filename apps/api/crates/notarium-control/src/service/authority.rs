@@ -336,8 +336,11 @@ impl ControlService {
         human_management: bool,
         ability_write: bool,
         lock: bool,
+        space_filter: Option<&[SpaceId]>,
     ) -> Result<EngineAuthContext, PortError> {
-        let grants = self.active_space_grants(tx, user, lock).await?;
+        let grants = self
+            .active_space_grants(tx, user, lock, space_filter)
+            .await?;
         Ok(EngineAuthContext::for_human(
             VerifiedHuman::attest(
                 PrincipalId::parse(&user.user_id)?,
@@ -396,36 +399,146 @@ impl ControlService {
             InstanceSpaceState::Pending | InstanceSpaceState::None => Ok(None),
         }
     }
+    pub(super) async fn has_any_active_membership_in(
+        &self,
+        tx: &mut Transaction,
+        user: &UsersRow,
+        lock: bool,
+        selected: &std::collections::BTreeSet<SpaceId>,
+    ) -> Result<bool, PortError> {
+        if selected.is_empty() {
+            return Ok(false);
+        }
+        let ids: Vec<&str> = selected.iter().map(SpaceId::as_str).collect();
+        let row: Option<(i64,)> = match tx {
+            Transaction::Sqlite(conn) => {
+                let encoded = serde_json::to_string(&ids)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                sqlx::query_as(
+                    "SELECT 1 FROM space_members m JOIN space_admission s ON s.space_id=m.space_id \
+                     WHERE m.user_id=$1 AND m.space_id IN (SELECT value FROM json_each($2)) \
+                     AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1",
+                )
+                .bind(&user.user_id)
+                .bind(&encoded)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(crate::error::database_not_committed)?
+            }
+            Transaction::Postgres(conn) => {
+                let sql = if lock {
+                    "SELECT CAST(1 AS BIGINT) FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                     WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                     AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1 FOR SHARE OF m,s"
+                } else {
+                    "SELECT CAST(1 AS BIGINT) FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                     WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                     AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1"
+                };
+                sqlx::query_as(sql)
+                    .bind(&user.user_id)
+                    .bind(&ids)
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(crate::error::database_not_committed)?
+            }
+        };
+        Ok(row.is_some())
+    }
     pub(super) async fn active_space_grants(
         &self,
         tx: &mut Transaction,
         user: &UsersRow,
         lock: bool,
+        space_filter: Option<&[SpaceId]>,
     ) -> Result<ActiveSpaceGrants, PortError> {
         if user.disabled_at.is_some() {
             return Err(denied());
         }
-        // EngineAuthContext is intentionally finite. Exceeding the configured
-        // bound fails the whole admission instead of silently dropping Spaces.
-        let limit = i64::from(self.config.max_auth_spaces) + 1;
-        let memberships = if lock {
-            rows!(tx,(String, String, i64, i64),fetch_all,
-                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
-                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2 FOR SHARE OF m,s";&user.user_id,limit)?
-        } else {
-            rows!(tx,(String, String, i64, i64),fetch_all,
-                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
-                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2";&user.user_id,limit)?
-        };
-        if memberships.len() > usize::from(self.config.max_auth_spaces) {
-            return Err(invalid(ValidationReason::BudgetExceeded));
-        }
         let mut spaces = BTreeMap::new();
         let mut space_versions = BTreeMap::new();
-        for (space_id, role_str, admission_epoch, revision) in memberships {
-            let space_id = SpaceId::parse(&space_id)?;
-            spaces.insert(space_id.clone(), membership_grant(&role_str)?);
-            space_versions.insert(space_id, (admission_epoch as u64, revision as u64));
+        if let Some(filter_ids) = space_filter {
+            // Preserve the finite `max_auth_spaces` bound without materializing
+            // every unrelated membership row into Rust memory.
+            let overflow = rows!(
+                tx,
+                (i64,),
+                fetch_optional,
+                "SELECT 1 FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1 OFFSET $2",
+                "SELECT CAST(1 AS BIGINT) FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1 OFFSET $2";
+                &user.user_id,
+                i64::from(self.config.max_auth_spaces)
+            )?;
+            if overflow.is_some() {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            if !filter_ids.is_empty() {
+                let mut ids: Vec<&str> = filter_ids.iter().map(SpaceId::as_str).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let memberships: Vec<(String, String, i64, i64)> = match tx {
+                    Transaction::Sqlite(conn) => {
+                        let encoded = serde_json::to_string(&ids)
+                            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                        sqlx::query_as(
+                            "SELECT m.space_id, m.role, s.admission_epoch, s.revision \
+                             FROM space_members m JOIN space_admission s ON s.space_id=m.space_id \
+                             WHERE m.user_id=$1 AND m.space_id IN (SELECT value FROM json_each($2)) \
+                             AND m.admission='active' AND s.state='active' ORDER BY m.space_id",
+                        )
+                        .bind(&user.user_id)
+                        .bind(&encoded)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(crate::error::database_not_committed)?
+                    }
+                    Transaction::Postgres(conn) => {
+                        let sql = if lock {
+                            "SELECT m.space_id, m.role, s.admission_epoch, s.revision \
+                             FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                             WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                             AND m.admission='active' AND s.state='active' ORDER BY m.space_id FOR SHARE OF m,s"
+                        } else {
+                            "SELECT m.space_id, m.role, s.admission_epoch, s.revision \
+                             FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                             WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                             AND m.admission='active' AND s.state='active' ORDER BY m.space_id"
+                        };
+                        sqlx::query_as(sql)
+                            .bind(&user.user_id)
+                            .bind(&ids)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(crate::error::database_not_committed)?
+                    }
+                };
+                for (space_id, role_str, admission_epoch, revision) in memberships {
+                    let space_id = SpaceId::parse(&space_id)?;
+                    spaces.insert(space_id.clone(), membership_grant(&role_str)?);
+                    space_versions.insert(space_id, (admission_epoch as u64, revision as u64));
+                }
+            }
+        } else {
+            // EngineAuthContext is intentionally finite. Exceeding the configured
+            // bound fails the whole admission instead of silently dropping Spaces.
+            let limit = i64::from(self.config.max_auth_spaces) + 1;
+            let memberships = if lock {
+                rows!(tx,(String, String, i64, i64),fetch_all,
+                    "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
+                    "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2 FOR SHARE OF m,s";&user.user_id,limit)?
+            } else {
+                rows!(tx,(String, String, i64, i64),fetch_all,
+                    "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
+                    "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2";&user.user_id,limit)?
+            };
+            if memberships.len() > usize::from(self.config.max_auth_spaces) {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            for (space_id, role_str, admission_epoch, revision) in memberships {
+                let space_id = SpaceId::parse(&space_id)?;
+                spaces.insert(space_id.clone(), membership_grant(&role_str)?);
+                space_versions.insert(space_id, (admission_epoch as u64, revision as u64));
+            }
         }
         let instance_row = Self::active_instance_space(tx, lock).await?;
         let instance_space = if let Some((inst, epoch, rev)) = instance_row {
@@ -461,19 +574,37 @@ impl ControlService {
         &self,
         tx: &mut Transaction,
         user: &UsersRow,
+        event_id: Option<RequestId>,
         now: i64,
     ) -> Result<RequestId, PortError> {
         execute!(tx,"UPDATE sessions SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL","UPDATE v1_control.sessions SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL";now,&user.user_id)?;
         execute!(tx,"UPDATE pats SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL","UPDATE v1_control.pats SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL";now,&user.user_id)?;
         execute!(tx,"UPDATE oauth_grants SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL","UPDATE v1_control.oauth_grants SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL";now,&user.user_id)?;
         execute!(tx,"UPDATE one_time_tokens SET used_at=$1 WHERE user_id=$2 AND used_at IS NULL","UPDATE v1_control.one_time_tokens SET used_at=$1 WHERE user_id=$2 AND used_at IS NULL";now,&user.user_id)?;
-        super::outbox::enqueue(
-            tx,
-            RevocationSelector::Principal(PrincipalId::parse(&user.user_id)?),
-            RevocationReason::PermissionChanged,
-            next(user.auth_version)?,
-            now,
-        )
-        .await
+        let selector = RevocationSelector::Principal(PrincipalId::parse(&user.user_id)?);
+        let version = next(user.auth_version)?;
+        match event_id {
+            Some(id) => {
+                super::outbox::enqueue_at(
+                    tx,
+                    id,
+                    selector,
+                    RevocationReason::PermissionChanged,
+                    version,
+                    now,
+                )
+                .await
+            }
+            None => {
+                super::outbox::enqueue(
+                    tx,
+                    selector,
+                    RevocationReason::PermissionChanged,
+                    version,
+                    now,
+                )
+                .await
+            }
+        }
     }
 }

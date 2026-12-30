@@ -20,8 +20,8 @@ use notarium_core::{
 use crate::{
     derived::{
         DerivedMutation, DerivedStore, LinkPosition, ProjectedChatRef, ProjectedChatThread,
-        ProjectedFolderAlias, ProjectedNoteAlias, ProjectionWatermark, SpaceApply, StageBuffer,
-        StageKey, TrustedCheckpoint,
+        ProjectedFolder, ProjectedFolderAlias, ProjectedNoteAlias, ProjectionWatermark, SpaceApply,
+        StageBuffer, StageKey, TrustedCheckpoint,
     },
     index::{FastIndexBuilder, IndexView, L0Delta, PostingKey},
     mmap::{
@@ -41,6 +41,9 @@ use super::{
     replay,
     worker::page_limit,
 };
+
+#[cfg(test)]
+mod tests;
 
 pub(super) struct Applied {
     pub(super) cut: Arc<PublishedCut>,
@@ -283,7 +286,6 @@ async fn try_incremental_purge_recovery(
     let first_seq = after_seq.checked_next()?;
     let mut sink = CommandSink::new(store, scope, first_seq, purge_floor);
     let mut cursor: Option<LinkPosition> = None;
-    let mut source_active: BTreeMap<u32, bool> = BTreeMap::new();
     loop {
         check_stop(stop)?;
         let rows = store
@@ -294,21 +296,12 @@ async fn try_incremental_purge_recovery(
         };
         cursor = Some(LinkPosition::from(last));
         let mut updates = Vec::new();
+        let active = store.active_link_sources(&scope.space_id, &rows).await?;
         for row in rows {
-            let active = match source_active.get(&row.src_dense_id).copied() {
-                Some(active) => active,
-                None => {
-                    let active = store
-                        .is_link_source_active(&scope.space_id, row.src_dense_id)
-                        .await?;
-                    source_active.insert(row.src_dense_id, active);
-                    active
-                }
-            };
             let mut next_row = row.clone();
             next_row.resolved_dense_id = None;
             next_row.resolved_tier = None;
-            if active && topology.is_active(&next_row.src_folder_id) {
+            if active.contains(&row.src_dense_id) && topology.is_active(&next_row.src_folder_id) {
                 crate::links::resolve_link(&mut next_row, &topology, store).await?;
             }
             if next_row != row {
@@ -789,7 +782,7 @@ pub(super) async fn command_with_folders(
         || !folder_aliases.is_empty()
         || schema_change.is_some();
 
-    let (fields, shared_delta, mut delta, mut replay, bulk_folder_move, links, previous_index) =
+    let (fields, shared_delta, mut delta, mut replay, links, previous_index) =
         if !structural_change {
             // Pure chat / board-rank commands leave folders, notes, links and L0
             // postings unchanged; reuse the existing Arc<L0Delta> without cloning
@@ -799,45 +792,92 @@ pub(super) async fn command_with_folders(
                 Some(Arc::clone(&current.delta)),
                 None,
                 replay::ChangedSlots::default(),
-                false,
                 link_apply::LinkApply::default(),
                 None,
             )
         } else {
             let changed_folders = folder_updates.keys().cloned().collect::<Vec<_>>();
-            let topology_changed = !folder_updates.is_empty() || !folder_aliases.is_empty();
-            let mut aliases = if cached.is_none() || topology_changed {
+            let (mut folders, cached_topology) = match cached.take() {
+                Some(known) => (known.rows, Some(known.topology)),
+                None => (load_folders(store, scope, after_seq).await?, None),
+            };
+            // Project boundaries and covers affect membership without changing
+            // how links resolve. Keep their commands off the alias scan path.
+            let topology_changed = !folder_aliases.is_empty()
+                || folder_updates.values().any(|folder| {
+                    let new = &folder.metadata;
+                    folders.rows.get(&new.folder_id).is_none_or(|old| {
+                        old.parent_folder_id != new.parent_folder_id
+                            || old.slug_fold != new.slug_fold
+                            || old.lifecycle != new.lifecycle
+                    })
+                });
+            let mut aliases = if cached_topology.is_none() || topology_changed {
                 load_folder_aliases(store, scope, after_seq).await?
             } else {
                 Vec::new()
             };
-            let CommandFolders {
-                rows: mut folders,
-                topology: old_topology,
-            } = match cached.take() {
-                Some(known) => known,
-                None => {
-                    let rows = load_folders(store, scope, after_seq).await?;
-                    let topology = link_apply::build_topology(
-                        &watermark.root_folder_id,
-                        &rows,
-                        aliases.iter().cloned(),
-                    )?;
-                    CommandFolders { rows, topology }
-                }
+            let old_topology = match cached_topology {
+                Some(topology) => topology,
+                None => link_apply::build_topology(
+                    &watermark.root_folder_id,
+                    &folders,
+                    aliases.iter().cloned(),
+                )?,
             };
+            let structural_roots: Vec<FolderId> = folder_updates
+                .values()
+                .filter_map(|folder| {
+                    let m = &folder.metadata;
+                    let structural = match folders.rows.get(&m.folder_id) {
+                        None => true,
+                        Some(old) => {
+                            old.parent_folder_id != m.parent_folder_id
+                                || old.slug != m.slug
+                                || old.slug_fold != m.slug_fold
+                                || old.lifecycle != m.lifecycle
+                                || old.is_project != m.is_project
+                        }
+                    };
+                    structural.then_some(m.folder_id.clone())
+                })
+                .collect();
             // Ordinary note edits change counts only on their old and new ancestors.
             let mut previous_counts = BTreeMap::new();
-            let old_folders = (topology_changed || schema_change.is_some() || !purged.is_empty())
-                .then(|| FolderCatalog {
-                    rows: folders.rows.clone(),
-                });
-            let new_topology = if topology_changed {
-                aliases.extend(folder_aliases);
+            let old_folders =
+                (!structural_roots.is_empty() || schema_change.is_some() || !purged.is_empty())
+                    .then(|| FolderCatalog {
+                        rows: folders.rows.clone(),
+                    });
+            let old_non_structural: BTreeMap<FolderId, ProjectedFolder> =
+                if old_folders.is_none() && !changed_folders.is_empty() {
+                    changed_folders
+                        .iter()
+                        .filter_map(|id| folders.rows.get(id).map(|row| (id.clone(), row.clone())))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
+            if !changed_folders.is_empty() {
                 for folder in folder_updates.into_values() {
                     folders.put(scope, folder, &mut watermark.next_dense_folder_id, None)?;
                 }
-                folders.refresh_paths()?;
+                if !structural_roots.is_empty() {
+                    #[cfg(feature = "test-support")]
+                    let started = std::time::Instant::now();
+                    let refreshed = folders.refresh_subtree(&structural_roots)?;
+                    #[cfg(feature = "test-support")]
+                    {
+                        let elapsed = started.elapsed();
+                        let mut work = engine.path_refresh_work.lock().unwrap();
+                        work.0 += refreshed;
+                        work.1 += elapsed;
+                    }
+                    let _ = refreshed;
+                }
+            }
+            let new_topology = if topology_changed {
+                aliases.extend(folder_aliases);
                 Some(link_apply::build_topology(
                     &watermark.root_folder_id,
                     &folders,
@@ -989,7 +1029,7 @@ pub(super) async fn command_with_folders(
                 }
             }
 
-            let mut bulk_folder_move = false;
+            let mut bulk_transition = false;
             if schema_change.is_none()
                 && !has_notes
                 && purged.is_empty()
@@ -999,7 +1039,7 @@ pub(super) async fn command_with_folders(
                 && let Some(delta) = &mut delta
                 && let Some(old_folders_ref) = old_folders_ref
             {
-                bulk_folder_move = folder_move::apply_active_move(
+                bulk_transition = folder_move::apply_active_transition(
                     old_folders_ref,
                     &mut folders,
                     &changed_folders,
@@ -1007,20 +1047,21 @@ pub(super) async fn command_with_folders(
                     delta,
                 )?;
             }
-            if !bulk_folder_move && (schema_change.is_some() || !changed_folders.is_empty()) {
+            if !bulk_transition && (schema_change.is_some() || !structural_roots.is_empty()) {
                 let old_folders_ref =
-                    old_folders_ref.expect("folder or schema changes saved old folders");
+                    old_folders_ref.expect("structural folder or schema changes saved old folders");
                 let mut affected = croaring::Bitmap::new();
                 if schema_change.is_none() {
-                    for folder in changed_folders {
-                        let Some(old) = old_folders_ref.rows.get(&folder) else {
+                    for folder in &changed_folders {
+                        let Some(old) = old_folders_ref.rows.get(folder) else {
                             continue;
                         };
-                        let Some(new) = folders.rows.get(&folder) else {
+                        let Some(new) = folders.rows.get(folder) else {
                             continue;
                         };
                         if old.parent_folder_id != new.parent_folder_id
                             || old.lifecycle != new.lifecycle
+                            || old.is_project != new.is_project
                         {
                             affected.or_inplace(
                                 &index
@@ -1080,6 +1121,7 @@ pub(super) async fn command_with_folders(
                         if let Some(active) = &mut delta
                             && (reevaluated.is_some()
                                 || old.dense != current.dense
+                                || old.partition != current.partition
                                 || old.trashed != current.trashed)
                         {
                             if let Some((_, evaluated, tags)) = &reevaluated {
@@ -1108,6 +1150,26 @@ pub(super) async fn command_with_folders(
                     }
                 }
             }
+            // Cover bindings can refer to notes created by this command.
+            // Resolve them only after all note slots have been assigned.
+            if let Some(active) = &mut delta {
+                let covers_changed = if let Some(old) = old_folders_ref {
+                    apply_cover_changes(&old.rows, &folders, &changed_folders, &index, active)?
+                } else if !old_non_structural.is_empty() {
+                    apply_cover_changes(
+                        &old_non_structural,
+                        &folders,
+                        &changed_folders,
+                        &index,
+                        active,
+                    )?
+                } else {
+                    false
+                };
+                if covers_changed || bulk_transition {
+                    replay.require_checkpoint();
+                }
+            }
             let changed_rows: Vec<_> = if let Some(old) = old_folders {
                 folders
                     .rows
@@ -1115,13 +1177,17 @@ pub(super) async fn command_with_folders(
                     .filter_map(|(id, row)| (old.rows.get(id) != Some(row)).then_some(row))
                     .collect()
             } else {
-                previous_counts
-                    .iter()
-                    .filter_map(|(id, count)| {
-                        folders
-                            .rows
+                let mut touched: BTreeSet<&FolderId> = previous_counts.keys().collect();
+                touched.extend(changed_folders.iter());
+                touched
+                    .into_iter()
+                    .filter_map(|id| {
+                        let row = folders.rows.get(id)?;
+                        let count_changed = previous_counts
                             .get(id)
-                            .filter(|row| row.active_note_count != *count)
+                            .is_some_and(|count| row.active_note_count != *count);
+                        let meta_changed = old_non_structural.get(id).is_some_and(|old| old != row);
+                        (count_changed || meta_changed).then_some(row)
                     })
                     .collect()
             };
@@ -1141,28 +1207,19 @@ pub(super) async fn command_with_folders(
                 rows: folders,
                 topology: new_topology.unwrap_or(old_topology),
             });
-            (
-                fields,
-                None,
-                delta,
-                replay,
-                bulk_folder_move,
-                links,
-                Some(index),
-            )
+            (fields, None, delta, replay, links, Some(index))
         };
     let (chat_changes, chat_redacted) =
         delta_chats(engine, scope, after_seq, cutoff, &mut sink, stop).await?;
     let has_chat = thread_changed || chat_changes;
     check_stop(stop)?;
-    // Large bitmap-wide moves and erasures rebuild from current derived rows.
-    let slots =
-        if (shared_delta.is_some() || delta.is_some()) && purged.is_empty() && !bulk_folder_move {
-            replay.edges(&links.outgoing, &links.incoming);
-            replay.encode()
-        } else {
-            None
-        };
+    // Bitmap-wide changes and erasures rebuild from current derived rows.
+    let slots = if (shared_delta.is_some() || delta.is_some()) && purged.is_empty() {
+        replay.edges(&links.outgoing, &links.incoming);
+        replay.encode()
+    } else {
+        None
+    };
     sink.publish(&watermark, Some(after_seq), slots).await?;
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -1317,6 +1374,42 @@ fn enforce_l0_budget(delta: &mut Option<L0Delta>) {
     {
         *delta = None;
     }
+}
+
+fn apply_cover_changes(
+    before: &BTreeMap<FolderId, ProjectedFolder>,
+    after: &FolderCatalog,
+    changed: &[FolderId],
+    index: &IndexView,
+    delta: &mut L0Delta,
+) -> Result<bool, PortError> {
+    let mut removed = croaring::Bitmap::new();
+    let mut added = croaring::Bitmap::new();
+    for folder in changed {
+        let old = before
+            .get(folder)
+            .and_then(|row| row.cover_note_id.as_ref());
+        let new = after
+            .rows
+            .get(folder)
+            .and_then(|row| row.cover_note_id.as_ref());
+        if old == new {
+            continue;
+        }
+        if let Some(id) = old {
+            removed.add(index.dense_id(id).ok_or_else(visibility_cursor_stale)?);
+        }
+        if let Some(id) = new {
+            added.add(
+                index
+                    .dense_id_with_delta(id, delta)
+                    .ok_or_else(visibility_cursor_stale)?,
+            );
+        }
+    }
+    delta.set_membership(PostingKey::CoverNotes, &removed, false);
+    delta.set_membership(PostingKey::CoverNotes, &added, true);
+    Ok(!removed.is_empty() || !added.is_empty())
 }
 
 async fn prepare_note(
@@ -1942,6 +2035,9 @@ async fn write_checkpoint(
         for row in page {
             let location = folders.location(&row.parent_folder_id)?;
             index_note(&row, &location, |note| builder.add_note(note))?;
+            if folders.rows[&row.parent_folder_id].cover_note_id.as_ref() == Some(&row.note_id) {
+                builder.add_cover(row.dense_id);
+            }
             if row.lifecycle == Lifecycle::Active
                 && !location.trashed
                 && row.doc_class != notarium_core::classes::DocClass::EncryptedNote
@@ -2043,7 +2139,9 @@ pub(super) async fn publish_checkpoint_file(
     let mut nonce_bytes = [0u8; 16];
     getrandom::fill(&mut nonce_bytes).map_err(checkpoint_error)?;
     let file_nonce = hex::encode(nonce_bytes);
-    let path = engine.checkpoint_path(*generation, &scope.space_id, *seq, &file_nonce);
+    let path = engine
+        .checkpoint_path(*generation, &scope.space_id, *seq, &file_nonce)
+        .expect("fresh hex checkpoint nonce");
     let pool = engine.pool.clone();
     let cache_lease = store.cache_lease()?;
     let cache_owner = engine.postgres_cache_owner.clone();
@@ -2080,7 +2178,12 @@ async fn open_checkpoint(
     let Some(record) = record else {
         return Ok(None);
     };
-    let path = engine.checkpoint_path(store.generation(), &scope.space_id, seq, &record.file_nonce);
+    let Some(path) =
+        engine.checkpoint_path(store.generation(), &scope.space_id, seq, &record.file_nonce)
+    else {
+        store.forget_checkpoint(&record).await?;
+        return Ok(None);
+    };
     let identity = IndexIdentity {
         generation: store.generation(),
         scope: scope.clone(),

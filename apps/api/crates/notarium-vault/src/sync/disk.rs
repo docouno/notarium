@@ -15,8 +15,8 @@ use notarium_core::{
     ids::{CommandKey, ContentDigest, FolderId, NoteId, RevisionId},
     ports::{
         Committed, CreateNote, DeleteDisposition, DeleteNote, ExternalObservation,
-        ExternalObservationResult, MoveNote, Mutation, NoteRevision, NoteWritePort,
-        ObservedContent, Preconditions, RenameFolder,
+        ExternalObservationResult, MoveNote, Mutation, NoteRevision, ObservedContent,
+        Preconditions, RenameFolder,
     },
     receipt::CommandIdentity,
 };
@@ -24,7 +24,9 @@ use notarium_core::{
 use super::{PAGE, VaultError, Worker};
 use crate::{
     carrier::{self, NoteCarrier},
-    filesystem::{EntryFingerprint, EntryKind, FileStamp, ObservedFile, path_error},
+    filesystem::{
+        EntryFingerprint, EntryKind, FileStamp, ObservedFile, SiblingInventory, path_error,
+    },
     journal::{Action, ConflictReason, PendingMove, PublishPurpose},
     paths::{
         PathUse, digest, file_identity, file_stamp, is_note, note_path, path_use, same_file,
@@ -267,6 +269,8 @@ struct Candidate {
     source: Option<VaultObservation>,
     clear_quarantine: bool,
 }
+
+type SiblingCache = HashMap<PathBuf, (EntryFingerprint, SiblingInventory)>;
 
 enum SourceName {
     Present,
@@ -534,6 +538,7 @@ impl Worker<'_> {
         let mut prior = HashSet::new();
         let mut paths: Vec<_> = paths.into_iter().collect();
         paths.sort_unstable();
+        let mut observed_reserved = HashSet::<PathBuf>::new();
         for path in paths {
             self.check_stop()?;
             match watcher_use(&path) {
@@ -542,20 +547,31 @@ impl Worker<'_> {
                     if matches!(self.vault.entry_kind(&path), Ok(Some(EntryKind::Directory))) {
                         self.watcher.cover_subtree(self.vault, &path);
                     }
-                    let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
-                    abilities.extend(retry);
-                    if schema {
-                        self.reserved
-                            .refresh_schema(self.vault, &self.store, &self.config.context)
-                            .await?;
+                    let key = watcher_key(&path);
+                    if !observed_reserved.contains(&key) && !covered_by(&key, &observed_reserved) {
+                        observed_reserved.insert(key);
+                        let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
+                        abilities.extend(retry);
+                        if schema {
+                            self.reserved
+                                .refresh_schema(self.vault, &self.store, &self.config.context)
+                                .await?;
+                        }
                     }
                 }
                 PathUse::Notes => {
-                    // A checkout can replace an entire project with a single
-                    // file. The old .abilities tree still needs a drift check.
-                    if path.components().count() == 1 {
-                        let (_, retry) = self.reserved.observe_reserved(self.vault, &path)?;
-                        abilities.extend(retry);
+                    // A checkout can replace a project folder at any depth with a
+                    // single file. Any tracked .abilities tree beneath it needs a
+                    // drift check. Deduplicate overlapping ancestor paths in one batch.
+                    if self.reserved.tracks_subtree(&path) {
+                        let key = watcher_key(&path);
+                        if !observed_reserved.contains(&key)
+                            && !covered_by(&key, &observed_reserved)
+                        {
+                            observed_reserved.insert(key);
+                            let (_, retry) = self.reserved.observe_reserved(self.vault, &path)?;
+                            abilities.extend(retry);
+                        }
                     }
                     // A Markdown name is still allowed to be a directory.
                     let entry = self.note_entry(&path);
@@ -849,7 +865,7 @@ impl Worker<'_> {
                     !path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                        && (path.components().count() > 1 || !self.reserved.tracks_subtree(path))
+                        && !self.reserved.tracks_subtree(path)
                 }
                 PathUse::Reserved => !self.reserved.tracks_subtree(path),
                 PathUse::Ignore => false,
@@ -1065,17 +1081,24 @@ impl Worker<'_> {
                 }
             }
             let may_be_purged = claims.purge || by_digest.purge;
-            let quarantined = self
+            let prior_reason = self
                 .journal
                 .conflicts()
                 .get(&path.relative)
-                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity);
+                .map(|issue| issue.reason);
+            let quarantined = prior_reason == Some(ConflictReason::ClaimedPurgedIdentity);
             if let Some(binding) = &binding
                 && duplicate.is_none()
                 && same_file(&binding.file, &observed.stamp)
                 && !may_be_purged
                 && !quarantined
             {
+                // Reading the original file does not prove its stage fits.
+                if prior_reason == Some(ConflictReason::UnsafePath)
+                    && !self.publication_path_allowed(&relative)?
+                {
+                    continue;
+                }
                 // Wait until every spelling in this batch has been checked for
                 // collisions before clearing conflicts or republishing.
                 unchanged_bindings.push(DeferredResume {
@@ -1197,7 +1220,13 @@ impl Worker<'_> {
                 continue;
             };
             let Some(displaced_owners) = self
-                .filter_handoffs(&relative, &observed.stamp, &carrier, claims)
+                .filter_handoffs(
+                    &relative,
+                    &observed.stamp,
+                    &carrier,
+                    claims,
+                    binding.as_ref().map(|b| &b.note),
+                )
                 .await?
             else {
                 continue;
@@ -1242,11 +1271,13 @@ impl Worker<'_> {
             }
             // move_source has proved that the old name is absent.
             if let Some(old) = binding.as_ref().or(source.as_ref())
-                && !self.release_changed_source(
-                    &old.note,
-                    Path::new(&old.path.relative),
-                    binding.as_ref().map(|_| &observed.stamp),
-                )?
+                && !self
+                    .release_changed_source(
+                        &old.note,
+                        Path::new(&old.path.relative),
+                        binding.as_ref().map(|_| &observed.stamp),
+                    )
+                    .await?
             {
                 continue;
             }
@@ -1258,6 +1289,16 @@ impl Worker<'_> {
             if self.blocks_ordinary_input(&relative, allow_own_quarantine) {
                 self.waiting_for_path
                     .entry(path.key)
+                    .or_default()
+                    .arrivals
+                    .insert(relative);
+                continue;
+            }
+            if let Some(old) = &source
+                && self.blocks_ordinary_input(Path::new(&old.path.relative), false)
+            {
+                self.waiting_for_path
+                    .entry(old.path.key.clone())
                     .or_default()
                     .arrivals
                     .insert(relative);
@@ -1333,6 +1374,7 @@ impl Worker<'_> {
         let mut moved = HashSet::new();
         let mut batch = Vec::new();
         let mut batch_bytes = 0;
+        let mut sibling_cache = SiblingCache::new();
         for candidate in candidates {
             self.check_stop()?;
             if collisions.contains(&candidate.path.key) {
@@ -1352,7 +1394,10 @@ impl Worker<'_> {
                 self.write_batch(std::mem::take(&mut batch)).await?;
                 batch_bytes = 0;
             }
-            if let Some(write) = self.prepare_candidate(candidate, loss).await? {
+            if let Some(write) = self
+                .prepare_candidate(candidate, loss, &mut sibling_cache)
+                .await?
+            {
                 let size = write.byte_size();
                 if batch.len() >= usize::from(PAGE)
                     || (batch_bytes + size > MAX_BATCH_BYTES && !batch.is_empty())
@@ -1590,6 +1635,7 @@ impl Worker<'_> {
         &mut self,
         candidate: Candidate,
         loss: u64,
+        sibling_cache: &mut SiblingCache,
     ) -> Result<Option<Write>, VaultError> {
         let observed = match self.read_disk(&candidate.relative) {
             Ok(Some(observed)) => observed,
@@ -1632,7 +1678,7 @@ impl Worker<'_> {
                 self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
                 return Ok(None);
             }
-            self.move_observed(
+            Box::pin(self.move_observed(
                 candidate.path,
                 candidate.relative,
                 old,
@@ -1641,7 +1687,8 @@ impl Worker<'_> {
                 text,
                 loss,
                 candidate.clear_quarantine,
-            )
+                sibling_cache,
+            ))
             .await?;
             Ok(None)
         } else {
@@ -1790,11 +1837,23 @@ impl Worker<'_> {
         source: &str,
         loss: u64,
         clear_quarantine: bool,
+        sibling_cache: &mut SiblingCache,
     ) -> Result<(), VaultError> {
         let watched = [PathBuf::from(&old.path.relative), relative.clone()];
         if self.git_busy() || !self.watcher.paths_quiet_since(loss, &watched) {
             self.retry_paths.insert(PathBuf::from(&old.path.relative));
             self.retry_paths.insert(relative);
+            return Ok(());
+        }
+        let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
+        if exceeds_folder_depth(&relative)
+            || new_stem.is_none_or(|stem| {
+                notarium_syntax::unicode::PortableFilename::note_slug(stem).is_err()
+            })
+        {
+            return self.conflict(&relative, ConflictReason::UnsafePath, None);
+        }
+        if !self.publication_path_allowed(&relative)? {
             return Ok(());
         }
         if !matches!(self.source_name(&old, &relative)?, SourceName::Missing) {
@@ -1809,151 +1868,162 @@ impl Worker<'_> {
         if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
             return Ok(());
         }
-        match self.reconcile_folder_spelling(&old.path, &path).await {
-            Ok(()) => {}
-            Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
-                return self.conflict(&relative, ConflictReason::NameCollision, None);
-            }
-            Err(VaultError::Filesystem(error)) if path_error(&error) => {
-                self.inventory_incomplete = true;
+        // Reject moves into or out of the reserved folder-cover stem (`index`)
+        // using canonical cover metadata before committing any spelling renames
+        // or creating destination folders.
+        let Some(head) = self
+            .store
+            .vault_note_head(&self.config.context, &old.note)
+            .await?
+        else {
+            return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
+        };
+        let old_disk_index = Path::new(&old.path.relative)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(notarium_syntax::ability::is_folder_cover_slug);
+        let new_is_index = new_stem.is_some_and(notarium_syntax::ability::is_folder_cover_slug);
+        if old_disk_index || new_is_index {
+            let canonical_is_index = notarium_syntax::ability::is_folder_cover_slug(&head.slug);
+            if (head.folder_page && new_stem != Some(notarium_syntax::ability::FOLDER_COVER_SLUG))
+                || (!head.folder_page && new_is_index && !canonical_is_index)
+            {
                 return self.conflict(&relative, ConflictReason::UnsafePath, None);
             }
-            Err(error) => return Err(error),
         }
-        let Some((parent, slug)) = self.destination(&relative).await? else {
-            return Ok(());
-        };
-        if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
-            return Ok(());
+        if !head.writable {
+            return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
-        let identity = self.identity("move", &path, &stamp, Some(&old.revision));
-        let request = Mutation {
-            identity,
-            preconditions: Preconditions {
-                revision: Some(old.revision.clone()),
-                ..Default::default()
-            },
-            input: MoveNote {
-                note: old.note.clone(),
-                parent,
-                slug,
-            },
+        let old_parent_key = old.path.key.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let same_folder_path = if head.folder_path.is_empty() {
+            old_parent_key.is_empty()
+        } else {
+            vault_path(Path::new(&head.folder_path)).is_ok_and(|live| live.key == old_parent_key)
         };
-        let attached = match self
-            .store
-            .move_vault_note(
-                self.config.context.clone(),
-                &self.binding,
-                old.clone(),
-                path.clone(),
-                request,
-                self.watcher.path_fence(loss, watched.to_vec()),
-            )
-            .await
+        let moved = if head.revision != old.revision
+            || !same_folder_path
+            || head.ancestors != old.ancestors
         {
-            Ok(result) => {
-                self.clear_move_claims(&old.note)?;
-                if path.key != old.path.key {
-                    self.release_binding(&old.path.key);
-                } else {
-                    self.known.remove(&old.path.key);
-                }
-                self.clear_disk_conflict(Path::new(&old.path.relative))?;
-                let current = self
-                    .store
-                    .vault_observation_for(&self.config.context, &self.binding, &old.note)
-                    .await?;
-                let Some(attached) = current else {
-                    return Ok(());
-                };
-                self.known
-                    .insert(attached.path.key.clone(), attached.clone());
-                // The canonical move itself updates the revision. A
-                // concurrent edit cannot borrow that revision as its base.
-                if attached.revision != result.value.revision {
-                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-                }
-                if clear_quarantine {
-                    self.clear_quarantine(&relative)?;
-                }
-                attached
-            }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
-            }
-            Err(PortError::Domain(DomainError::PathConflict { .. })) => {
-                return self.wait_for_name(path.key, &relative);
-            }
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::CursorStale
-                    && !self.watcher.paths_quiet_since(loss, &watched) =>
+            None
+        } else {
+            if !self
+                .reconcile_folder_spelling_or_conflict(
+                    &old.note,
+                    &head.revision,
+                    &old.ancestors,
+                    &head.ancestors,
+                    &head.folder_path,
+                    &old.path,
+                    &path,
+                    &relative,
+                    loss,
+                    &watched,
+                    sibling_cache,
+                )
+                .await?
             {
-                self.retry_paths.insert(PathBuf::from(&old.path.relative));
-                self.retry_paths.insert(relative);
                 return Ok(());
             }
-            Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
-                let Some(current) = self
-                    .store
-                    .read_vault_note(&self.config.context, &old.note)
-                    .await?
-                else {
-                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-                };
-                if !note_path(&current.folders, &current.slug)
-                    .and_then(|target| vault_path(&target))
-                    .is_ok_and(|target| target.key == path.key)
-                {
-                    // A stale move cannot rename a newer head. Preserve both
-                    // versions only if the ciphertext diverged from both.
-                    if current.class == DocClass::EncryptedNote
-                        && let Ok(normalized) = carrier::for_observation(
-                            source,
-                            &current.carrier,
-                            current.class,
-                            &old.note,
-                        )
-                    {
-                        let external = digest(normalized.as_bytes());
-                        if external != old.carrier_digest && external != current.carrier_digest {
-                            return self
-                                .diverged(&relative, &old, &stamp, source, &current)
-                                .await;
-                        }
+            let Some((parent, slug)) = self.destination(&relative, head.class).await? else {
+                return Ok(());
+            };
+            if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
+                return Ok(());
+            }
+            let identity = self.identity("move", &path, &stamp, Some(&old.revision));
+            let request = Mutation {
+                identity,
+                preconditions: Preconditions {
+                    revision: Some(old.revision.clone()),
+                    ..Default::default()
+                },
+                input: MoveNote {
+                    note: old.note.clone(),
+                    parent,
+                    slug,
+                },
+            };
+            match self
+                .store
+                .move_vault_note(
+                    self.config.context.clone(),
+                    &self.binding,
+                    old.clone(),
+                    head.ancestors.clone(),
+                    path.clone(),
+                    request,
+                    self.watcher.path_fence(loss, watched.to_vec()),
+                )
+                .await
+            {
+                Ok(result) => {
+                    self.clear_move_claims(&old.note)?;
+                    if path.key != old.path.key {
+                        self.release_binding(&old.path.key);
+                    } else {
+                        self.known.remove(&old.path.key);
                     }
-                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-                }
-                // Both sides chose this destination. Carry the last published
-                // witness across and admit any local edit through the normal
-                // path. Only a metadata-only update can advance its base.
-                if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
-                    return Ok(());
-                }
-                let mut attached = old.clone();
-                attached.path = path;
-                if current.carrier_digest == old.carrier_digest {
-                    attached.revision = current.note.revision;
-                }
-                match self
-                    .confirm_observation(Some(old.clone()), attached.clone())
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(VaultError::Canonical(PortError::Domain(_))) => {
+                    self.clear_disk_conflict(Path::new(&old.path.relative))?;
+                    let current = self
+                        .store
+                        .vault_observation_for(&self.config.context, &self.binding, &old.note)
+                        .await?;
+                    let Some(attached) = current else {
+                        return Ok(());
+                    };
+                    self.known
+                        .insert(attached.path.key.clone(), attached.clone());
+                    // The canonical move itself updates the revision. A
+                    // concurrent edit cannot borrow that revision as its base.
+                    if attached.revision != result.value.revision {
                         return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
                     }
-                    Err(error) => return Err(error),
+                    if clear_quarantine {
+                        self.clear_quarantine(&relative)?;
+                    }
+                    Some(attached)
                 }
-                if clear_quarantine {
-                    self.clear_quarantine(&relative)?;
+                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                    return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
                 }
-                self.clear_disk_conflict(Path::new(&old.path.relative))?;
+                Err(PortError::Domain(DomainError::PathConflict { .. })) => {
+                    return self.wait_for_name(path.key, &relative);
+                }
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale
+                        && !self.watcher.paths_quiet_since(loss, &watched) =>
+                {
+                    self.retry_paths.insert(PathBuf::from(&old.path.relative));
+                    self.retry_paths.insert(relative);
+                    return Ok(());
+                }
+                Err(PortError::Domain(DomainError::RevisionConflict { .. })) => None,
+                Err(PortError::Domain(_)) => {
+                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
+                }
+                Err(error) => return self.handle_room_rejection(old, error).await,
+            }
+        };
+        let attached = match moved {
+            Some(attached) => attached,
+            None => {
+                let Some(attached) = Box::pin(self.handle_stale_move_conflict(
+                    path,
+                    &relative,
+                    old,
+                    &stamp,
+                    source,
+                    loss,
+                    &watched,
+                    clear_quarantine,
+                    sibling_cache,
+                ))
+                .await?
+                else {
+                    return Ok(());
+                };
                 attached
             }
-            Err(PortError::Domain(_)) => {
-                return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-            }
-            Err(error) => return self.handle_room_rejection(old, error).await,
         };
         if let Some(write) = self
             .prepare_edit(&relative, attached, stamp, claimed, source, false)
@@ -1962,6 +2032,113 @@ impl Worker<'_> {
             self.write_batch(vec![write]).await?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_stale_move_conflict(
+        &mut self,
+        path: VaultPath,
+        relative: &Path,
+        old: VaultObservation,
+        stamp: &FileStamp,
+        source: &str,
+        loss: u64,
+        watched: &[PathBuf; 2],
+        clear_quarantine: bool,
+        sibling_cache: &mut SiblingCache,
+    ) -> Result<Option<VaultObservation>, VaultError> {
+        let Some(current) = self
+            .store
+            .read_vault_note(&self.config.context, &old.note)
+            .await?
+        else {
+            self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
+            return Ok(None);
+        };
+        if !note_path(&current.folders, &current.slug)
+            .and_then(|target| vault_path(&target))
+            .is_ok_and(|target| target.key == path.key)
+        {
+            // A stale move cannot rename a newer head. Preserve both
+            // versions only if the ciphertext diverged from both.
+            if current.class == DocClass::EncryptedNote
+                && let Ok(normalized) =
+                    carrier::for_observation(source, &current.carrier, current.class, &old.note)
+            {
+                let external = digest(normalized.as_bytes());
+                if external != old.carrier_digest && external != current.carrier_digest {
+                    self.diverged(relative, &old, stamp, source, &current)
+                        .await?;
+                    return Ok(None);
+                }
+            }
+            self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
+            return Ok(None);
+        }
+        // Both sides chose this destination. Carry the last published
+        // witness across and admit any local edit through the normal
+        // path. Only a metadata-only update can advance its base.
+        if !self.verify_move_current(&old, relative, stamp, loss, watched)? {
+            return Ok(None);
+        }
+        let current_folder_path = current.folders.join("/");
+        if !self
+            .reconcile_folder_spelling_or_conflict(
+                &old.note,
+                &current.note.revision,
+                &old.ancestors,
+                &current.ancestors,
+                &current_folder_path,
+                &old.path,
+                &path,
+                relative,
+                loss,
+                watched,
+                sibling_cache,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        if !self.verify_move_current(&old, relative, stamp, loss, watched)? {
+            return Ok(None);
+        }
+        let mut attached = old.clone();
+        attached.path = path;
+        attached.ancestors = current.ancestors.clone();
+        if current.carrier_digest == old.carrier_digest {
+            attached.revision = current.note.revision;
+        }
+        let watch_fence = self.watcher.path_fence(loss, watched.to_vec());
+        match Box::pin(self.confirm_observation(
+            Some(old.clone()),
+            attached.clone(),
+            Some(std::sync::Arc::new(watch_fence)),
+        ))
+        .await
+        {
+            Ok(()) => {}
+            Err(VaultError::Canonical(PortError::Domain(DomainError::ValidationFailed {
+                ref diagnostic,
+            }))) if diagnostic.reason == ValidationReason::CursorStale
+                && (self.git_busy() || !self.watcher.paths_quiet_since(loss, watched)) =>
+            {
+                for watched_path in watched {
+                    self.retry_paths.insert(watched_path.clone());
+                }
+                return Ok(None);
+            }
+            Err(VaultError::Canonical(PortError::Domain(_))) => {
+                self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        if clear_quarantine {
+            self.clear_quarantine(relative)?;
+        }
+        self.clear_disk_conflict(Path::new(&old.path.relative))?;
+        Ok(Some(attached))
     }
 
     async fn prepare_edit(
@@ -2093,10 +2270,11 @@ impl Worker<'_> {
             note: old.note.clone(),
             revision,
             path: old.path.clone(),
+            ancestors: old.ancestors.clone(),
             file: file_stamp(stamp),
             carrier_digest,
         };
-        match self.confirm_observation(Some(old), actual).await {
+        match self.confirm_observation(Some(old), actual, None).await {
             Ok(()) => {
                 if clear_quarantine {
                     self.clear_quarantine(relative)?;
@@ -2129,7 +2307,18 @@ impl Worker<'_> {
             self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
             return Ok(None);
         };
-        let Some((parent, slug)) = self.destination(&candidate.relative).await? else {
+        // Reject the reserved folder-cover stem (`index`) before creating any
+        // canonical parent folders. Covers are created explicitly via folder_page.
+        if candidate
+            .relative
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(notarium_syntax::ability::is_folder_cover_slug)
+        {
+            self.conflict(&candidate.relative, ConflictReason::UnsafePath, None)?;
+            return Ok(None);
+        }
+        let Some((parent, slug)) = self.destination(&candidate.relative, class).await? else {
             return Ok(None);
         };
         let identity = self.import_identity(
@@ -2457,7 +2646,7 @@ impl Worker<'_> {
             return Ok(());
         }
         if !matches!(self.note_entry(path), Ok(None))
-            || !self.release_changed_source(&old.note, path, None)?
+            || !self.release_changed_source(&old.note, path, None).await?
         {
             return Ok(());
         }
@@ -2545,11 +2734,72 @@ impl Worker<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_folder_spelling_or_conflict(
+        &mut self,
+        note: &NoteId,
+        expected_note_revision: &RevisionId,
+        old_ancestors: &[FolderId],
+        note_ancestors: &[FolderId],
+        expected_folder_path: &str,
+        old: &VaultPath,
+        path: &VaultPath,
+        relative: &Path,
+        loss: u64,
+        watched: &[PathBuf],
+        sibling_cache: &mut SiblingCache,
+    ) -> Result<bool, VaultError> {
+        let reason = match self
+            .reconcile_folder_spelling(
+                note,
+                expected_note_revision,
+                old_ancestors,
+                note_ancestors,
+                expected_folder_path,
+                old,
+                path,
+                loss,
+                watched,
+                sibling_cache,
+            )
+            .await
+        {
+            Ok(()) => return Ok(true),
+            Err(SpellingError::WatchChanged) => {
+                for watched_path in watched {
+                    self.retry_paths.insert(watched_path.clone());
+                }
+                return Ok(false);
+            }
+            Err(SpellingError::Diverged) => ConflictReason::CanonicalDiverged,
+            Err(SpellingError::Collision) => ConflictReason::NameCollision,
+            Err(SpellingError::Vault(
+                VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_),
+            )) => ConflictReason::NameCollision,
+            Err(SpellingError::Vault(VaultError::Filesystem(error))) if path_error(&error) => {
+                self.inventory_incomplete = true;
+                ConflictReason::UnsafePath
+            }
+            Err(SpellingError::Vault(error)) => return Err(error),
+        };
+        self.conflict(relative, reason, None)?;
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn reconcile_folder_spelling(
-        &self,
+        &mut self,
+        note: &NoteId,
+        expected_note_revision: &RevisionId,
+        old_ancestors: &[FolderId],
+        note_ancestors: &[FolderId],
+        expected_folder_path: &str,
         old: &VaultPath,
         new: &VaultPath,
-    ) -> Result<(), VaultError> {
+        loss: u64,
+        watched: &[PathBuf],
+        sibling_cache: &mut SiblingCache,
+    ) -> Result<(), SpellingError> {
         // A shared ancestor can change spelling during a move to a different
         // subfolder. Only compare directories up to the first divergent key.
         let shared = old
@@ -2568,52 +2818,135 @@ impl Worker<'_> {
             return Ok(());
         }
         let mut parent = None;
-        let mut previous_prefix = PathBuf::new();
         let mut new_prefix = PathBuf::new();
-        let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
-        for (previous, new) in common {
-            let previous = previous.as_os_str().to_str().ok_or_else(invalid)?;
-            let new = new.as_os_str().to_str().ok_or_else(invalid)?;
-            previous_prefix.push(previous);
+        let mut planned = Vec::new();
+        for (depth, (previous, new)) in common.enumerate() {
+            let previous = previous
+                .as_os_str()
+                .to_str()
+                .ok_or(SpellingError::Collision)?;
+            let new = new.as_os_str().to_str().ok_or(SpellingError::Collision)?;
+            let expected_id = note_ancestors.get(depth).ok_or(SpellingError::Diverged)?;
+            if old_ancestors.get(depth) != Some(expected_id) {
+                return Err(SpellingError::Diverged);
+            }
             new_prefix.push(new);
-            let folder = self
+            let Some(folder) = (match self
                 .store
                 .vault_folder_at(&self.config.context, &self.binding, parent.as_ref(), new)
-                .await?
-                .ok_or_else(invalid)?;
-            if folder.name != new {
-                if folder.name != previous
-                    || self.vault.entry_kind_exact(&previous_prefix)?.is_some()
-                    || self.vault.entry_kind(&new_prefix)? != Some(EntryKind::Directory)
-                {
-                    return Err(invalid().into());
+                .await
+            {
+                Ok(folder) => folder,
+                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                    return Err(SpellingError::Diverged);
                 }
-                let identity = self.command(
-                    "folder spelling",
-                    &[
-                        folder.id.as_str().as_bytes(),
-                        folder.revision.as_str().as_bytes(),
-                        new.as_bytes(),
-                    ],
-                );
-                self.store
-                    .rename_folder(
-                        self.config.context.clone(),
-                        Mutation {
-                            identity,
-                            preconditions: Preconditions {
-                                revision: Some(folder.revision),
-                                ..Preconditions::default()
-                            },
-                            input: RenameFolder {
-                                folder: folder.id.clone(),
-                                name: new.to_owned(),
-                            },
-                        },
-                    )
-                    .await?;
+                Err(error) => return Err(SpellingError::Vault(error.into())),
+            }) else {
+                return Err(SpellingError::Diverged);
+            };
+            if &folder.id != expected_id {
+                return Err(SpellingError::Diverged);
+            }
+            if previous != new || folder.name != new {
+                // Sibling renames share a listing while their parent is unchanged.
+                let directory = new_prefix.parent().unwrap_or(Path::new(""));
+                let metadata = self
+                    .vault
+                    .open_dir(directory)
+                    .map_err(VaultError::from)
+                    .map_err(SpellingError::Vault)?
+                    .dir_metadata()
+                    .map_err(VaultError::from)
+                    .map_err(SpellingError::Vault)?;
+                let fingerprint = EntryFingerprint::from_metadata(&metadata);
+                let alias = if let Some((cached, inventory)) = sibling_cache.get(directory)
+                    && *cached == fingerprint
+                {
+                    inventory.has_alias(new.as_ref())
+                } else {
+                    #[cfg(feature = "test-support")]
+                    {
+                        self.work.folder_alias_scans += 1;
+                    }
+                    let (alias, inventory) = self
+                        .vault
+                        .scan_sibling_aliases(&new_prefix)
+                        .map_err(VaultError::from)
+                        .map_err(SpellingError::Vault)?;
+                    if let Some(inventory) = inventory {
+                        sibling_cache.insert(directory.to_owned(), (fingerprint, inventory));
+                    }
+                    alias
+                };
+                if alias
+                    || self
+                        .vault
+                        .entry_kind_exact(&new_prefix)
+                        .map_err(VaultError::from)
+                        .map_err(SpellingError::Vault)?
+                        != Some(EntryKind::Directory)
+                {
+                    return Err(SpellingError::Collision);
+                }
+                if folder.name != new {
+                    if folder.name != previous {
+                        return Err(SpellingError::Diverged);
+                    }
+                    planned.push((folder.id.clone(), folder.revision, new.to_owned(), depth));
+                }
             }
             parent = Some(folder.id);
+        }
+        for (folder_id, revision, new, depth) in planned {
+            if self.git_busy() || !self.watcher.paths_quiet_since(loss, watched) {
+                return Err(SpellingError::WatchChanged);
+            }
+            let identity = self.command(
+                "folder spelling",
+                &[
+                    folder_id.as_str().as_bytes(),
+                    revision.as_str().as_bytes(),
+                    new.as_bytes(),
+                ],
+            );
+            match self
+                .store
+                .rename_vault_folder_for_note(
+                    self.config.context.clone(),
+                    &self.binding,
+                    note.clone(),
+                    expected_note_revision.clone(),
+                    note_ancestors[..=depth].to_vec(),
+                    expected_folder_path.to_owned(),
+                    Mutation {
+                        identity,
+                        preconditions: Preconditions {
+                            revision: Some(revision),
+                            ..Preconditions::default()
+                        },
+                        input: RenameFolder {
+                            folder: folder_id,
+                            name: new,
+                        },
+                    },
+                    self.watcher.path_fence(loss, watched.to_vec()),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(PortError::Domain(
+                    DomainError::RevisionConflict { .. } | DomainError::ResourceNotFound,
+                )) => return Err(SpellingError::Diverged),
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale =>
+                {
+                    if self.git_busy() || !self.watcher.paths_quiet_since(loss, watched) {
+                        return Err(SpellingError::WatchChanged);
+                    }
+                    return Err(SpellingError::Diverged);
+                }
+                Err(error) => return Err(SpellingError::Vault(error.into())),
+            }
         }
         Ok(())
     }
@@ -2621,6 +2954,7 @@ impl Worker<'_> {
     async fn destination(
         &mut self,
         relative: &Path,
+        class: DocClass,
     ) -> Result<Option<(Option<FolderId>, String)>, VaultError> {
         let slug = relative
             .file_stem()
@@ -2628,17 +2962,22 @@ impl Worker<'_> {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Markdown filename")
             })?;
-        let mut parent = None;
-        let folders = relative.parent().unwrap_or(Path::new(""));
-        if folders.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
-            self.conflict(relative, ConflictReason::NameCollision, None)?;
+        if exceeds_folder_depth(relative)
+            || notarium_syntax::unicode::PortableFilename::note_slug(slug).is_err()
+        {
+            self.conflict(relative, ConflictReason::UnsafePath, None)?;
             return Ok(None);
         }
+        if !self.publication_path_allowed(relative)? {
+            return Ok(None);
+        }
+        let mut parent = None;
+        let folders = relative.parent().unwrap_or(Path::new(""));
         for (index, component) in folders.components().enumerate() {
             let name = component.as_os_str().to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid vault folder name")
             })?;
-            match self.resolve_folder(parent, name).await {
+            match self.resolve_folder(parent, name, class).await {
                 Ok(folder) => parent = Some(folder),
                 Err(VaultError::Canonical(PortError::Domain(DomainError::PathConflict {
                     ..
@@ -2646,8 +2985,17 @@ impl Worker<'_> {
                     // A sibling note can be awaiting Trash later in this
                     // same batch. Retry only arrivals below the blocked name.
                     let prefix: PathBuf = folders.components().take(index + 1).collect();
-                    let key = format!("{}.md", vault_path(&prefix)?.key);
+                    let key = vault_path(&prefix)?.key;
                     self.wait_for_name(key, relative)?;
+                    return Ok(None);
+                }
+                Err(
+                    VaultError::Canonical(PortError::Domain(DomainError::ValidationFailed {
+                        diagnostic,
+                    }))
+                    | VaultError::Domain(DomainError::ValidationFailed { diagnostic }),
+                ) if diagnostic.reason == ValidationReason::InvalidPathComponent => {
+                    self.conflict(relative, ConflictReason::UnsafePath, None)?;
                     return Ok(None);
                 }
                 Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
@@ -2664,8 +3012,13 @@ impl Worker<'_> {
         &mut self,
         parent: Option<FolderId>,
         name: &str,
+        class: DocClass,
     ) -> Result<FolderId, VaultError> {
-        let key = (parent.clone(), notarium_syntax::unicode::lookup_key(name));
+        let key = (
+            parent.clone(),
+            notarium_syntax::unicode::lookup_key(name),
+            class,
+        );
         if let Some(folder) = self.resolved_folders.get(&key) {
             return Ok(folder.clone());
         }
@@ -2675,7 +3028,13 @@ impl Worker<'_> {
         }
         let folder = self
             .store
-            .resolve_vault_folder(self.config.context.clone(), &self.binding, parent, name)
+            .resolve_vault_folder(
+                self.config.context.clone(),
+                &self.binding,
+                parent,
+                name,
+                class,
+            )
             .await?;
         self.resolved_folders.insert(key, folder.clone());
         Ok(folder)
@@ -2845,6 +3204,12 @@ struct RenameStep {
     from: PathBuf,
 }
 
+fn exceeds_folder_depth(relative: &Path) -> bool {
+    relative
+        .parent()
+        .is_some_and(|parent| parent.components().count() > notarium_core::model::MAX_FOLDER_DEPTH)
+}
+
 fn covered_by(path: &Path, prefixes: &HashSet<PathBuf>) -> bool {
     path.ancestors()
         .skip(1)
@@ -2977,6 +3342,13 @@ fn derived_id(digest: ContentDigest, domain: &str) -> [u8; 16] {
     hash.update(digest.as_bytes());
     hash.finalize_xof().fill(&mut id);
     id
+}
+
+enum SpellingError {
+    WatchChanged,
+    Diverged,
+    Collision,
+    Vault(VaultError),
 }
 
 pub(super) fn markdown(observed: &ObservedFile) -> io::Result<&str> {

@@ -101,7 +101,7 @@ pub struct LexicalHit {
 }
 
 /// Strict matches precede any weaker single-clause matches in the shared window.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RankedLexical {
     pub hits: Vec<LexicalHit>,
     pub strict_len: usize,
@@ -116,6 +116,10 @@ pub(crate) struct OverlayHits {
 }
 
 impl OverlayHits {
+    pub(crate) fn strict_len(&self) -> usize {
+        self.strict.len()
+    }
+
     pub(crate) fn merge(
         &self,
         mut strict: Vec<LexicalHit>,
@@ -273,11 +277,39 @@ impl LexicalIndex {
                 writer.delete_term(term);
                 if let Some(doc) = doc {
                     writer.add_document(doc)?;
+                    #[cfg(feature = "test-support")]
+                    pool.document_additions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             writer.commit()?;
             self.reader.reload()?;
             Ok(added)
+        })
+    }
+
+    /// Stage replacements/deletions without publishing them. Hold the returned lease
+    /// across batches until `commit_updates` commits; dropping it discards pending writes.
+    pub(crate) fn stage_updates(
+        &self,
+        pool: &WriterPool,
+        updates: &[Update<'_>],
+    ) -> Result<SeedLease, LexicalError> {
+        if updates.is_empty() {
+            return pool.pin_existing_stage(&self.path);
+        }
+        let mutations = build_mutations(&self.fields, updates)?;
+        pool.with_stage_writer(&self.path, &self.index, |writer| {
+            for (term, doc) in mutations {
+                writer.delete_term(term);
+                if let Some(doc) = doc {
+                    writer.add_document(doc)?;
+                    #[cfg(feature = "test-support")]
+                    pool.document_additions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(())
         })
     }
 
@@ -295,6 +327,9 @@ impl LexicalIndex {
         pool.with_stage_writer(&self.path, &self.index, |writer| {
             for (_, doc) in mutations {
                 writer.add_document(doc.ok_or(LexicalError::CorruptIndex)?)?;
+                #[cfg(feature = "test-support")]
+                pool.document_additions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Ok(())
         })
@@ -434,12 +469,14 @@ impl LexicalIndex {
         top_k: usize,
         filtered: bool,
     ) -> Result<Vec<LexicalHit>, LexicalError> {
+        let floor = top_k.min(MAX_FALLBACK_FLOOR);
         self.search_with_overlay(
             searcher,
             text,
             filter,
             candidate_limit,
-            top_k.min(MAX_FALLBACK_FLOOR),
+            floor,
+            floor,
             filtered,
             &OverlayHits::default(),
         )
@@ -453,7 +490,8 @@ impl LexicalIndex {
         text: &str,
         filter: &LexicalFilter<'_>,
         candidate_limit: usize,
-        fallback_floor: usize,
+        fallback_trigger: usize,
+        fallback_limit: usize,
         filtered: bool,
         overlay: &OverlayHits,
     ) -> Result<RankedLexical, LexicalError> {
@@ -495,8 +533,14 @@ impl LexicalIndex {
         };
         let decode = |(score, address)| decode_hit(searcher, address, score);
         let ranked = collect(false, candidate_limit)?;
-        let floor = fallback_floor.min(candidate_limit);
-        let missing = floor.saturating_sub(ranked.len() + overlay.strict.len());
+        let trigger = fallback_trigger.min(candidate_limit);
+        let limit = fallback_limit.min(candidate_limit).max(trigger);
+        let strict_total = ranked.len() + overlay.strict.len();
+        let missing = if strict_total < trigger {
+            limit.saturating_sub(strict_total)
+        } else {
+            0
+        };
         let fallback = if missing != 0 && query.can_fallback() {
             let seen: HashSet<_> = ranked.iter().map(|(_, address)| *address).collect();
             collect(true, seen.len() + missing)?
@@ -509,7 +553,8 @@ impl LexicalIndex {
             Vec::new()
         };
         let strict = ranked.into_iter().map(decode).collect::<Result<_, _>>()?;
-        Ok(overlay.merge(strict, fallback, candidate_limit, floor, false))
+        let merge_floor = if strict_total < trigger { limit } else { 0 };
+        Ok(overlay.merge(strict, fallback, candidate_limit, merge_floor, false))
     }
 
     pub(crate) fn chat_page(

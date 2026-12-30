@@ -2,6 +2,20 @@ use super::{PortFuture, PortStream, context::*, provider::*, types::*};
 use crate::{auth::*, classes::*, ids::*, model::*, receipt::*, value::Timestamp};
 use std::collections::BTreeSet;
 
+/// Internal admission filter for the principal's catalog. Check references
+/// obtained through live catalog admission. Do not enumerate hidden identities.
+pub struct AbilityMuteFilter(BTreeSet<AbilityIdentity>);
+
+impl AbilityMuteFilter {
+    pub fn new(identities: BTreeSet<AbilityIdentity>) -> Self {
+        Self(identities)
+    }
+
+    pub fn is_muted(&self, ability: &AbilityRef) -> bool {
+        self.0.contains(&ability.identity)
+    }
+}
+
 /// Opaque continuation bound by the producer to scope, filters and revisions.
 #[derive(Clone, Debug)]
 pub struct ControlPageRequest {
@@ -60,6 +74,43 @@ pub struct ProjectInfo {
     pub folder: FolderRef,
     pub name: String,
     pub project_slug: String,
+    pub is_root: bool,
+    pub archived: bool,
+    pub parent_folder_id: Option<FolderId>,
+    pub path: String,
+    pub revision: RevisionId,
+}
+
+impl ProjectInfo {
+    pub fn handle(&self, space_slug: &str) -> String {
+        format_project_handle(space_slug, &self.project_slug, self.is_root)
+    }
+}
+
+pub fn format_project_handle(space_slug: &str, project_slug: &str, is_root: bool) -> String {
+    if is_root {
+        space_slug.to_owned()
+    } else {
+        format!("{space_slug}/{project_slug}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectVisibility {
+    #[default]
+    ActiveOnly,
+    IncludeArchived,
+    ArchivedOnly,
+}
+impl ProjectVisibility {
+    pub fn includes(self, archived: bool) -> bool {
+        match self {
+            Self::ActiveOnly => !archived,
+            Self::IncludeArchived => true,
+            Self::ArchivedOnly => archived,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct AccountMutation<T> {
@@ -70,6 +121,7 @@ pub struct AccountMutation<T> {
 pub struct ControlCommit<T> {
     pub value: T,
     pub revision: ControlRevision,
+    pub replayed: bool,
 }
 #[derive(Clone, Debug)]
 pub struct CreateSpace {
@@ -84,10 +136,28 @@ pub struct MembershipChange {
     pub role: Option<SpaceRole>,
     pub expected: ControlRevision,
 }
+pub fn deserialize_required<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer)
+}
+
+pub fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer)
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MembershipResult {
     pub space: SpaceId,
     pub member: PrincipalId,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub role: Option<SpaceRole>,
 }
 #[derive(Clone, Debug)]
@@ -97,7 +167,10 @@ pub struct SpaceLifecycleChange {
     pub expected: ControlRevision,
 }
 
-/// Maximum number of active `DocClass::Skill` notes admitted in one `.abilities/`
+/// Upper bound for project names stored by the catalog, in UTF-8 bytes.
+pub const MAX_PROJECT_DISPLAY_NAME_BYTES: usize = 4096;
+
+/// Maximum number of active `DocClass::Skill` notes admitted in one ability
 /// folder (enforced atomically at write time and matched by catalog readers).
 pub const MAX_ABILITIES_PER_FOLDER: usize = 512;
 
@@ -110,6 +183,7 @@ pub const MAX_PROJECT_ABILITIES_BATCH: usize = 4096;
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub enum AbilityScope {
     Project(FolderRef),
     Space(SpaceId),
@@ -148,13 +222,23 @@ impl AbilityScope {
             Self::Instance | Self::System => true,
         }
     }
+
+    /// Whether a role in this scope may be bound to an episode with the given
+    /// active project selection.
+    pub fn matches_episode_project(&self, project: Option<&FolderRef>) -> bool {
+        match self {
+            Self::Project(role_project) => project == Some(role_project),
+            Self::Space(role_space) => project.is_none_or(|active| &active.space_id == role_space),
+            Self::Instance | Self::System => true,
+        }
+    }
 }
 
 /// Stable logical identity of an ability across note revisions.
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AbilityIdentity {
     System { name: String },
     Note { note: NoteRef },
@@ -204,16 +288,61 @@ impl AbilityIdentity {
     }
 }
 
+/// Validates structural parity between an ability's identity and its placement
+/// scope without consulting storage: `System` identities pair only with
+/// `AbilityScope::System` (with a valid system name), while `Note` identities
+/// pair only with `Instance`, `Space(same_space)`, or `Project(same_space)`.
+pub fn validate_ability_identity_scope(
+    identity: &AbilityIdentity,
+    scope: &AbilityScope,
+) -> crate::DomainResult<()> {
+    match (identity, scope) {
+        (AbilityIdentity::System { name }, AbilityScope::System) => {
+            if !AbilityIdentity::validate_system_name(name) {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::InvalidState,
+                ));
+            }
+            Ok(())
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Space(space)) => {
+            if &note.space_id != space {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::ScopeMismatch,
+                ));
+            }
+            Ok(())
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Project(project)) => {
+            if note.space_id != project.space_id {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::ScopeMismatch,
+                ));
+            }
+            Ok(())
+        }
+        (AbilityIdentity::Note { .. }, AbilityScope::Instance) => Ok(()),
+        _ => Err(crate::DomainError::validation(
+            crate::error::ValidationReason::ScopeMismatch,
+        )),
+    }
+}
+
 /// Revision-pinned reference to a Role or Skill (used in episodes and schedules).
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct AbilityRef {
     pub identity: AbilityIdentity,
     pub scope: AbilityScope,
     pub revision: RevisionId,
 }
 impl AbilityRef {
+    pub fn validate_structure(&self) -> crate::DomainResult<()> {
+        validate_ability_identity_scope(&self.identity, &self.scope)
+    }
+
     pub fn identity(&self) -> &AbilityIdentity {
         &self.identity
     }
@@ -237,9 +366,11 @@ impl AbilityRef {
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub enum AbilitySkillLink {
     System(String),
     Note {
+        #[serde(deserialize_with = "deserialize_required_option")]
         space_id: Option<SpaceId>,
         note_id: NoteId,
     },
@@ -249,11 +380,20 @@ pub enum AbilitySkillLink {
 pub const MAX_ATTACHED_SKILLS: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbilityVersion {
+    pub scope: AbilityScope,
+    pub revision: RevisionId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetAbilityMute {
     pub ability: AbilityIdentity,
     pub muted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_revision: Option<RevisionId>,
+    /// When supplied, both placement and content must match the observation.
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub expected: Option<AbilityVersion>,
 }
 
 #[derive(Clone, Debug)]
@@ -275,16 +415,23 @@ pub enum EpisodeDiagnostic {
     RoleUnavailable,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EpisodeSelector {
     New {
         requested: EpisodeId,
+        #[serde(deserialize_with = "deserialize_required_option")]
         name: Option<String>,
     },
     Id(EpisodeId),
     Name(String),
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "mode", content = "project", rename_all = "snake_case")]
+#[serde(
+    tag = "mode",
+    content = "project",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum ExpectedEpisodeProject {
     /// No optimistic precondition on the session's stored `project_hint`.
     #[default]
@@ -326,18 +473,20 @@ impl ExpectedEpisodeProject {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartEpisode {
     pub selector: EpisodeSelector,
     /// Initial hint for a new session. Resume retains the stored selection;
-    /// changing an existing selection requires EpisodeUpdate.
+    /// changing an existing selection requires `EpisodeMutation::Full` or
+    /// `EpisodeMutation::BindRole`.
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub project_hint: Option<FolderRef>,
     /// Optional role to bind atomically in the same write transaction when
     /// starting or resuming this session (forbidden for `BearerScope::Read`).
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub active_role: Option<AbilityRef>,
     /// Optimistic precondition on the session's stored `project_hint` so
     /// bare-name role resolution cannot race a concurrent project switch.
-    #[serde(default)]
     pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug)]
@@ -346,25 +495,30 @@ pub enum EpisodeStartResult {
     Resumed(AgentEpisode),
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodeUpdate {
     pub episode: EpisodeId,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub name: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub active_role: Option<AbilityRef>,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub project_hint: Option<FolderRef>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BindEpisodeRole {
     pub episode: EpisodeId,
     pub active_role: AbilityRef,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub project_hint: Option<FolderRef>,
-    #[serde(default)]
     pub clear_project_hint: bool,
     /// Optimistic precondition on the stored `project_hint` when inheriting the
     /// session's project during bare-name role resolution.
-    #[serde(default)]
     pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EpisodeMutation {
     Full(EpisodeUpdate),
     BindRole(BindEpisodeRole),
@@ -487,6 +641,7 @@ pub trait ControlPort: Send + Sync {
     fn list_projects(
         &self,
         ctx: AccountContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>>;
     fn create_space(
@@ -518,6 +673,11 @@ pub trait ControlPort: Send + Sync {
         request: AccountMutation<StartEpisode>,
     ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>>;
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode>;
+    fn episode_project_hint(
+        &self,
+        ctx: AccountContext,
+        episode: EpisodeId,
+    ) -> PortFuture<'_, Option<FolderRef>>;
     fn get_episode_by_name(
         &self,
         ctx: AccountContext,
@@ -537,6 +697,7 @@ pub trait ControlPort: Send + Sync {
         space: Option<SpaceId>,
         page: ControlPageRequest,
     ) -> PortFuture<'_, BootstrapContext>;
+    fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, AbilityMuteFilter>;
     fn list_ability_mutes(&self, ctx: AccountContext) -> PortFuture<'_, BTreeSet<AbilityIdentity>>;
     fn set_ability_mute(
         &self,

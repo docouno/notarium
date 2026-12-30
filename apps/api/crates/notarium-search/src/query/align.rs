@@ -23,6 +23,7 @@ pub(super) struct Aligned {
     pub cut: SnapshotCut,
     pub base_cut: SnapshotCut,
     pub overlay: Overlay,
+    pub overlay_budget_remaining: u64,
 }
 
 impl SearchEngine {
@@ -55,7 +56,7 @@ impl SearchEngine {
                 }
             }
         }
-        let overlay = loop {
+        let (overlay, overlay_budget_remaining) = loop {
             let indexed = state.as_ref().map_or(SpaceSeq::ZERO, |state| state.seq);
             let projected = snapshot.cut().projected_seq;
             if indexed > projected {
@@ -78,7 +79,10 @@ impl SearchEngine {
             }
             if indexed == projected {
                 if state.is_some() && indexed >= required {
-                    break Overlay::new();
+                    break (
+                        Overlay::new(),
+                        notarium_canonical::CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
+                    );
                 }
                 if indexed < required
                     && let CausalBasis::Exact(receipts) = causal
@@ -124,6 +128,7 @@ impl SearchEngine {
             state,
             base_cut,
             overlay,
+            overlay_budget_remaining,
         })
     }
 
@@ -133,7 +138,7 @@ impl SearchEngine {
         clock: &Clock,
         base: SpaceSeq,
         receipts: &notarium_core::receipt::ReceiptSet,
-    ) -> Result<Option<Overlay>, PortError> {
+    ) -> Result<Option<(Overlay, u64)>, PortError> {
         let Some(versions) = self
             .services
             .deps
@@ -153,26 +158,78 @@ impl SearchEngine {
             .into_iter()
             .map(|version| (version.note_id, version.revision))
             .collect::<Vec<_>>();
+        let mut remaining_bytes = notarium_canonical::CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES;
+        match self
+            .load_overlay(ctx, clock, base, targets, &mut remaining_bytes)
+            .await
+        {
+            Ok(overlay) => Ok(Some((overlay, remaining_bytes))),
+            Err(PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::BudgetExceeded =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn load_overlay(
+        &self,
+        ctx: &SpaceContext,
+        clock: &Clock,
+        base: SpaceSeq,
+        targets: Vec<(NoteId, notarium_core::ids::RevisionId)>,
+        remaining_bytes: &mut u64,
+    ) -> Result<Overlay, PortError> {
         // Keep the mask for a receipt whose revision left the searchable set.
         let mut overlay: Overlay = targets
             .iter()
             .map(|(note, _)| (note.clone(), None))
             .collect();
-        let mut context = ctx.clone();
-        context.budget = clock.remaining()?;
-        overlay.extend(
-            self.services
+        let mut remaining = targets.as_slice();
+        let mut limit = 8;
+        while !remaining.is_empty() {
+            let (batch, rest) = remaining.split_at(remaining.len().min(limit));
+            let mut context = ctx.clone();
+            context.budget = clock.remaining()?;
+            match self
+                .services
                 .deps
                 .carriers
                 .read_note_revisions_for_overlay(
                     self.services.authority.clone(),
                     context,
                     base,
-                    targets,
+                    batch.to_vec(),
+                    *remaining_bytes,
                 )
-                .await?,
-        );
-        Ok(Some(overlay))
+                .await
+            {
+                // A historical path may require many revision lookups.
+                // Retry only the unfinished suffix within the caller's clock.
+                Err(PortError::DeadlineExceeded(_)) if batch.len() > 1 => {
+                    limit = 1;
+                    continue;
+                }
+                rows => {
+                    let rows = rows?;
+                    for (_, row) in &rows {
+                        if let Some(note) = row {
+                            let sz = note.document.content_bytes() as u64;
+                            *remaining_bytes =
+                                remaining_bytes.checked_sub(sz).ok_or_else(|| {
+                                    notarium_core::error::DomainError::validation(
+                                        notarium_core::error::ValidationReason::BudgetExceeded,
+                                    )
+                                })?;
+                        }
+                    }
+                    overlay.extend(rows);
+                }
+            }
+            remaining = rest;
+        }
+        Ok(overlay)
     }
 
     pub(super) async fn projection(

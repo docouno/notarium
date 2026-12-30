@@ -221,7 +221,9 @@ pub fn note_universe(
     let mut visible = match &grant.project_root {
         None => classes,
         Some(folder) => {
-            let mut visible = folder_notes(index, folder, true)?;
+            // A grant stops at the next project boundary. Structural filters
+            // (including project views) are applied to this authorized set.
+            let mut visible = project_notes(index, folder)?;
             if keeper
                 && grant.read_classes.contains(&DocClass::Skill)
                 && !auth.readonly_abilities_in_project_only()
@@ -281,6 +283,12 @@ pub fn view_source_candidates(
         .map_err(index_failure)?;
     if let Some(folder) = folder {
         universe.and_inplace(&folder_notes(index, folder, source.recursive)?);
+        // Board replay omits the folder when a move invalidated the
+        // checkpoint's ancestry. It rechecks both scope and service status
+        // against the replayed folders after hydration.
+        if source.scope == SourceScope::Project {
+            exclude_space_service(index, &mut universe)?;
+        }
     }
     for tag in &source.tags {
         if universe.is_empty() {
@@ -327,10 +335,12 @@ pub fn source_matches(
     folder: Option<&FolderId>,
     parent: &FolderId,
     ancestors: &[FolderId],
+    project: Option<&FolderId>,
     class: DocClass,
     tags: &BTreeSet<String>,
 ) -> bool {
     class != DocClass::EncryptedNote
+        && (source.scope != SourceScope::Project || project.is_some())
         && source.classes.contains(&class)
         && source.tags.is_subset(tags)
         && folder.is_none_or(|folder| {
@@ -351,10 +361,7 @@ pub fn resolve_source_folder(
         Some(SourceFolder::Path(path)) if path == "/" => Ok(Some(root.clone())),
         Some(SourceFolder::Path(path)) => {
             let normalized = normalized_source_path(path);
-            // Canonical v1 IDs were parsed by the compiler. Legacy spellings
-            // may be ordinary path names, so resolve the path first.
             by_path(&normalized)
-                .or_else(|| FolderId::parse(path).ok())
                 .map(Some)
                 .ok_or(DomainError::ResourceNotFound)
         }
@@ -368,6 +375,17 @@ pub fn resolve_source_folder(
             SourceScope::Folder => Err(DomainError::ResourceNotFound),
         },
     }
+}
+
+/// An explicit path is written from the Space root, regardless of who
+/// opens the view. A project grant can name only the components at and
+/// below its own root. Folder IDs need no ancestor names.
+pub(crate) fn path_anchor<'a>(
+    source: &ViewSource,
+    root: &FolderId,
+    pinned: Option<&'a FolderId>,
+) -> Option<&'a FolderId> {
+    pinned.filter(|pin| matches!(source.folder, Some(SourceFolder::Path(_))) && *pin != root)
 }
 
 /// The resolved folder narrows the candidates. An unqualified Space source
@@ -413,6 +431,64 @@ pub(crate) fn folder_notes(
         PostingKey::FolderDirect(folder)
     };
     posting(index, &key)
+}
+
+pub(crate) fn project_notes(index: &IndexView, project: &FolderId) -> Result<Bitmap, PortError> {
+    let Some(folder) = index.dense_folder_id(project) else {
+        return Ok(Bitmap::new());
+    };
+    posting(index, &PostingKey::NearestProject(folder))
+}
+
+/// Project counts use all readable classes, including encrypted identities.
+/// The caller checks that the folder is an active project at the current cut.
+pub(crate) fn project_members(
+    index: &IndexView,
+    space: &Space,
+    auth: &EngineAuthContext,
+    project: &FolderId,
+) -> Result<Bitmap, PortError> {
+    let mut visible = note_universe(index, space, auth, LifecycleMask::Active)?;
+    if auth.can_access_space_wide(&space.id) {
+        visible.and_inplace(&folder_notes(index, project, true)?);
+    } else if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_)) {
+        // A Keeper can read individual Space skills outside its project.
+        visible.and_inplace(&project_notes(index, project)?);
+    }
+    exclude_service_and_active_covers(index, LifecycleMask::Active, &mut visible)?;
+    Ok(visible)
+}
+
+/// Space-level content shares storage with a possible root project.
+pub(crate) fn exclude_space_service(index: &IndexView, rows: &mut Bitmap) -> Result<(), PortError> {
+    index
+        .andnot_posting_inplace(rows, &PostingKey::SpaceService)
+        .map_err(index_failure)
+}
+
+pub(crate) fn exclude_service_and_active_covers(
+    index: &IndexView,
+    lifecycle: LifecycleMask,
+    rows: &mut Bitmap,
+) -> Result<(), PortError> {
+    exclude_space_service(index, rows)?;
+    match lifecycle {
+        LifecycleMask::Active => index
+            .andnot_posting_inplace(rows, &PostingKey::CoverNotes)
+            .map_err(index_failure)?,
+        LifecycleMask::Trashed => {}
+        LifecycleMask::ActiveAndTrashed => {
+            let mut active_covers = posting(index, &PostingKey::CoverNotes)?;
+            index
+                .and_posting_inplace(&mut active_covers, &PostingKey::Active)
+                .map_err(index_failure)?;
+            index
+                .andnot_posting_inplace(&mut active_covers, &PostingKey::TrashedSubtree)
+                .map_err(index_failure)?;
+            rows.andnot_inplace(&active_covers);
+        }
+    }
+    Ok(())
 }
 
 fn posting(index: &IndexView, key: &PostingKey) -> Result<Bitmap, PortError> {
@@ -658,6 +734,34 @@ pub async fn select_window(input: WindowInput<'_>) -> Result<Selection, PortErro
     select_view_window(input, None, None).await
 }
 
+impl DerivedStore {
+    /// The output limit does not bound the number of bucket collisions.
+    /// Charge every page of the candidate scan against the same budget.
+    pub async fn verify_bucketed_tags(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        candidates: &Bitmap,
+        required: &BTreeSet<String>,
+        budget: usize,
+    ) -> Result<Bitmap, PortError> {
+        let mut remaining = budget.min(MAX_BATCH_METADATA_BYTES);
+        let mut verified = Bitmap::new();
+        for page in dense_pages(candidates) {
+            let rows = self
+                .hydrate_tag_payloads(scope, cut, &page, &mut remaining)
+                .await?;
+            for (row, dense) in rows.into_iter().zip(page) {
+                let tags = row.ok_or_else(stale_cut)?;
+                if required.iter().all(|tag| tags.binary_search(tag).is_ok()) {
+                    verified.add(dense);
+                }
+            }
+        }
+        Ok(verified)
+    }
+}
+
 pub(crate) async fn select_view_window(
     input: WindowInput<'_>,
     rank_view: Option<&ViewRef>,
@@ -689,26 +793,16 @@ pub(crate) async fn select_view_window(
     )
     .await?;
     if let Some(required_tags) = verify_tags.filter(|tags| !tags.is_empty()) {
-        let mut verified = Bitmap::new();
-        // The output limit does not bound the number of bucket collisions.
-        // Check the whole scan against one budget before reading each page.
-        let mut remaining = MAX_BATCH_METADATA_BYTES;
-        for page in dense_pages(&matching) {
-            let rows = input
-                .store
-                .hydrate_tag_candidates(input.scope, input.cut, &page, &mut remaining)
-                .await?;
-            for (note, dense) in rows.into_iter().zip(page) {
-                let note = note.ok_or_else(stale_cut)?;
-                if required_tags
-                    .iter()
-                    .all(|tag| note.tags.binary_search(tag).is_ok())
-                {
-                    verified.add(dense);
-                }
-            }
-        }
-        matching = verified;
+        matching = input
+            .store
+            .verify_bucketed_tags(
+                input.scope,
+                input.cut,
+                &matching,
+                required_tags,
+                MAX_BATCH_METADATA_BYTES,
+            )
+            .await?;
     }
 
     let header_sort = input

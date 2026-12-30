@@ -1,34 +1,38 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::TryStreamExt;
 use notarium_core::{
     DomainError,
-    auth::EngineAuthContext,
+    auth::{EngineAuthContext, PendingTaint, SpaceKind},
     classes::DocClass,
-    document::MAX_BATCH_METADATA_BYTES,
+    document::{MAX_BATCH_METADATA_BYTES, charge_metadata},
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{FolderRef, Lifecycle, PathTarget},
     ports::{
-        ChildFolders, CommandSeqRange, ConfirmedChatStep, EnsureFolderPath, FolderSnapshot,
-        Mutation, PageLimit, SpaceContext,
+        ChildFolderContent, ChildFolders, ChildFoldersCursor, ChildFoldersRequest, CommandSeqRange,
+        ConfirmedChatStep, EnsureFolderPath, FolderSnapshot, GetNote, Mutation, PageLimit,
+        ProjectBootstrapSnapshot, SpaceContext,
     },
-    receipt::MutationReceiptToken,
+    receipt::{CausalBasis, MutationReceiptToken},
     value::Timestamp,
 };
+
+use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, FolderName, project_abilities_folder_slug};
 
 use crate::{
     CanonicalStore, SpaceRecord,
     changes::{EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft},
     codec::{
         FolderRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
-        doc_class_from_db, encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id,
-        new_revision_id, normalize_slug_key, now_utc_timestamp, ordered_id_16,
+        encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id, new_revision_id,
+        normalize_slug_key, now_utc_timestamp, ordered_id_16,
     },
     runtime::{
-        insert_revision_row, load_folder_head_row, load_space_record, read_immutable_revision_tx,
+        FolderHeadRow, insert_revision_row, load_folder_head_row, load_space_record,
+        read_immutable_revision_tx,
     },
-    sql_exec::BackendConn,
+    sql_exec::{BackendConn, on_backend},
     writer::{
         BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent,
         replay::{ReplayPolicy, ReplayResource},
@@ -37,12 +41,11 @@ use crate::{
 
 use super::{
     common::{
-        AncestryRow, CommandDeadline, FolderAncestryCache, MAX_FOLDER_DEPTH, RawFolderTuple,
-        StoredCommittedFolderRefV1, decode_folder_head_tuple, derive_command_identity_spec,
-        extract_agent_run_from_auth, load_current_space_schema_tx, load_note_head_row_tx,
-        require_empty_preconditions,
+        AncestryRow, CommandDeadline, FolderAncestryCache, FolderAncestryFacts, MAX_FOLDER_DEPTH,
+        RawFolderHead, StoredCommittedFolderRefV1, derive_command_identity_spec,
+        extract_agent_run_from_auth, load_current_space_schema_tx, require_empty_preconditions,
     },
-    folders::{folder_mutation_class, is_note_live_readable_tx, resolve_folder_component_tx},
+    folders::resolve_folder_component_tx,
 };
 
 fn components(path: &str) -> Result<Vec<(String, String)>, PortError> {
@@ -68,24 +71,34 @@ fn if_visible<T>(result: Result<T, PortError>) -> Result<Option<T>, PortError> {
     }
 }
 
+async fn authorize_folder_write_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    folder: &FolderId,
+    class: DocClass,
+) -> Result<FolderAncestryFacts, PortError> {
+    let ancestry = folders
+        .load_ancestry_tx(tx, &space.space.id, folder, true)
+        .await?;
+    let facts = ancestry.for_folder(&space.space, class);
+    auth.authorize_direct_write(&facts, &facts)?;
+    Ok(ancestry)
+}
+
 pub(super) async fn resolve(
     store: &CanonicalStore,
     ctx: SpaceContext,
     base: Option<FolderId>,
     path: String,
 ) -> Result<Option<FolderSnapshot>, PortError> {
-    resolve_with_components(store, &ctx, base, components(&path)?, true).await
-}
-
-async fn resolve_with_components(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    base: Option<FolderId>,
-    components: Vec<(String, String)>,
-    aliases: bool,
-) -> Result<Option<FolderSnapshot>, PortError> {
+    let path_components = components(&path)?;
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    if !auth.spaces().contains_key(&scope.space_id) {
+        return Ok(None);
+    }
     let confirmed = ctx.confirmed_chat_step().cloned();
     let (resolved, pending_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
@@ -93,12 +106,17 @@ async fn resolve_with_components(
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
                 if let Some(step) = &confirmed {
+                    let command_kind = if step.witness().effect_kind().is_move() {
+                        "move_note"
+                    } else {
+                        "create_note"
+                    };
                     crate::chats::verify_confirmed_chat_step_tx(
                         tx,
                         &auth,
                         &scope,
                         step,
-                        "ensure_folder_path",
+                        command_kind,
                         false,
                     )
                     .await?;
@@ -110,6 +128,17 @@ async fn resolve_with_components(
                 taint.stage(boundary);
                 let mut folders = FolderAncestryCache::default();
                 let base = base.unwrap_or_else(|| space.root_folder_id.clone());
+                // A proposal preview reads its anchor without writing the suffix.
+                // Reject a prefix taken by another writer, but allow directories
+                // created by earlier confirmed steps from this very proposal.
+                if let Some(step) = &confirmed
+                    && let Some(destination) = step.destination()
+                    && destination.anchor.folder_id == base
+                    && !destination.missing_suffix.is_empty()
+                {
+                    let parts = components(&destination.missing_suffix)?;
+                    confirmed_prefix_tx(tx, &space, &auth, &mut folders, step, &parts).await?;
+                }
                 let ancestry = if_visible(
                     folders
                         .load_ancestry_tx(tx, &scope.space_id, &base, true)
@@ -119,50 +148,37 @@ async fn resolve_with_components(
                     return Ok((None, taint.into_pending()));
                 };
                 let Ok(base_taint) =
-                    auth.check_folder_read(&space.space, &base, &ancestry.ancestors)
+                    auth.check_folder_read(&space.space, ancestry.project.as_ref())
                 else {
                     return Ok((None, taint.into_pending()));
                 };
                 taint.stage(base_taint);
+                let components = path_components;
                 let mut parent = base.clone();
                 let mut idx = 0usize;
                 while idx < components.len() {
                     if components.len() - idx > 1 {
-                        let tail: Vec<&str> = components[idx..]
-                            .iter()
-                            .map(|(_, folded)| folded.as_str())
-                            .collect();
-                        let matched = resolve_active_prefix_tx(
+                        let mut matched = match walk_visible_prefix_tx(
                             tx,
-                            &space.scope.space_id,
+                            &space,
+                            &auth,
                             &parent,
-                            &tail,
+                            &components[idx..],
                             &mut folders,
                         )
-                        .await?;
-                        for fid in &matched {
-                            let Some(step_anc) = super::common::optional_read(
-                                folders
-                                    .load_ancestry_tx(tx, &space.scope.space_id, fid, true)
-                                    .await,
-                            )?
-                            else {
-                                return Ok((None, taint.into_pending()));
-                            };
-                            if auth
-                                .can_view_folder(&space.space, fid, &step_anc.ancestors)
-                                .is_err()
-                            {
+                        .await?
+                        {
+                            PrefixWalk::Visible(matched) => matched,
+                            PrefixWalk::HiddenAfter { .. } => {
                                 return Ok((None, taint.into_pending()));
                             }
-                            parent = fid.clone();
-                        }
+                        };
                         idx += matched.len();
+                        if let Some(last) = matched.pop() {
+                            parent = last;
+                        }
                         if idx == components.len() {
                             break;
-                        }
-                        if !aliases {
-                            return Ok((None, taint.into_pending()));
                         }
                     }
                     let Some((found, step_taint)) = resolve_folder_component_tx(
@@ -171,7 +187,7 @@ async fn resolve_with_components(
                         &auth,
                         &parent,
                         &components[idx].1,
-                        aliases,
+                        true,
                         &mut folders,
                     )
                     .await?
@@ -200,200 +216,557 @@ async fn resolve_with_components(
 pub(super) async fn list_children(
     store: &CanonicalStore,
     ctx: SpaceContext,
-    base: Option<FolderId>,
-    after: Option<FolderId>,
-    at_seq: Option<SpaceSeq>,
-    limit: PageLimit,
+    request: ChildFoldersRequest,
 ) -> Result<ChildFolders, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    let (tx_result, boundary) = store
+    if !auth.spaces().contains_key(&scope.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let ChildFoldersRequest::Continue { cursor, .. } = &request {
+        scope.check(&cursor.scope)?;
+    }
+    let (result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                let boundary = auth.check_space_boundary(&space.space)?;
-                let mut taint = notarium_core::auth::TaintScope::new(&auth);
-                taint.stage(boundary);
-                let inner = async {
-                    let base = base.unwrap_or_else(|| space.root_folder_id.clone());
-                    let mut folders = FolderAncestryCache::default();
-                    let ancestry = folders
-                        .load_ancestry_tx(tx, &scope.space_id, &base, true)
-                        .await?;
-                    taint.stage(auth.check_folder_read(
-                        &space.space,
-                        &base,
-                        &ancestry.ancestors,
-                    )?);
-
-                let cut_seq = if let Some(cut) = at_seq {
-                    if space.last_seq < cut {
-                        return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                    }
-                    if space.last_seq > cut {
-                        // Every ancestor (including `base`) is already cached with its
-                        // `updated_seq` from `load_ancestry_tx` above; verify them in
-                        // memory in 0 SQL so the DB check stays a pure indexed range seek
-                        // on `idx_folder_heads_parent_updated` + `idx_folder_aliases_parent_seq`.
-                        if folders.any_updated_after(&scope.space_id, &ancestry.ancestors, cut) {
-                            return Err(
-                                DomainError::validation(ValidationReason::CursorStale).into(),
-                            );
+                let mut boundary = auth.check_space_boundary(&space.space)?;
+                let result = async {
+                    let (base, content, after, at_seq, limit) = match request {
+                        ChildFoldersRequest::Open {
+                            at_seq,
+                            folder,
+                            content,
+                            limit,
+                        } => (
+                            folder.unwrap_or_else(|| space.root_folder_id.clone()),
+                            content,
+                            None,
+                            at_seq,
+                            limit,
+                        ),
+                        ChildFoldersRequest::Continue { cursor, limit } => {
+                            space.scope.check(&cursor.scope)?;
+                            (
+                                cursor.folder,
+                                cursor.content,
+                                Some(cursor.after),
+                                Some(cursor.cut_seq),
+                                limit,
+                            )
                         }
-                        let cut_i64 = i64::try_from(cut.get())
-                            .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?;
-                        let changed: Option<i32> = match tx {
-                            BackendConn::Sqlite(conn) => {
-                                sqlx::query_scalar(
-                                    "SELECT 1 FROM folder_heads \
-                                     WHERE space_id=$1 AND parent_folder_id=$2 AND updated_seq>$3 \
-                                     UNION ALL \
-                                     SELECT 1 FROM folder_aliases \
-                                     WHERE space_id=$1 AND old_parent_folder_id=$2 AND created_seq>$3 \
-                                     LIMIT 1",
-                                )
-                                .bind(scope.space_id.as_str())
-                                .bind(base.as_str())
-                                .bind(cut_i64)
-                                .fetch_optional(&mut **conn)
-                                .await
-                            }
-                            BackendConn::Postgres(conn) => {
-                                sqlx::query_scalar(
-                                    "SELECT 1 FROM folder_heads \
-                                     WHERE space_id=$1 AND parent_folder_id=$2 AND updated_seq>$3 \
-                                     UNION ALL \
-                                     SELECT 1 FROM folder_aliases \
-                                     WHERE space_id=$1 AND old_parent_folder_id=$2 AND created_seq>$3 \
-                                     LIMIT 1",
-                                )
-                                .bind(scope.space_id.as_str())
-                                .bind(base.as_str())
-                                .bind(cut_i64)
-                                .fetch_optional(&mut **conn)
-                                .await
-                            }
-                        }
-                        .map_err(|err| crate::runtime::pg_read_error("list_child_folders_cut", err))?;
-                        if changed.is_some() {
-                            return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                        }
-                    }
-                    cut
-                } else {
-                    space.last_seq
-                };
-
-                let sql_sqlite = "SELECT folder_id, parent_folder_id, CAST(is_root AS INTEGER), slug,
-                        slug_fold, display_name, CAST(is_project AS INTEGER), project_slug,
-                        project_slug_fold, description, cover_note_id, write_lock_json,
-                        lifecycle_state, head_rev_id, updated_seq
-                    FROM folder_heads
-                    WHERE space_id=$1 AND parent_folder_id=$2 AND folder_id>$3 AND lifecycle_state='active'
-                    ORDER BY folder_id LIMIT $4";
-                let sql_pg = "SELECT folder_id, parent_folder_id, CAST(is_root AS INTEGER), slug,
-                        slug_fold, display_name, CAST(is_project AS INTEGER), project_slug,
-                        project_slug_fold, description, cover_note_id, write_lock_json,
-                        lifecycle_state, head_rev_id, updated_seq
-                    FROM folder_heads
-                    WHERE space_id=$1 AND parent_folder_id=$2 AND folder_id COLLATE \"C\" > $3 AND lifecycle_state='active'
-                    ORDER BY folder_id COLLATE \"C\" LIMIT $4";
-                let after = after.as_ref().map_or("", FolderId::as_str);
-                let size = usize::from(limit.get());
-                let mut stream = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_as::<_, RawFolderTuple>(sql_sqlite)
-                        .bind(scope.space_id.as_str()).bind(base.as_str()).bind(after)
-                        .bind(i64::from(limit.get()) + 1).fetch(&mut **conn),
-                    BackendConn::Postgres(conn) => sqlx::query_as::<_, RawFolderTuple>(sql_pg)
-                        .bind(scope.space_id.as_str()).bind(base.as_str()).bind(after)
-                        .bind(i64::from(limit.get()) + 1).fetch(&mut **conn),
-                };
-                let mut remaining = MAX_BATCH_METADATA_BYTES;
-                let mut rows = Vec::with_capacity(size);
-                let mut cover_ids = Vec::new();
-                let mut has_more = false;
-                while let Some(raw) = stream.try_next().await
-                    .map_err(|err| crate::runtime::pg_read_error("list_child_folders", err))?
-                {
-                    // The lookahead belongs to the next page's budget.
-                    if rows.len() == size {
-                        has_more = true;
-                        break;
-                    }
-                    let row = decode_folder_head_tuple(raw, &mut remaining)?;
-                    if let Some(id) = &row.cover_note_id {
-                        cover_ids.push(id.clone());
-                    }
-                    folders.insert_preloaded_row(scope.space_id.clone(), row.clone());
-                    rows.push(row);
-                }
-                drop(stream);
-
-                let mut resolved_children = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let child_ancestry = folders
-                        .load_ancestry_tx(tx, &scope.space_id, &row.folder_id, true)
-                        .await?;
-                    if !child_ancestry.ancestors.contains(&base) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    taint.stage(auth.check_folder_read(
-                        &space.space,
-                        &row.folder_id,
-                        &child_ancestry.ancestors,
-                    )?);
-                    resolved_children.push((row, child_ancestry));
-                }
-
-                let readable_covers = batch_readable_cover_notes_tx(
-                    tx,
-                    &space.space,
-                    &auth,
-                    &mut folders,
-                    &cover_ids,
-                    &mut taint,
-                )
-                .await?;
-
-                let mut items = Vec::with_capacity(resolved_children.len());
-                for (row, child_ancestry) in resolved_children {
-                    let cover_note = row
-                        .cover_note_id
-                        .filter(|note| readable_covers.contains(note));
-                    items.push(FolderSnapshot {
-                        reference: FolderRef {
-                            space_id: space.scope.space_id.clone(),
-                            folder_id: row.folder_id,
+                    };
+                    children_tx(
+                        tx,
+                        &space,
+                        &auth,
+                        &mut FolderAncestryCache::default(),
+                        ChildWindow {
+                            base: &base,
+                            after: after.as_ref(),
+                            at_seq,
+                            limit,
+                            content,
                         },
-                        history: space.scope.clone(),
-                        revision: row.head_rev_id,
-                        path: child_ancestry.folder_path,
-                        ancestor_folders: child_ancestry.ancestors,
-                        ancestor_revisions: child_ancestry.ancestor_revisions,
-                        name: row.display_name,
-                        parent: row.parent_folder_id,
-                        project: child_ancestry.project,
-                        cover_note,
-                    });
-                }
-                let next = if has_more {
-                    items.last().map(|last| last.reference.folder_id.clone())
-                } else {
-                    None
-                };
-                    Ok(ChildFolders {
-                        items,
-                        next,
-                        cut_seq,
-                    })
+                        &mut boundary,
+                    )
+                    .await
                 }
                 .await;
-                Ok((inner, taint.into_pending()))
+                Ok((result, boundary))
             })
         })
         .await?;
-    boundary.finish_boundary(ctx.auth(), tx_result)
+    boundary.finish_boundary(ctx.auth(), result)
+}
+
+impl CanonicalStore {
+    /// Read the project and its optional index from one canonical snapshot.
+    pub async fn project_bootstrap_snapshot(
+        &self,
+        ctx: SpaceContext,
+        reference: FolderRef,
+        children_limit: PageLimit,
+    ) -> Result<ProjectBootstrapSnapshot, PortError> {
+        let scope = ctx.scope().clone();
+        let auth = ctx.auth().clone();
+        if reference.space_id != scope.space_id
+            || !auth.can_access_project(&reference.space_id, &reference.folder_id)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let (result, boundary) = self
+            .with_read_tx_budget(Some(&ctx.budget), |tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &scope.space_id).await?;
+                    space.scope.check(&scope)?;
+                    let mut boundary = auth.check_space_boundary(&space.space)?;
+                    let result = async {
+                        let mut folders = FolderAncestryCache::default();
+                        let (row, ancestry) = crate::catalog::live_folder(
+                            tx,
+                            &auth,
+                            &space,
+                            &reference,
+                            &mut folders,
+                        )
+                        .await?;
+                        let project = crate::catalog::project_info(&auth, &space, &row, &ancestry)?;
+                        let children = match children_tx(
+                            tx,
+                            &space,
+                            &auth,
+                            &mut folders,
+                            ChildWindow {
+                                base: &reference.folder_id,
+                                after: None,
+                                at_seq: None,
+                                limit: children_limit,
+                                content: ChildFolderContent::Project,
+                            },
+                            &mut boundary,
+                        )
+                        .await
+                        {
+                            Ok(children) => Some(children),
+                            Err(PortError::Domain(DomainError::ValidationFailed {
+                                diagnostic,
+                            })) if diagnostic.reason == ValidationReason::BudgetExceeded => None,
+                            Err(error) => return Err(error),
+                        };
+                        let cover = if let Some(note) = &row.cover_note_id {
+                            let request = GetNote {
+                                note: note.clone(),
+                                revision: None,
+                                causal: CausalBasis::Await(Default::default()),
+                            };
+                            if_visible(
+                                super::notes::get_note_metadata_tx(
+                                    tx,
+                                    &space,
+                                    &auth,
+                                    &request,
+                                    &mut boundary,
+                                )
+                                .await,
+                            )?
+                            .filter(|meta| {
+                                meta.metadata.lifecycle() == Lifecycle::Active
+                                    && meta.metadata.class() == DocClass::UserDoc
+                                    && meta.parent.as_ref().unwrap_or(&space.root_folder_id)
+                                        == &reference.folder_id
+                                    && meta.provenance.as_ref().is_some_and(|p| p.folder_page)
+                            })
+                        } else {
+                            None
+                        };
+                        let cover_id = cover
+                            .as_ref()
+                            .map(|m| m.metadata.reference().note_id.clone());
+                        let folder = folder_snapshot(&space, &auth, row, ancestry, cover_id)?;
+                        Ok(ProjectBootstrapSnapshot {
+                            project,
+                            folder,
+                            children,
+                            cover,
+                            cut_seq: space.last_seq,
+                        })
+                    }
+                    .await;
+                    Ok((result, boundary))
+                })
+            })
+            .await?;
+        boundary.finish_boundary(ctx.auth(), result)
+    }
+
+    /// Reject changes to folder structure or the cover metadata between
+    /// a bootstrap and its optional projected counts. Ordinary edits in other projects need not restart it.
+    pub async fn check_project_folder_cut(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        from: SpaceSeq,
+        through: SpaceSeq,
+    ) -> Result<(), PortError> {
+        let scope = ctx.scope().clone();
+        let auth = ctx.auth().clone();
+        if !auth.can_access_project(&scope.space_id, &folder) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let stale = || DomainError::validation(ValidationReason::CursorStale);
+        if from > through || i64::try_from(through.get()).is_err() {
+            return Err(stale().into());
+        }
+        let (result, boundary) = self
+            .with_read_tx_budget(Some(&ctx.budget), |tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &scope.space_id).await?;
+                    space.scope.check(&scope)?;
+                    let mut boundary = auth.check_space_boundary(&space.space)?;
+                    let result = async {
+                        let reference = FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: folder.clone(),
+                        };
+                        let mut folders = FolderAncestryCache::default();
+                        let (row, ancestry) = crate::catalog::live_folder(
+                            tx,
+                            &auth,
+                            &space,
+                            &reference,
+                            &mut folders,
+                        )
+                        .await?;
+                        if !row.is_project
+                            || ancestry.project.as_ref() != Some(&folder)
+                            || space.space.kind == SpaceKind::Instance
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        boundary.merge(
+                            auth.check_folder_read(&space.space, ancestry.project.as_ref())?,
+                        );
+                        if through > space.last_seq {
+                            return Err(stale().into());
+                        }
+                        if from == through {
+                            return Ok(());
+                        }
+                        let from_i64 = i64::try_from(from.get()).map_err(|_| stale())?;
+                        let through_i64 = i64::try_from(through.get()).map_err(|_| stale())?;
+                        let space_wide = auth.can_access_space_wide(&scope.space_id);
+                        if !space_wide && row.updated_seq.is_some_and(|seq| seq > from) {
+                            return Err(stale().into());
+                        }
+
+                        // Step 1: O(1) probe on the partial covering index idx_change_log_folder_cuts.
+                        // Space-wide callers check the exact (from, through] cut window.
+                        // Project-pinned callers gate on (from, live] so hidden-folder activity
+                        // inside (from, through] cannot alter whether own post-through edits are seen.
+                        let any_folder_event: Option<i32> = if space_wide {
+                            on_backend!(tx, |conn| sqlx::query_scalar(
+                                "SELECT 1 FROM change_log
+                                     WHERE space_id=$1 AND history_incarnation=$2
+                                       AND space_seq>$3 AND space_seq<=$4
+                                       AND entity_type='folder'
+                                     LIMIT 1"
+                            )
+                            .bind(scope.space_id.as_str())
+                            .bind(scope.incarnation.as_bytes().as_slice())
+                            .bind(from_i64)
+                            .bind(through_i64)
+                            .fetch_optional(&mut **conn)
+                            .await)
+                        } else {
+                            on_backend!(tx, |conn| sqlx::query_scalar(
+                                "SELECT 1 FROM change_log
+                                     WHERE space_id=$1 AND history_incarnation=$2
+                                       AND space_seq>$3
+                                       AND entity_type='folder'
+                                     LIMIT 1"
+                            )
+                            .bind(scope.space_id.as_str())
+                            .bind(scope.incarnation.as_bytes().as_slice())
+                            .bind(from_i64)
+                            .fetch_optional(&mut **conn)
+                            .await)
+                        }
+                        .map_err(|error| {
+                            crate::runtime::pg_read_error("project_folder_cut", error)
+                        })?;
+                        if any_folder_event.is_some() {
+                            if space_wide {
+                                return Err(stale().into());
+                            }
+                            // A project-pinned caller only observes changes inside its own
+                            // exact project subtree (excluding Space R/.abilities and
+                            // external projects moved underneath after `from`).
+                            let is_root = folder == space.root_folder_id;
+                            let own_sql = if tx.is_postgres() {
+                                OWN_FOLDER_CUT_CHANGED_PG
+                            } else {
+                                OWN_FOLDER_CUT_CHANGED_SQLITE
+                            };
+                            let own_rows: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+                                on_backend!(tx, |conn| sqlx::query_as(own_sql)
+                                    .bind(scope.space_id.as_str())
+                                    .bind(from_i64)
+                                    .bind(folder.as_str())
+                                    .bind(is_root)
+                                    .bind(ABILITIES_FOLDER_SLUG)
+                                    .fetch_all(&mut **conn)
+                                    .await)
+                                .map_err(|error| {
+                                    crate::runtime::pg_read_error("project_folder_cut_own", error)
+                                })?;
+                            check_pinned_cut_rows_tx(
+                                tx,
+                                &scope,
+                                from,
+                                own_rows,
+                                PinnedCutProbe::Subtree {
+                                    root: &folder,
+                                    expected_project: ancestry.project.as_ref(),
+                                },
+                            )
+                            .await?;
+                        }
+
+                        // Step 2: Check cover edits only when the caller can read UserDoc covers.
+                        // If the project folder itself changed after `through`, its cover binding
+                        // at `through` may already differ from the live `cover_note_id`.
+                        let can_read_cover_class = auth
+                            .spaces()
+                            .get(&scope.space_id)
+                            .is_some_and(|grant| grant.read_classes.contains(&DocClass::UserDoc));
+                        if can_read_cover_class {
+                            if row.updated_seq.is_some_and(|seq| seq > through) {
+                                return Err(stale().into());
+                            }
+                            if let Some(cover_id) = &row.cover_note_id {
+                                let cover_req = GetNote {
+                                    note: cover_id.clone(),
+                                    revision: None,
+                                    causal: CausalBasis::Await(Default::default()),
+                                };
+                                let cover_visible = if_visible(
+                                    super::notes::get_note_metadata_tx(
+                                        tx,
+                                        &space,
+                                        &auth,
+                                        &cover_req,
+                                        &mut boundary,
+                                    )
+                                    .await,
+                                )?
+                                .is_some_and(|meta| {
+                                    meta.metadata.lifecycle() == Lifecycle::Active
+                                        && meta.metadata.class() == DocClass::UserDoc
+                                        && meta.parent.as_ref().unwrap_or(&space.root_folder_id)
+                                            == &folder
+                                        && meta.provenance.as_ref().is_some_and(|p| p.folder_page)
+                                });
+                                if cover_visible {
+                                    let cover_changed: Option<i32> =
+                                        on_backend!(tx, |conn| sqlx::query_scalar(
+                                            "SELECT 1 FROM revisions
+                                             WHERE space_id=$1 AND history_incarnation=$2
+                                               AND entity_type='note' AND entity_key=$3
+                                               AND space_seq>$4 AND space_seq<=$5
+                                             LIMIT 1"
+                                        )
+                                        .bind(scope.space_id.as_str())
+                                        .bind(scope.incarnation.as_bytes().as_slice())
+                                        .bind(cover_id.as_str())
+                                        .bind(from_i64)
+                                        .bind(through_i64)
+                                        .fetch_optional(&mut **conn)
+                                        .await)
+                                        .map_err(|error| {
+                                            crate::runtime::pg_read_error(
+                                                "project_folder_cut_cover",
+                                                error,
+                                            )
+                                        })?;
+                                    if cover_changed.is_some() {
+                                        return Err(stale().into());
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    Ok((result, boundary))
+                })
+            })
+            .await?;
+        boundary.finish_boundary(ctx.auth(), result)
+    }
+}
+
+struct ChildWindow<'a> {
+    base: &'a FolderId,
+    after: Option<&'a FolderId>,
+    at_seq: Option<SpaceSeq>,
+    limit: PageLimit,
+    content: ChildFolderContent,
+}
+
+async fn children_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    window: ChildWindow<'_>,
+    boundary: &mut PendingTaint,
+) -> Result<ChildFolders, PortError> {
+    let ChildWindow {
+        base,
+        after,
+        at_seq,
+        limit,
+        content,
+    } = window;
+    let scope = &space.scope;
+    let ancestry = folders
+        .load_ancestry_tx(tx, &space.space.id, base, true)
+        .await?;
+    boundary.merge(auth.check_folder_read(&space.space, ancestry.project.as_ref())?);
+    if content == ChildFolderContent::Project && ancestry.space_service {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    // Only a new project or the Space ability directory can change the
+    // assignment one edge below an admitted parent. Filter before lookahead
+    // and in the cut check so hidden ancestors/siblings never form an oracle.
+    let include_projects = auth.can_access_space_wide(&scope.space_id);
+    let include_space_abilities =
+        base != &space.root_folder_id || (include_projects && content == ChildFolderContent::All);
+    let cut_seq = at_seq.unwrap_or(space.last_seq);
+    if cut_seq > space.last_seq {
+        return Err(DomainError::validation(ValidationReason::CursorStale).into());
+    }
+    if cut_seq < space.last_seq {
+        let visible = auth.visible_ancestor_count(&space.space.id, &ancestry.ancestors)?;
+        if folders.any_updated_after(&scope.space_id, &ancestry.ancestors[..visible], cut_seq) {
+            return Err(DomainError::validation(ValidationReason::CursorStale).into());
+        }
+        let cut_i64 = i64::try_from(cut_seq.get())
+            .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?;
+        if include_projects {
+            let sql = "SELECT 1 FROM folder_heads f
+                       WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+                         AND ($4 OR f.slug_fold<>$5)
+                       UNION ALL
+                       SELECT 1 FROM folder_aliases a
+                       WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+                         AND ($4 OR a.old_slug_fold<>$5)
+                       LIMIT 1";
+            let changed: Option<i32> = on_backend!(tx, |conn| sqlx::query_scalar(sql)
+                .bind(scope.space_id.as_str())
+                .bind(base.as_str())
+                .bind(cut_i64)
+                .bind(include_space_abilities)
+                .bind(ABILITIES_FOLDER_SLUG)
+                .fetch_optional(&mut **conn)
+                .await)
+            .map_err(|err| crate::runtime::pg_read_error("list_child_folders_cut", err))?;
+            if changed.is_some() {
+                return Err(DomainError::validation(ValidationReason::CursorStale).into());
+            }
+        } else {
+            let child_sql = if tx.is_postgres() {
+                CHILD_FOLDERS_CUT_PINNED_PG
+            } else {
+                CHILD_FOLDERS_CUT_PINNED_SQLITE
+            };
+            let rows: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+                on_backend!(tx, |conn| sqlx::query_as(child_sql)
+                    .bind(scope.space_id.as_str())
+                    .bind(base.as_str())
+                    .bind(cut_i64)
+                    .bind(include_space_abilities)
+                    .bind(ABILITIES_FOLDER_SLUG)
+                    .fetch_all(&mut **conn)
+                    .await)
+                .map_err(|err| crate::runtime::pg_read_error("list_child_folders_cut", err))?;
+            check_pinned_cut_rows_tx(
+                tx,
+                scope,
+                cut_seq,
+                rows,
+                PinnedCutProbe::Child {
+                    base,
+                    include_space_abilities,
+                },
+            )
+            .await?;
+        }
+    }
+    let sql_sqlite = "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+            is_project, project_slug, project_slug_fold, project_archived, root_project_display_name,
+            description, cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
+        FROM folder_heads
+        WHERE space_id=$1 AND parent_folder_id=$2 AND folder_id>$3 AND lifecycle_state='active'
+          AND ($4 OR is_project=0) AND ($5 OR slug_fold<>$6)
+        ORDER BY folder_id LIMIT $7";
+    let sql_pg = "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+            is_project, project_slug, project_slug_fold, project_archived, root_project_display_name,
+            description, cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
+        FROM folder_heads
+        WHERE space_id=$1 AND parent_folder_id=$2 AND folder_id COLLATE \"C\" > $3 AND lifecycle_state='active'
+          AND ($4 OR is_project=0) AND ($5 OR slug_fold<>$6)
+        ORDER BY folder_id COLLATE \"C\" LIMIT $7";
+    let after = after.map_or("", FolderId::as_str);
+    let size = usize::from(limit.get());
+    let sql = if tx.is_postgres() { sql_pg } else { sql_sqlite };
+    let mut stream = on_backend!(tx, |conn| sqlx::query_as::<_, RawFolderHead>(sql)
+        .bind(scope.space_id.as_str())
+        .bind(base.as_str())
+        .bind(after)
+        .bind(include_projects)
+        .bind(include_space_abilities)
+        .bind(ABILITIES_FOLDER_SLUG)
+        .bind(i64::from(limit.get()) + 1)
+        .fetch(&mut **conn));
+    let mut remaining = MAX_BATCH_METADATA_BYTES;
+    let mut rows = Vec::with_capacity(size);
+    let mut cover_ids = Vec::new();
+    let mut has_more = false;
+    while let Some(raw) = stream
+        .try_next()
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("list_child_folders", err))?
+    {
+        // The lookahead belongs to the next page's budget.
+        if rows.len() == size {
+            has_more = true;
+            break;
+        }
+        let row = raw.decode_budgeted(&mut remaining)?;
+        if let Some(id) = &row.cover_note_id {
+            cover_ids.push(id.clone());
+        }
+        folders.insert_preloaded_row(scope.space_id.clone(), &row);
+        rows.push(row);
+    }
+    drop(stream);
+    let readable_covers =
+        batch_readable_cover_notes_tx(tx, &space.space, auth, folders, &cover_ids, boundary)
+            .await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let ancestry = folders
+            .load_ancestry_tx(tx, &scope.space_id, &row.folder_id, true)
+            .await?;
+        boundary.merge(auth.check_folder_read(&space.space, ancestry.project.as_ref())?);
+        let cover = row
+            .cover_note_id
+            .as_ref()
+            .filter(|note| readable_covers.contains(*note))
+            .cloned();
+        let child = folder_snapshot(space, auth, row, ancestry, cover)?;
+        charge_metadata(&mut remaining, child.path.len())?;
+        items.push(child);
+    }
+    let next = if has_more {
+        items.last().map(|last| ChildFoldersCursor {
+            scope: scope.clone(),
+            folder: base.clone(),
+            content,
+            after: last.reference.folder_id.clone(),
+            cut_seq,
+        })
+    } else {
+        None
+    };
+    Ok(ChildFolders {
+        items,
+        next,
+        cut_seq,
+    })
 }
 
 async fn batch_readable_cover_notes_tx(
@@ -402,7 +775,7 @@ async fn batch_readable_cover_notes_tx(
     auth: &EngineAuthContext,
     folders: &mut FolderAncestryCache,
     cover_ids: &[NoteId],
-    taint: &mut notarium_core::auth::TaintScope<'_>,
+    taint: &mut PendingTaint,
 ) -> Result<BTreeSet<NoteId>, PortError> {
     if cover_ids.is_empty() {
         return Ok(BTreeSet::new());
@@ -413,15 +786,15 @@ async fn batch_readable_cover_notes_tx(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let rows: Vec<(String, String, String)> = match tx {
+    let rows: Vec<(String, String)> = match tx {
         BackendConn::Sqlite(conn) => {
             let mut qb = sqlx::QueryBuilder::new(
-                "SELECT n.note_id, n.parent_folder_id, n.doc_class
+                "SELECT n.note_id, n.parent_folder_id
                  FROM note_heads n
                  WHERE n.space_id = ",
             );
             qb.push_bind(space.id.as_str());
-            qb.push(" AND n.lifecycle_state = 'active' AND n.note_id IN (");
+            qb.push(" AND n.lifecycle_state = 'active' AND n.doc_class = 'user-doc' AND n.note_id IN (");
             let mut sep = qb.separated(", ");
             for id in &unique {
                 sep.push_bind(id.as_str());
@@ -432,14 +805,14 @@ async fn batch_readable_cover_notes_tx(
                     WHERE f.space_id = n.space_id AND f.note_id = n.note_id
                 )",
             );
-            qb.build_query_as::<(String, String, String)>()
+            qb.build_query_as::<(String, String)>()
                 .fetch_all(&mut **conn)
                 .await
         }
         BackendConn::Postgres(conn) => {
-            const PG_SQL: &str = "SELECT n.note_id, n.parent_folder_id, n.doc_class
+            const PG_SQL: &str = "SELECT n.note_id, n.parent_folder_id
                 FROM note_heads n
-                WHERE n.space_id = $1 AND n.lifecycle_state = 'active' AND n.note_id = ANY($2)
+                WHERE n.space_id = $1 AND n.lifecycle_state = 'active' AND n.doc_class = 'user-doc' AND n.note_id = ANY($2)
                   AND NOT EXISTS (
                       SELECT 1 FROM revision_purge_fences f
                       WHERE f.space_id = n.space_id AND f.note_id = n.note_id
@@ -455,27 +828,27 @@ async fn batch_readable_cover_notes_tx(
 
     let mut parsed = Vec::with_capacity(rows.len());
     let mut parent_ids = Vec::with_capacity(rows.len());
-    for (note_raw, parent_raw, class_raw) in rows {
+    for (note_raw, parent_raw) in rows {
         let note_id = NoteId::parse(&note_raw)
             .map_err(|_| internal_not_committed("corrupt_cover_note", "invalid cover note_id"))?;
         let parent_folder_id = FolderId::parse(&parent_raw).map_err(|_| {
             internal_not_committed("corrupt_cover_parent", "invalid cover parent_folder_id")
         })?;
-        let doc_class = doc_class_from_db(&class_raw)?;
         parent_ids.push(parent_folder_id.clone());
-        parsed.push((note_id, parent_folder_id, doc_class));
+        parsed.push((note_id, parent_folder_id));
     }
     folders.preload_batch_tx(tx, &space.id, &parent_ids).await?;
 
     let mut readable = BTreeSet::new();
-    for (note_id, parent_folder_id, doc_class) in parsed {
+    for (note_id, parent_folder_id) in parsed {
         let Some((facts, _)) = super::common::optional_read(
             folders
                 .build_resource_facts_tx(
                     tx,
                     space,
                     &parent_folder_id,
-                    doc_class,
+                    DocClass::UserDoc,
+                    None,
                     Some(note_id.clone()),
                     true,
                 )
@@ -485,11 +858,54 @@ async fn batch_readable_cover_notes_tx(
             continue;
         };
         if let Ok(cover_taint) = auth.check_read(&facts) {
-            taint.stage(cover_taint);
+            taint.merge(cover_taint);
             readable.insert(note_id);
         }
     }
     Ok(readable)
+}
+
+enum PrefixWalk {
+    Visible(Vec<FolderId>),
+    HiddenAfter {
+        matched: Vec<FolderId>,
+        parent: FolderAncestryFacts,
+    },
+}
+
+async fn walk_visible_prefix_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    base: &FolderId,
+    parts: &[(String, String)],
+    folders: &mut FolderAncestryCache,
+) -> Result<PrefixWalk, PortError> {
+    let folded: Vec<_> = parts.iter().map(|(_, key)| key.as_str()).collect();
+    let space_id = &space.scope.space_id;
+    let matched = resolve_active_prefix_tx(tx, space_id, base, &folded, folders).await?;
+    let mut prev = folders.load_ancestry_tx(tx, space_id, base, true).await?;
+    let mut visible = Vec::with_capacity(matched.len());
+    // Callers have authorized the base. Inspect matched prefixes in order so
+    // the caller can apply the exact same authorization policy to a hidden
+    // child as to a missing child under `prev`.
+    for folder in matched {
+        let ancestry = folders
+            .load_ancestry_tx(tx, space_id, &folder, true)
+            .await?;
+        if auth
+            .can_view_folder(&space.space, ancestry.project.as_ref())
+            .is_err()
+        {
+            return Ok(PrefixWalk::HiddenAfter {
+                matched: visible,
+                parent: prev,
+            });
+        }
+        visible.push(folder);
+        prev = ancestry;
+    }
+    Ok(PrefixWalk::Visible(visible))
 }
 
 /// Resolve the longest active prefix in one query. Only the final snapshot
@@ -601,7 +1017,10 @@ async fn resolve_active_prefix_tx(
     let mut out = Vec::with_capacity(raw.len());
     for (expected_idx, row) in raw.into_iter().enumerate() {
         if row.idx != expected_idx as i64 {
-            break;
+            return Err(internal_not_committed(
+                "corrupt_folder_prefix",
+                "unexpected prefix order",
+            ));
         }
         let folder_id = FolderId::parse(&row.folder_id)
             .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid prefix folder_id"))?;
@@ -639,6 +1058,50 @@ async fn resolve_active_prefix_tx(
     Ok(out)
 }
 
+fn folder_snapshot(
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    row: FolderHeadRow,
+    mut ancestry: FolderAncestryFacts,
+    cover_note: Option<NoteId>,
+) -> Result<FolderSnapshot, PortError> {
+    let path =
+        auth.visible_folder_path(&space.space.id, &ancestry.ancestors, &ancestry.folder_path)?;
+    let visible = auth.visible_ancestor_count(&space.space.id, &ancestry.ancestors)?;
+    let depth = ancestry.ancestors.len().saturating_sub(1) as u16;
+    ancestry.ancestors.truncate(visible);
+    ancestry.ancestor_revisions.truncate(visible);
+    let project_meta = if row.is_project {
+        let slug = row
+            .project_slug
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
+        Some(notarium_core::ports::FolderProjectMeta {
+            slug,
+            archived: row.project_archived,
+        })
+    } else {
+        None
+    };
+    Ok(FolderSnapshot {
+        is_root: row.is_root,
+        project_meta,
+        depth,
+        reference: FolderRef {
+            space_id: space.scope.space_id.clone(),
+            folder_id: row.folder_id,
+        },
+        history: space.scope.clone(),
+        revision: row.head_rev_id,
+        path,
+        ancestor_folders: ancestry.ancestors,
+        ancestor_revisions: ancestry.ancestor_revisions,
+        name: row.display_name,
+        parent: row.parent_folder_id.filter(|_| visible > 1),
+        project: ancestry.project,
+        cover_note,
+    })
+}
+
 async fn snapshot(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
@@ -649,7 +1112,7 @@ async fn snapshot(
     require_all_active: bool,
 ) -> Result<(FolderSnapshot, notarium_core::auth::PendingTaint), PortError> {
     let ancestry = folders
-        .load_ancestry_tx(tx, &space.scope.space_id, id, require_all_active)
+        .load_ancestry_tx(tx, &space.space.id, id, require_all_active)
         .await?;
     if !require_all_active && ancestry.folder_lifecycle == Lifecycle::Purged {
         return Err(DomainError::ResourceNotFound.into());
@@ -657,44 +1120,29 @@ async fn snapshot(
     if base.is_some_and(|base| !ancestry.ancestors.contains(base)) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let mut folder_taint = auth.check_folder_read(&space.space, id, &ancestry.ancestors)?;
-    let row = match load_folder_head_row(tx, &space.scope.space_id, id).await {
+    let mut folder_taint = auth.check_folder_read(&space.space, ancestry.project.as_ref())?;
+    let mut row = match load_folder_head_row(tx, &space.scope.space_id, id).await {
         Ok(row) => row,
         Err(err) => {
             folder_taint.discard();
             return Err(err);
         }
     };
-    let cover_note = match row.cover_note_id {
-        Some(note) => match is_note_live_readable_tx(tx, &space.space, auth, &note).await {
-            Ok(Some(cover_taint)) => {
-                folder_taint.merge(cover_taint);
-                Some(note)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                folder_taint.discard();
-                return Err(err);
-            }
-        },
-        _ => None,
-    };
+    let readable = batch_readable_cover_notes_tx(
+        tx,
+        &space.space,
+        auth,
+        folders,
+        row.cover_note_id.as_slice(),
+        &mut folder_taint,
+    )
+    .await?;
+    let cover_note = row
+        .cover_note_id
+        .take()
+        .filter(|note| readable.contains(note));
     Ok((
-        FolderSnapshot {
-            reference: FolderRef {
-                space_id: space.scope.space_id.clone(),
-                folder_id: row.folder_id,
-            },
-            history: space.scope.clone(),
-            revision: row.head_rev_id,
-            path: ancestry.folder_path,
-            ancestor_folders: ancestry.ancestors,
-            ancestor_revisions: ancestry.ancestor_revisions,
-            name: row.display_name,
-            parent: row.parent_folder_id,
-            project: ancestry.project,
-            cover_note,
-        },
+        folder_snapshot(space, auth, row, ancestry, cover_note)?,
         folder_taint,
     ))
 }
@@ -706,6 +1154,9 @@ pub(super) async fn space_schema_snapshot(
 ) -> Result<notarium_core::ports::SpaceSchemaSnapshot, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    if !auth.spaces().contains_key(&scope.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
@@ -725,7 +1176,7 @@ pub(super) async fn space_schema_snapshot(
                     if !require_all_active && facts.folder_lifecycle == Lifecycle::Purged {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    boundary.merge(auth.check_folder_read(&space.space, base, &facts.ancestors)?);
+                    boundary.merge(auth.check_folder_read(&space.space, facts.project.as_ref())?);
                     let loaded = match revision {
                         Some(rev) => {
                             super::common::load_space_schema_revision_tx(tx, &scope.space_id, &rev)
@@ -757,7 +1208,7 @@ pub(super) async fn ensure(
     mut ctx: SpaceContext,
     request: Mutation<EnsureFolderPath>,
 ) -> Result<notarium_core::ports::EnsuredFolder, PortError> {
-    super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
+    super::common::validate_mutation_identity(&ctx, &request.identity)?;
     require_empty_preconditions(&request.preconditions)?;
     let parts = components(&request.input.path)?;
     let budget = ctx.budget.clone();
@@ -772,17 +1223,6 @@ pub(super) async fn ensure(
         .input
         .base
         .unwrap_or_else(|| space.root_folder_id.clone());
-    let confirmed = ctx.confirmed_chat_step().cloned();
-    if let Some(step) = &confirmed {
-        let approved = step.destination().ok_or_else(invalid_destination)?;
-        if approved.anchor.folder_id != base
-            || approved.missing_suffix != request.input.path
-            || parts.is_empty()
-            || step.witness().effect_kind().is_move() != approved.move_source.is_some()
-        {
-            return Err(invalid_destination());
-        }
-    }
     let hash = format!("{}\0{}", base.as_str(), request.input.path);
     let idemp = derive_command_identity_spec(
         &ctx,
@@ -790,82 +1230,82 @@ pub(super) async fn ensure(
         "ensure_folder_path",
         hash.as_bytes(),
     )
-    .with_confirmed_chat_step(&ctx, "ensure_folder_path")
     .with_policy(
         ctx.auth(),
-        ReplayPolicy::Documents(vec![ReplayResource::WriteFolder(Some(base.clone()))]),
+        ReplayPolicy::Documents(vec![ReplayResource::EnsureFolder(base.clone())]),
     );
-    let replay = deadline
+    let base_cl = base.clone();
+    let parts_cl = parts.clone();
+    let auth_cl = ctx.auth().clone();
+    match deadline
         .prepare(&budget, || {
-            super::notes::try_replay_completed_receipt::<StoredCommittedFolderRefV1>(
+            super::notes::preflight_or_replay_tx::<StoredCommittedFolderRefV1, _, _>(
                 store,
-                &space.scope,
+                &ctx,
                 &idemp,
-                Some(&budget),
+                move |tx, live| {
+                    Box::pin(async move {
+                        authorize_existing_folder_ensure_tx(
+                            tx, &live, &auth_cl, &base_cl, &parts_cl,
+                        )
+                        .await
+                    })
+                },
             )
         })
-        .await?;
-    if let Some(replay) = replay {
-        ctx.budget.remaining = deadline.remaining(&budget)?;
-        let folder = verify_ensured_folder(store, &ctx, replay.value).await?;
-        return Ok(notarium_core::ports::EnsuredFolder {
-            folder,
-            created: true,
-        });
-    }
-    ctx.budget.remaining = deadline.remaining(&budget)?;
-    if confirmed.is_none()
-        && let Some(found) = authorize_existing_folder_ensure(store, &ctx, &base, &parts).await?
+        .await?
     {
-        return Ok(notarium_core::ports::EnsuredFolder {
-            folder: found,
-            created: false,
-        });
+        super::notes::PreflightOrReplay::Replayed(replay) => {
+            return Ok(notarium_core::ports::EnsuredFolder {
+                folder: replay.value,
+                created: true,
+            });
+        }
+        super::notes::PreflightOrReplay::Proceed(Some(found)) => {
+            return Ok(notarium_core::ports::EnsuredFolder {
+                folder: found,
+                created: false,
+            });
+        }
+        super::notes::PreflightOrReplay::Proceed(None) => {}
     }
     ctx.budget.remaining = deadline.remaining(&budget)?;
 
-    let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let idemp_conflict = idemp.clone();
     let intent = {
         let scope = space.scope.clone();
         let auth = ctx.auth().clone();
         let base = base.clone();
         let parts = parts.clone();
-        let confirmed = confirmed.clone();
-        let move_source = confirmed
-            .as_ref()
-            .and_then(|step| step.destination()?.move_source.clone());
-        let executed_cl = std::sync::Arc::clone(&executed);
         PreparedWriteIntent {
             scope: space.scope.clone(),
             active_epoch: space.active_epoch,
             idempotency: Some(idemp),
-            source_note_ids: move_source.iter().map(|(note, _)| note.clone()).collect(),
+            source_note_ids: Vec::new(),
             staged_bytes: 0,
             required_semantic_cut: None,
             execute: Box::new(move |tx, item| {
                 Box::pin(async move {
-                    executed_cl.store(true, std::sync::atomic::Ordering::SeqCst);
                     let live = load_space_record(tx, &scope.space_id).await?;
                     live.scope.check(&scope)?;
                     auth.authorize_space_write(&live.space)?;
-                    let (mut folder, existing_count) = if let Some(step) = &confirmed {
-                        confirmed_prefix_tx(tx, &live, &auth, step, &parts).await?
-                    } else {
-                        existing_prefix_tx(tx, &live, &auth, base.clone(), &parts, None).await?
-                    };
+                    let class = auth.folder_mutation_class(&scope.space_id)?;
+                    let mut folders = FolderAncestryCache::default();
+                    let (mut folder, existing_count) = resolve_unconfirmed_suffix_tx(
+                        tx,
+                        &live,
+                        &auth,
+                        &mut folders,
+                        &base,
+                        &parts,
+                        class,
+                        false,
+                        false,
+                    )
+                    .await?;
                     let missing = &parts[existing_count..];
-                    let class = if confirmed.is_some() && move_source.is_none() {
-                        DocClass::UserDoc
-                    } else {
-                        folder_mutation_class(&auth, &scope.space_id)?
-                    };
-                    if let Some(source) = &move_source {
-                        check_move_source_tx(tx, &live, &auth, source).await?;
-                    }
-                    let (facts, ancestry) = FolderAncestryCache::default()
-                        .build_resource_facts_tx(tx, &live.space, &folder, class, None, true)
+                    authorize_folder_write_tx(tx, &live, &auth, &mut folders, &folder, class)
                         .await?;
-                    auth.authorize_direct_write(&facts, &facts)?;
                     if missing.is_empty() {
                         return Err(DomainError::PathConflict {
                             target: PathTarget {
@@ -876,35 +1316,18 @@ pub(super) async fn ensure(
                         }
                         .into());
                     }
-                    if ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH
-                    {
-                        return Err(DomainError::validation(
-                            ValidationReason::InvalidPathComponent,
-                        )
-                        .into());
-                    }
 
                     let (first, last) = item.preview_seq_range(missing.len() as u64)?;
                     let mut events = Vec::with_capacity(missing.len());
                     let now = now_utc_timestamp()?;
                     let run = extract_agent_run_from_auth(&auth);
-                    let confirmation = confirmed.as_deref().map(confirmation_marker);
                     for (slug, folded) in missing {
                         let id = FolderId::from_bytes(ordered_id_16()?);
                         let seq = item.alloc_next_seq()?;
                         events.push(
                             insert_child(
-                                tx,
-                                &live,
-                                &auth,
-                                &folder,
-                                &id,
-                                slug,
-                                folded,
-                                seq,
-                                last,
-                                now,
-                                confirmation,
+                                tx, &live, &auth, &folder, &id, slug, folded, seq, last, now, None,
+                                false,
                             )
                             .await?,
                         );
@@ -950,6 +1373,7 @@ pub(super) async fn ensure(
                         receipt_sanitized_blob: bytes.clone(),
                         receipt_owner_note_ids: vec![],
                         response_bytes: bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -959,116 +1383,245 @@ pub(super) async fn ensure(
         .submit::<StoredCommittedFolderRefV1>(store, &ctx.budget, intent)
         .await
     {
-        Ok(result) => {
-            let reference = result.value;
-            let folder = if !executed.load(std::sync::atomic::Ordering::SeqCst) {
-                ctx.budget.remaining = deadline.remaining(&budget)?;
-                verify_ensured_folder(store, &ctx, reference).await?
-            } else {
-                reference
-            };
-            Ok(notarium_core::ports::EnsuredFolder {
-                folder,
-                created: true,
-            })
-        }
-        Err(PortError::Domain(DomainError::PathConflict { .. })) => {
+        Ok(result) => Ok(notarium_core::ports::EnsuredFolder {
+            folder: result.value,
+            created: true,
+        }),
+        Err(PortError::Domain(DomainError::PathConflict { target }))
+            if target.component.is_empty() =>
+        {
             ctx.budget.remaining = deadline.remaining(&budget)?;
-            let folder = if let Some(step) = confirmed {
-                confirmed_existing(store, &ctx, step.as_ref(), &parts).await?
-            } else {
-                authorize_existing_folder_ensure(store, &ctx, &base, &parts)
-                    .await?
-                    .ok_or(DomainError::ResourceNotFound)?
-            };
-            Ok(notarium_core::ports::EnsuredFolder {
-                folder,
-                created: false,
-            })
+            let base_cl = base.clone();
+            let parts_cl = parts.clone();
+            let auth_cl = ctx.auth().clone();
+            match deadline
+                .prepare(&budget, || {
+                    super::notes::preflight_or_replay_tx::<StoredCommittedFolderRefV1, _, _>(
+                        store,
+                        &ctx,
+                        &idemp_conflict,
+                        move |tx, live| {
+                            Box::pin(async move {
+                                authorize_existing_folder_ensure_tx(
+                                    tx, &live, &auth_cl, &base_cl, &parts_cl,
+                                )
+                                .await
+                            })
+                        },
+                    )
+                })
+                .await?
+            {
+                super::notes::PreflightOrReplay::Replayed(replay) => {
+                    Ok(notarium_core::ports::EnsuredFolder {
+                        folder: replay.value,
+                        created: true,
+                    })
+                }
+                super::notes::PreflightOrReplay::Proceed(Some(folder)) => {
+                    Ok(notarium_core::ports::EnsuredFolder {
+                        folder,
+                        created: false,
+                    })
+                }
+                super::notes::PreflightOrReplay::Proceed(None) => {
+                    Err(DomainError::ResourceNotFound.into())
+                }
+            }
         }
         Err(err) => Err(err),
     }
 }
 
-async fn authorize_existing_folder_ensure(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
+async fn authorize_existing_folder_ensure_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
     base: &FolderId,
     parts: &[(String, String)],
 ) -> Result<Option<FolderRef>, PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let base = base.clone();
-    let parts = parts.to_vec();
-    store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                auth.authorize_space_write(&space.space)?;
-                let (folder, matched) =
-                    existing_prefix_tx(tx, &space, &auth, base, &parts, None).await?;
-                if matched != parts.len() {
-                    return Ok(None);
-                }
-                let class = folder_mutation_class(&auth, &scope.space_id)?;
-                let (facts, _) = FolderAncestryCache::default()
-                    .build_resource_facts_tx(tx, &space.space, &folder, class, None, true)
-                    .await?;
-                auth.authorize_direct_write(&facts, &facts)?;
-                Ok(Some(FolderRef {
-                    space_id: scope.space_id,
-                    folder_id: folder,
-                }))
-            })
-        })
-        .await
+    auth.authorize_space_write(&space.space)?;
+    let class = auth.folder_mutation_class(&space.scope.space_id)?;
+    let mut folders = FolderAncestryCache::default();
+    let (folder, matched) = resolve_unconfirmed_suffix_tx(
+        tx,
+        space,
+        auth,
+        &mut folders,
+        base,
+        parts,
+        class,
+        false,
+        false,
+    )
+    .await?;
+    if matched != parts.len() {
+        return Ok(None);
+    }
+    authorize_folder_write_tx(tx, space, auth, &mut folders, &folder, class).await?;
+    Ok(Some(FolderRef {
+        space_id: space.scope.space_id.clone(),
+        folder_id: folder,
+    }))
 }
 
-async fn verify_ensured_folder(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    reference: FolderRef,
-) -> Result<FolderRef, PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let confirmed = ctx.confirmed_chat_step().cloned();
-    let (reference, pending_taint) = store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                if let Some(step) = &confirmed {
-                    crate::chats::verify_confirmed_chat_step_tx(
-                        tx,
-                        &auth,
-                        &scope,
-                        step,
-                        "ensure_folder_path",
-                        false,
-                    )
-                    .await?;
-                }
-                if reference.space_id != scope.space_id {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let mut folders = FolderAncestryCache::default();
-                let (_, snap_taint) = snapshot(
-                    tx,
-                    &space,
-                    &auth,
-                    &mut folders,
-                    &reference.folder_id,
-                    None,
-                    false,
+fn is_valid_ability_container_child(
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    parent: &FolderId,
+    parent_ancestry: &FolderAncestryFacts,
+    folded: &str,
+) -> bool {
+    if parent == &space.root_folder_id
+        && folded == ABILITIES_FOLDER_SLUG
+        && auth.can_access_space_wide(&space.space.id)
+    {
+        return true;
+    }
+    space.space.kind != SpaceKind::Instance
+        && parent_ancestry.project.as_ref() == Some(parent)
+        && folded == project_abilities_folder_slug(parent == &space.root_folder_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_missing_folder_write_class(
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    parent: &FolderId,
+    parent_ancestry: &FolderAncestryFacts,
+    missing: &[(String, String)],
+    total_parts_len: usize,
+    note_class: DocClass,
+    is_create: bool,
+) -> Result<DocClass, DomainError> {
+    match auth.folder_mutation_class(&space.scope.space_id) {
+        Ok(class) => Ok(class),
+        Err(DomainError::SpaceReadOnly)
+            if is_create
+                && note_class == DocClass::Skill
+                && total_parts_len == 1
+                && missing.len() == 1
+                && is_valid_ability_container_child(
+                    space,
+                    auth,
+                    parent,
+                    parent_ancestry,
+                    &missing[0].1,
                 )
-                .await?;
-                Ok((reference, snap_taint))
-            })
-        })
+                && auth.authorize_ability_mutation().is_ok() =>
+        {
+            Ok(DocClass::Skill)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn preflight_ensure_suffix_base_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    base: &FolderId,
+    parts: &[(String, String)],
+    write_class: DocClass,
+    for_note: bool,
+    is_create: bool,
+) -> Result<FolderAncestryFacts, PortError> {
+    let base_ancestry = folders
+        .load_ancestry_tx(tx, &space.space.id, base, true)
         .await?;
-    pending_taint.commit(ctx.auth());
-    Ok(reference)
+    auth.can_view_folder(&space.space, base_ancestry.project.as_ref())?;
+    let base_facts = if for_note {
+        let mut note_ancestry = base_ancestry.clone();
+        // `EnsureSuffix` always places the note in a strict child of `base`.
+        note_ancestry.is_root_child = false;
+        note_ancestry
+            .for_resource_scope(&space.space, write_class, false, None)
+            .0
+    } else {
+        base_ancestry.for_folder(&space.space, write_class)
+    };
+    auth.authorize_direct_write(&base_facts, &base_facts)?;
+    if base_ancestry.ancestors.len().saturating_sub(1) + parts.len() > MAX_FOLDER_DEPTH {
+        return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+    }
+    if base == &space.root_folder_id
+        && let Some((_, first)) = parts.first()
+    {
+        match FolderName::classify(first) {
+            FolderName::Notarium => {
+                return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+            }
+            FolderName::Abilities if !auth.can_access_space_wide(&space.space.id) => {
+                if for_note {
+                    auth.folder_mutation_class(&space.scope.space_id)?;
+                }
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            FolderName::ProjectAbilities
+                if space.space.kind == SpaceKind::Instance
+                    || base_ancestry.project.as_ref() != Some(&space.root_folder_id) =>
+            {
+                let create_project_abilities =
+                    for_note && is_create && write_class == DocClass::Skill && parts.len() == 1;
+                check_new_child(space, auth, base, first, create_project_abilities)?;
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            _ => {}
+        }
+    }
+    Ok(base_ancestry)
+}
+
+#[derive(Clone, Copy)]
+struct SuffixWritePolicy {
+    for_note: bool,
+    write_class: DocClass,
+    is_create: bool,
+    confirmed_create: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_unconfirmed_suffix_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    base: &FolderId,
+    parts: &[(String, String)],
+    write_class: DocClass,
+    for_note: bool,
+    is_create: bool,
+) -> Result<(FolderId, usize), PortError> {
+    preflight_ensure_suffix_base_tx(
+        tx,
+        space,
+        auth,
+        folders,
+        base,
+        parts,
+        write_class,
+        for_note,
+        is_create,
+    )
+    .await?;
+    existing_prefix_tx(
+        tx,
+        space,
+        auth,
+        folders,
+        base.clone(),
+        parts,
+        None,
+        SuffixWritePolicy {
+            for_note,
+            write_class,
+            is_create,
+            confirmed_create: false,
+        },
+    )
+    .await
 }
 
 fn invalid_destination() -> PortError {
@@ -1083,34 +1636,74 @@ fn confirmation_marker(step: &ConfirmedChatStep) -> ContentDigest {
     ContentDigest::from_bytes(*hash.finalize().as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn existing_prefix_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
-    mut parent: FolderId,
+    folders: &mut FolderAncestryCache,
+    parent: FolderId,
     parts: &[(String, String)],
     confirmation: Option<ContentDigest>,
+    policy: SuffixWritePolicy,
 ) -> Result<(FolderId, usize), PortError> {
-    let mut folders = FolderAncestryCache::default();
     let base_ancestry = folders
-        .load_ancestry_tx(tx, &space.scope.space_id, &parent, true)
+        .load_ancestry_tx(tx, &space.space.id, &parent, true)
         .await?;
-    auth.can_view_folder(&space.space, &parent, &base_ancestry.ancestors)?;
-    for (index, (_, folded)) in parts.iter().enumerate() {
-        let Some((found, step_taint)) =
-            resolve_folder_component_tx(tx, space, auth, &parent, folded, false, &mut folders)
-                .await?
-        else {
-            return Ok((parent, index));
-        };
-        step_taint.discard();
-        if let Some(confirmation) = confirmation {
-            let head = load_folder_head_row(tx, &space.scope.space_id, &found.folder_id).await?;
+    auth.can_view_folder(&space.space, base_ancestry.project.as_ref())?;
+    let mut matched = match walk_visible_prefix_tx(tx, space, auth, &parent, parts, folders).await?
+    {
+        PrefixWalk::Visible(matched) => matched,
+        PrefixWalk::HiddenAfter {
+            matched,
+            parent: parent_ancestry,
+        } => {
+            let nearest = matched.last().unwrap_or(&parent);
+            let remaining = &parts[matched.len()..];
+            if parent_ancestry.write_locked {
+                if policy.for_note {
+                    authorize_missing_note_folders_tx(
+                        tx,
+                        space,
+                        auth,
+                        folders,
+                        nearest,
+                        remaining,
+                        parts.len(),
+                        policy.write_class,
+                        policy.is_create,
+                        policy.confirmed_create,
+                    )
+                    .await?;
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                return Err(DomainError::SpaceReadOnly.into());
+            }
+            if policy.for_note && !policy.confirmed_create {
+                resolve_missing_folder_write_class(
+                    space,
+                    auth,
+                    nearest,
+                    &parent_ancestry,
+                    remaining,
+                    parts.len(),
+                    policy.write_class,
+                    policy.is_create,
+                )?;
+            }
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    };
+    if let Some(confirmation) = confirmation {
+        for folder in &matched {
+            let head = folders
+                .cached_row(&space.scope.space_id, folder)
+                .ok_or(DomainError::ResourceNotFound)?;
             let revision = read_immutable_revision_tx(
                 tx,
                 &space.scope,
                 "folder",
-                found.folder_id.as_str(),
+                folder.as_str(),
                 SpaceSeq::MAX,
             )
             .await?;
@@ -1120,118 +1713,97 @@ async fn existing_prefix_tx(
                         if folder.confirmation == Some(confirmation))
             }) {
                 return Err(DomainError::RevisionConflict {
-                    current: head.head_rev_id,
+                    current: head.head_rev_id.clone(),
                     lineage: None,
                 }
                 .into());
             }
         }
-        parent = found.folder_id;
     }
-    Ok((parent, parts.len()))
+    let count = matched.len();
+    Ok((matched.pop().unwrap_or(parent), count))
+}
+
+async fn verify_confirmed_anchor_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    step: &ConfirmedChatStep,
+    parts: &[(String, String)],
+) -> Result<(FolderId, ContentDigest), PortError> {
+    let approved = step.destination().ok_or_else(invalid_destination)?;
+    let id = &approved.anchor.folder_id;
+    let ancestry = folders
+        .load_ancestry_tx(tx, &space.space.id, id, true)
+        .await?;
+    auth.can_view_folder(&space.space, ancestry.project.as_ref())?;
+    // Create links use the owner's full read authority, but placement remains
+    // limited to the project selected when the draft was prepared.
+    if step.witness().effect_kind().is_create() && ancestry.project != approved.anchor_project {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let visible = auth.visible_ancestor_count(&space.space.id, &ancestry.ancestors)?;
+    let path =
+        auth.visible_folder_path(&space.space.id, &ancestry.ancestors, &ancestry.folder_path)?;
+    let current = ancestry
+        .ancestor_revisions
+        .first()
+        .ok_or(DomainError::ResourceNotFound)?;
+    // An ordinary proposal must not leave the approved root project by
+    // creating a Space-level ability directory as a missing suffix.
+    if id == &space.root_folder_id
+        && ancestry.project.is_some()
+        && parts
+            .first()
+            .is_some_and(|(_, key)| key == ABILITIES_FOLDER_SLUG)
+    {
+        return Err(invalid_destination());
+    }
+    if current != &approved.anchor_revision
+        || ancestry.project != approved.anchor_project
+        || path != approved.anchor_path
+        || ancestry.ancestors[..visible] != approved.anchor_ancestors
+        || ancestry.ancestor_revisions[..visible] != approved.anchor_ancestor_revisions
+    {
+        return Err(DomainError::RevisionConflict {
+            current: current.clone(),
+            lineage: None,
+        }
+        .into());
+    }
+    Ok((id.clone(), confirmation_marker(step)))
 }
 
 async fn confirmed_prefix_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     step: &ConfirmedChatStep,
     parts: &[(String, String)],
 ) -> Result<(FolderId, usize), PortError> {
-    let approved = step.destination().ok_or_else(invalid_destination)?;
-    let id = &approved.anchor.folder_id;
-    let ancestry = FolderAncestryCache::default()
-        .load_ancestry_tx(tx, &space.scope.space_id, id, true)
-        .await?;
-    auth.can_view_folder(&space.space, id, &ancestry.ancestors)?;
-    let anchor = load_folder_head_row(tx, &space.scope.space_id, id).await?;
-    if anchor.head_rev_id != approved.anchor_revision
-        || ancestry.folder_path != approved.anchor_path
-        || ancestry.ancestors != approved.anchor_ancestors
-    {
-        return Err(DomainError::RevisionConflict {
-            current: anchor.head_rev_id,
-            lineage: None,
-        }
-        .into());
+    let (id, marker) = verify_confirmed_anchor_tx(tx, space, auth, folders, step, parts).await?;
+    if parts.is_empty() {
+        return Ok((id, 0));
     }
+    let is_create = step.witness().effect_kind().is_create();
     existing_prefix_tx(
         tx,
         space,
         auth,
-        id.clone(),
+        folders,
+        id,
         parts,
-        Some(confirmation_marker(step)),
+        Some(marker),
+        SuffixWritePolicy {
+            for_note: true,
+            write_class: DocClass::UserDoc,
+            is_create,
+            confirmed_create: is_create,
+        },
     )
     .await
-}
-
-async fn confirmed_existing(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    step: &ConfirmedChatStep,
-    parts: &[(String, String)],
-) -> Result<FolderRef, PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let step = step.clone();
-    let parts = parts.to_vec();
-    store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                auth.authorize_space_write(&space.space)?;
-                crate::chats::verify_confirmed_chat_step_tx(
-                    tx,
-                    &auth,
-                    &scope,
-                    &step,
-                    "ensure_folder_path",
-                    false,
-                )
-                .await?;
-                let (folder_id, matched) =
-                    confirmed_prefix_tx(tx, &space, &auth, &step, &parts).await?;
-                if matched != parts.len() {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let move_source = step.destination().and_then(|d| d.move_source.as_ref());
-                let class = if move_source.is_none() {
-                    DocClass::UserDoc
-                } else {
-                    folder_mutation_class(&auth, &scope.space_id)?
-                };
-                if let Some(source) = move_source {
-                    check_move_source_tx(tx, &space, &auth, source).await?;
-                }
-                let (facts, _) = FolderAncestryCache::default()
-                    .build_resource_facts_tx(tx, &space.space, &folder_id, class, None, true)
-                    .await?;
-                auth.authorize_direct_write(&facts, &facts)?;
-                Ok(FolderRef {
-                    space_id: scope.space_id,
-                    folder_id,
-                })
-            })
-        })
-        .await
-}
-
-pub(super) async fn check_confirmed_note_destination_tx(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceRecord,
-    auth: &EngineAuthContext,
-    step: &ConfirmedChatStep,
-    destination: &FolderId,
-) -> Result<(), PortError> {
-    let approved = step.destination().ok_or_else(invalid_destination)?;
-    let parts = components(&approved.missing_suffix)?;
-    let (folder, matched) = confirmed_prefix_tx(tx, space, auth, step, &parts).await?;
-    if matched != parts.len() || &folder != destination {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1311,84 +1883,236 @@ pub(super) fn validate_confirmed_note_destination(
 pub(super) struct PlannedNoteDestination {
     pub nearest_folder: FolderId,
     pub missing: Vec<(String, String)>,
-    pub confirmation: Option<ContentDigest>,
+    confirmation: Option<ContentDigest>,
+    create_project_abilities: bool,
 }
 
-pub(super) async fn resolve_destination_preflight_tx(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceRecord,
-    auth: &EngineAuthContext,
-    destination: &ResolvedNoteDestination,
-) -> Result<FolderId, PortError> {
-    auth.authorize_space_write(&space.space)?;
-    match destination {
-        ResolvedNoteDestination::Existing(parent) => Ok(parent.clone()),
-        ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
-            let (nearest, _) =
-                existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await?;
-            Ok(nearest)
+impl PlannedNoteDestination {
+    pub(super) fn existing(folder: FolderId) -> Self {
+        Self {
+            nearest_folder: folder,
+            missing: Vec::new(),
+            confirmation: None,
+            create_project_abilities: false,
         }
     }
 }
 
-pub(super) async fn plan_note_destination_tx(
+#[allow(clippy::too_many_arguments)]
+async fn authorize_missing_note_folders_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    nearest_folder: &FolderId,
+    missing: &[(String, String)],
+    total_parts_len: usize,
+    note_class: DocClass,
+    is_create: bool,
+    confirmed_create: bool,
+) -> Result<bool, PortError> {
+    let create_project_abilities = is_create
+        && note_class == DocClass::Skill
+        && nearest_folder == &space.root_folder_id
+        && matches!(missing, [(_, key)] if FolderName::classify(key) == FolderName::ProjectAbilities);
+    if missing.is_empty() {
+        return Ok(create_project_abilities);
+    }
+    check_new_child(
+        space,
+        auth,
+        nearest_folder,
+        &missing[0].1,
+        create_project_abilities,
+    )?;
+    let nearest_ancestry = folders
+        .load_ancestry_tx(tx, &space.space.id, nearest_folder, true)
+        .await?;
+    let folder_class = if confirmed_create {
+        DocClass::UserDoc
+    } else {
+        resolve_missing_folder_write_class(
+            space,
+            auth,
+            nearest_folder,
+            &nearest_ancestry,
+            missing,
+            total_parts_len,
+            note_class,
+            is_create,
+        )?
+    };
+    let facts = nearest_ancestry.for_folder(&space.space, folder_class);
+    auth.authorize_direct_write(&facts, &facts)?;
+    if create_project_abilities && nearest_ancestry.project.as_ref() != Some(&space.root_folder_id)
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    if nearest_ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH {
+        return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+    }
+    Ok(create_project_abilities)
+}
+
+pub(super) enum VerifiedDestinationBase {
+    Unconfirmed,
+    Confirmed {
+        anchor: FolderId,
+        marker: ContentDigest,
+    },
+}
+
+/// Phase A of note-destination planning (zero suffix descent): validates base
+/// folder write authority, depth, reserved root children, and confirmed anchor
+/// invariants once per transaction.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn preflight_destination_base_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     destination: &ResolvedNoteDestination,
     confirmed: Option<&ConfirmedChatStep>,
     note_class: DocClass,
     is_create: bool,
-) -> Result<PlannedNoteDestination, PortError> {
-    let (nearest_folder, missing, confirmation) = match destination {
-        ResolvedNoteDestination::Existing(parent) => {
-            if let Some(step) = confirmed {
-                check_confirmed_note_destination_tx(tx, space, auth, step, parent).await?;
-            }
-            (parent.clone(), Vec::new(), None)
+) -> Result<VerifiedDestinationBase, PortError> {
+    auth.authorize_space_write(&space.space)?;
+    if let Some(step) = confirmed {
+        let approved = step.destination().ok_or_else(invalid_destination)?;
+        let parts = match destination {
+            ResolvedNoteDestination::Existing(_) => components(&approved.missing_suffix)?,
+            ResolvedNoteDestination::EnsureSuffix { parts, .. } => parts.clone(),
+        };
+        let (anchor, marker) =
+            verify_confirmed_anchor_tx(tx, space, auth, folders, step, &parts).await?;
+        if let ResolvedNoteDestination::Existing(parent) = destination
+            && parts.is_empty()
+            && &anchor != parent
+        {
+            return Err(DomainError::ResourceNotFound.into());
         }
-        ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
-            auth.authorize_space_write(&space.space)?;
-            let (folder, existing_count, confirmation) = if let Some(step) = confirmed {
-                let (folder, count) = confirmed_prefix_tx(tx, space, auth, step, parts).await?;
-                (folder, count, Some(confirmation_marker(step)))
-            } else {
-                let (folder, count) =
-                    existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await?;
-                (folder, count, None)
-            };
-            (folder, parts[existing_count..].to_vec(), confirmation)
+        return Ok(VerifiedDestinationBase::Confirmed { anchor, marker });
+    }
+    if let ResolvedNoteDestination::EnsureSuffix { base, parts, .. } = destination {
+        preflight_ensure_suffix_base_tx(
+            tx, space, auth, folders, base, parts, note_class, true, is_create,
+        )
+        .await?;
+    }
+    Ok(VerifiedDestinationBase::Unconfirmed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn plan_note_destination_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    destination: &ResolvedNoteDestination,
+    verified_base: Option<VerifiedDestinationBase>,
+    confirmed: Option<&ConfirmedChatStep>,
+    note_class: DocClass,
+    is_create: bool,
+) -> Result<PlannedNoteDestination, PortError> {
+    let verified = match verified_base {
+        Some(v) => v,
+        None => {
+            preflight_destination_base_tx(
+                tx,
+                space,
+                auth,
+                folders,
+                destination,
+                confirmed,
+                note_class,
+                is_create,
+            )
+            .await?
         }
     };
-    if !missing.is_empty() {
-        let folder_class = if confirmed.is_some() && is_create {
-            DocClass::UserDoc
-        } else if note_class == DocClass::Skill
-            && missing.len() == 1
-            && missing[0].1 == ".abilities"
-        {
-            match folder_mutation_class(auth, &space.scope.space_id) {
-                Ok(class) => class,
-                Err(DomainError::SpaceReadOnly) if auth.authorize_ability_mutation().is_ok() => {
-                    DocClass::Skill
+    let confirmed_create = confirmed.is_some() && is_create;
+    let policy = SuffixWritePolicy {
+        for_note: true,
+        write_class: note_class,
+        is_create,
+        confirmed_create,
+    };
+    let (nearest_folder, missing, total_parts_len, confirmation) = match (destination, verified) {
+        (
+            ResolvedNoteDestination::Existing(parent),
+            VerifiedDestinationBase::Confirmed { anchor, marker },
+        ) => {
+            let step = confirmed.ok_or_else(invalid_destination)?;
+            let approved = step.destination().ok_or_else(invalid_destination)?;
+            let parts = components(&approved.missing_suffix)?;
+            if !parts.is_empty() {
+                let (folder, matched) = existing_prefix_tx(
+                    tx,
+                    space,
+                    auth,
+                    folders,
+                    anchor,
+                    &parts,
+                    Some(marker),
+                    policy,
+                )
+                .await?;
+                if matched != parts.len() || &folder != parent {
+                    return Err(DomainError::ResourceNotFound.into());
                 }
-                Err(err) => return Err(err.into()),
+            } else if &anchor != parent {
+                return Err(DomainError::ResourceNotFound.into());
             }
-        } else {
-            folder_mutation_class(auth, &space.scope.space_id)?
-        };
-        let (facts, ancestry) = FolderAncestryCache::default()
-            .build_resource_facts_tx(tx, &space.space, &nearest_folder, folder_class, None, true)
-            .await?;
-        auth.authorize_direct_write(&facts, &facts)?;
-        if ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH {
-            return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+            (parent.clone(), Vec::new(), 0, None)
         }
-    }
+        (ResolvedNoteDestination::Existing(parent), VerifiedDestinationBase::Unconfirmed) => {
+            (parent.clone(), Vec::new(), 0, None)
+        }
+        (
+            ResolvedNoteDestination::EnsureSuffix { parts, .. },
+            VerifiedDestinationBase::Confirmed { anchor, marker },
+        ) => {
+            let (folder, count) = existing_prefix_tx(
+                tx,
+                space,
+                auth,
+                folders,
+                anchor,
+                parts,
+                Some(marker),
+                policy,
+            )
+            .await?;
+            (folder, parts[count..].to_vec(), parts.len(), Some(marker))
+        }
+        (
+            ResolvedNoteDestination::EnsureSuffix { base, parts, .. },
+            VerifiedDestinationBase::Unconfirmed,
+        ) => {
+            let (folder, count) =
+                existing_prefix_tx(tx, space, auth, folders, base.clone(), parts, None, policy)
+                    .await?;
+            (folder, parts[count..].to_vec(), parts.len(), None)
+        }
+    };
+    let create_project_abilities = authorize_missing_note_folders_tx(
+        tx,
+        space,
+        auth,
+        folders,
+        &nearest_folder,
+        &missing,
+        total_parts_len,
+        note_class,
+        is_create,
+        confirmed_create,
+    )
+    .await?;
     Ok(PlannedNoteDestination {
         nearest_folder,
         missing,
         confirmation,
+        create_project_abilities,
     })
 }
 
@@ -1423,6 +2147,7 @@ pub(super) async fn materialize_missing_folders_tx(
                 visibility_seq,
                 now,
                 planned.confirmation,
+                planned.create_project_abilities,
             )
             .await?,
         );
@@ -1431,26 +2156,30 @@ pub(super) async fn materialize_missing_folders_tx(
     Ok((folder, events))
 }
 
-async fn check_move_source_tx(
-    tx: &mut BackendConn<'_>,
+fn check_new_child(
     space: &SpaceRecord,
     auth: &EngineAuthContext,
-    (note, revision): &(NoteId, RevisionId),
+    parent: &FolderId,
+    folded: &str,
+    create_project_abilities: bool,
 ) -> Result<(), PortError> {
-    let head = load_note_head_row_tx(tx, &space.scope.space_id, note).await?;
-    if head.lifecycle != Lifecycle::Active {
-        return Err(DomainError::ResourceNotFound.into());
+    if parent != &space.root_folder_id {
+        return Ok(());
     }
-    super::notes::authorize_note_placement_tx(tx, space, auth, &head, &head.parent_folder_id)
-        .await?;
-    if &head.head_rev_id != revision {
-        return Err(DomainError::RevisionConflict {
-            current: head.head_rev_id,
-            lineage: None,
+    match FolderName::classify(folded) {
+        FolderName::Abilities if !auth.can_access_space_wide(&space.space.id) => {
+            Err(DomainError::ResourceNotFound.into())
         }
-        .into());
+        FolderName::ProjectAbilities
+            if create_project_abilities && space.space.kind != SpaceKind::Instance =>
+        {
+            auth.authorize_ability_mutation().map_err(Into::into)
+        }
+        FolderName::ProjectAbilities | FolderName::Notarium => {
+            Err(DomainError::validation(ValidationReason::InvalidPathComponent).into())
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1466,6 +2195,7 @@ async fn insert_child(
     visibility: SpaceSeq,
     now: Timestamp,
     confirmation: Option<ContentDigest>,
+    create_project_abilities: bool,
 ) -> Result<BatchEventDraft, PortError> {
     try_insert_child(
         tx,
@@ -1479,6 +2209,7 @@ async fn insert_child(
         visibility,
         now,
         confirmation,
+        create_project_abilities,
     )
     .await?
     .ok_or_else(|| internal_not_committed("insert_ensured_folder", "active sibling exists"))
@@ -1497,7 +2228,22 @@ pub(crate) async fn try_insert_child(
     visibility: SpaceSeq,
     now: Timestamp,
     confirmation: Option<ContentDigest>,
+    create_project_abilities: bool,
 ) -> Result<Option<BatchEventDraft>, PortError> {
+    check_new_child(space, auth, parent, folded, create_project_abilities)?;
+    // The physical leaf becomes the new folder's display name.
+    notarium_syntax::ability::validate_project_display_name(slug)?;
+    super::common::check_folder_portable_note_collision_tx(
+        tx,
+        &space.space,
+        &space.root_folder_id,
+        Some(auth),
+        parent,
+        slug,
+        folded,
+        true,
+    )
+    .await?;
     let revision = new_revision_id()?;
     let (sec, nsec) = encode_timestamp_parts(now);
     let scope = &space.scope;
@@ -1545,6 +2291,8 @@ pub(crate) async fn try_insert_child(
             display_name: slug.to_owned(),
             is_project: false,
             project_slug: None,
+            project_archived: false,
+            root_project_display_name: None,
             description: None,
             cover_note_id: None,
             write_locked: false,
@@ -1577,7 +2325,448 @@ pub(crate) async fn try_insert_child(
         rev_id: revision,
         lifecycle: Lifecycle::Active,
         doc_class: None,
+        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
     }))
+}
+
+const OWN_FOLDER_CUT_CHANGED_SQLITE: &str = "WITH RECURSIVE own(folder_id, depth) AS MATERIALIZED (
+        SELECT CAST($3 AS TEXT), 0
+        UNION ALL
+        SELECT f.folder_id, o.depth + 1
+        FROM own o
+        CROSS JOIN folder_heads f
+          ON f.space_id=$1 AND f.parent_folder_id=o.folder_id
+        WHERE o.depth < 257 AND f.lifecycle_state IN ('active', 'trashed')
+          AND f.is_project=0
+          AND NOT ($4 AND f.parent_folder_id=$3 AND f.slug_fold=$5)
+    ),
+    direct AS MATERIALIZED (
+        SELECT 1 FROM own o
+        CROSS JOIN folder_heads f
+          ON f.space_id=$1 AND f.folder_id=o.folder_id
+        WHERE o.depth >= 257 OR f.updated_seq>$2
+        UNION ALL
+        SELECT 1 FROM own o
+        CROSS JOIN folder_aliases a
+          ON a.space_id=$1 AND a.old_parent_folder_id=o.folder_id
+        CROSS JOIN folder_heads f
+          ON f.space_id=$1 AND f.folder_id=a.target_folder_id
+        WHERE a.created_seq>$2
+          AND NOT ($4 AND a.old_parent_folder_id=$3 AND a.old_slug_fold=$5)
+          AND f.is_project=0
+        LIMIT 1
+    ),
+    gate AS (
+        SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM direct)
+    ),
+    touched(folder_id, mark_seq, alias_seq) AS (
+        SELECT f.folder_id, f.project_marked_seq, CAST(NULL AS BIGINT)
+        FROM gate
+        CROSS JOIN own o
+        CROSS JOIN folder_heads f INDEXED BY idx_folder_heads_parent_updated
+          ON f.space_id=$1 AND f.parent_folder_id=o.folder_id
+        WHERE f.updated_seq>$2 AND f.is_project=1
+          AND f.project_marked_seq>$2 AND f.project_marked_seq>f.created_seq
+        UNION ALL
+        SELECT a.target_folder_id, f.project_marked_seq, a.created_seq
+        FROM gate
+        CROSS JOIN own o
+        CROSS JOIN folder_aliases a
+          ON a.space_id=$1 AND a.old_parent_folder_id=o.folder_id
+        CROSS JOIN folder_heads f
+          ON f.space_id=$1 AND f.folder_id=a.target_folder_id
+        WHERE a.created_seq>$2 AND f.is_project=1
+          AND f.project_marked_seq>$2 AND f.project_marked_seq>f.created_seq
+          AND NOT ($4 AND a.old_parent_folder_id=$3 AND a.old_slug_fold=$5)
+    )
+    SELECT CAST(NULL AS TEXT) AS folder_id,
+           CAST(NULL AS BIGINT) AS mark_seq,
+           CAST(NULL AS BIGINT) AS min_alias_seq
+    FROM direct
+    UNION ALL
+    SELECT t.folder_id, MIN(t.mark_seq) AS mark_seq, MIN(t.alias_seq) AS min_alias_seq
+    FROM touched t
+    GROUP BY t.folder_id";
+
+const OWN_FOLDER_CUT_CHANGED_PG: &str = include_str!("own_folder_cut_changed.postgres.sql");
+
+const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "WITH direct AS MATERIALIZED (
+        SELECT 1 FROM folder_heads f INDEXED BY idx_folder_heads_parent_updated
+        WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+          AND ($4 OR f.slug_fold<>$5)
+          AND f.is_project=0
+        UNION ALL
+        SELECT 1 FROM folder_aliases a CROSS JOIN folder_heads f
+          ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
+        WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+          AND ($4 OR a.old_slug_fold<>$5)
+          AND f.is_project=0
+        LIMIT 1
+    ),
+    gate AS (
+        SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM direct)
+    )
+    SELECT CAST(NULL AS TEXT) AS folder_id,
+           CAST(NULL AS BIGINT) AS mark_seq,
+           CAST(NULL AS BIGINT) AS min_alias_seq
+    FROM direct
+    UNION ALL
+    SELECT u.folder_id, MIN(u.mark_seq) AS mark_seq, MIN(u.alias_seq) AS min_alias_seq
+    FROM (
+        SELECT f.folder_id, f.project_marked_seq AS mark_seq, CAST(NULL AS BIGINT) AS alias_seq
+        FROM gate
+        CROSS JOIN folder_heads f INDEXED BY idx_folder_heads_parent_updated
+        WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+          AND ($4 OR f.slug_fold<>$5)
+          AND f.is_project=1
+          AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
+        UNION ALL
+        SELECT a.target_folder_id, f.project_marked_seq AS mark_seq, a.created_seq AS alias_seq
+        FROM gate
+        CROSS JOIN folder_aliases a
+        CROSS JOIN folder_heads f
+          ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
+        WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+          AND ($4 OR a.old_slug_fold<>$5)
+          AND f.is_project=1
+          AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
+    ) u
+    GROUP BY u.folder_id";
+
+const CHILD_FOLDERS_CUT_PINNED_PG: &str = "WITH direct AS MATERIALIZED (
+        SELECT 1 FROM folder_heads f
+        WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+          AND ($4 OR f.slug_fold<>$5)
+          AND f.is_project=0
+        UNION ALL
+        SELECT 1 FROM folder_aliases a JOIN folder_heads f
+          ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
+        WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+          AND ($4 OR a.old_slug_fold<>$5)
+          AND f.is_project=0
+        LIMIT 1
+    )
+    SELECT CAST(NULL AS TEXT) AS folder_id,
+           CAST(NULL AS BIGINT) AS mark_seq,
+           CAST(NULL AS BIGINT) AS min_alias_seq
+    FROM direct
+    UNION ALL
+    SELECT u.folder_id, MIN(u.mark_seq) AS mark_seq, MIN(u.alias_seq) AS min_alias_seq
+    FROM (
+        SELECT f.folder_id, f.project_marked_seq AS mark_seq, CAST(NULL AS BIGINT) AS alias_seq
+        FROM folder_heads f
+        WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+          AND ($4 OR f.slug_fold<>$5)
+          AND f.is_project=1
+          AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
+        UNION ALL
+        SELECT a.target_folder_id, f.project_marked_seq AS mark_seq, a.created_seq AS alias_seq
+        FROM folder_aliases a JOIN folder_heads f
+          ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
+        WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+          AND ($4 OR a.old_slug_fold<>$5)
+          AND f.is_project=1
+          AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
+    ) u
+    WHERE NOT EXISTS (SELECT 1 FROM direct)
+    GROUP BY u.folder_id";
+
+#[derive(Clone, Copy)]
+enum PinnedCutProbe<'a> {
+    Subtree {
+        root: &'a FolderId,
+        expected_project: Option<&'a FolderId>,
+    },
+    Child {
+        base: &'a FolderId,
+        include_space_abilities: bool,
+    },
+}
+
+impl PinnedCutProbe<'_> {
+    async fn matches_at_seq_tx(
+        self,
+        tx: &mut BackendConn<'_>,
+        scope: &notarium_core::model::HistoryScope,
+        candidate: &FolderId,
+        at_cut: &mut FolderAncestryCache,
+    ) -> Result<bool, PortError> {
+        let Some(row) = at_cut.cached_row(&scope.space_id, candidate) else {
+            return Ok(false);
+        };
+        if row.is_project || row.lifecycle == Lifecycle::Purged {
+            return Ok(false);
+        }
+        match self {
+            Self::Subtree {
+                root,
+                expected_project,
+            } => {
+                match at_cut
+                    .load_ancestry_tx(tx, &scope.space_id, candidate, false)
+                    .await
+                {
+                    Ok(anc) => Ok(anc.project.as_ref() == expected_project
+                        && !anc.space_service
+                        && anc.ancestors.iter().any(|id| id == root)),
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(false),
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == ValidationReason::CursorStale =>
+                    {
+                        Ok(false)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Self::Child {
+                base,
+                include_space_abilities,
+            } => Ok(row.parent_folder_id.as_ref() == Some(base)
+                && (include_space_abilities || row.slug_fold != ABILITIES_FOLDER_SLUG)),
+        }
+    }
+}
+
+async fn check_pinned_cut_rows_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &notarium_core::model::HistoryScope,
+    cut_seq: SpaceSeq,
+    rows: Vec<(Option<String>, Option<i64>, Option<i64>)>,
+    probe: PinnedCutProbe<'_>,
+) -> Result<(), PortError> {
+    let stale = || DomainError::validation(ValidationReason::CursorStale);
+    // Keep the recursive candidate scan single-pass. Each chunk needs at
+    // most 64 revision keys, and only the original cut survives across chunks.
+    let mut caches = BTreeMap::new();
+    for chunk in rows.chunks(32) {
+        let mut keys = BTreeSet::new();
+        for (candidate, mark, alias) in chunk {
+            let candidate = candidate.as_deref().ok_or_else(stale)?;
+            let mark = mark
+                .and_then(|seq| u64::try_from(seq).ok())
+                .and_then(|seq| SpaceSeq::new(seq).ok())
+                .ok_or_else(stale)?;
+            if alias
+                .and_then(|seq| u64::try_from(seq).ok())
+                .is_some_and(|seq| seq < mark.get())
+            {
+                return Err(stale().into());
+            }
+            let id = FolderId::parse(candidate)?;
+            keys.insert((cut_seq, id.clone()));
+            if let Ok(before) = SpaceSeq::new(mark.get().saturating_sub(1))
+                && before > SpaceSeq::ZERO
+            {
+                keys.insert((before, id));
+            }
+        }
+        FolderAncestryCache::preload_at_cuts_tx(
+            tx,
+            scope,
+            &mut caches,
+            keys.clone(),
+            matches!(probe, PinnedCutProbe::Subtree { .. }),
+        )
+        .await?;
+        for (seq, candidate) in keys {
+            let cache = caches.get_mut(&seq).ok_or_else(stale)?;
+            if probe
+                .matches_at_seq_tx(tx, scope, &candidate, cache)
+                .await?
+            {
+                return Err(stale().into());
+            }
+        }
+        caches.retain(|seq, _| *seq == cut_seq);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn own_folder_cut_plan_uses_indexes_before_and_after_analyze() {
+    use sqlx::{Connection, Row};
+
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../schema/sqlite_ddl.sql"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let inc = [1u8; 16];
+    sqlx::query(
+        "INSERT INTO spaces(space_id, history_incarnation, root_folder_id, slug, slug_fold,
+            space_kind, owner_id, lifecycle_state, active_epoch, last_seq, erasure_batch_seq,
+            settings_json, created_at_sec, created_at_nsec)
+         VALUES('s1', ?1, 'root', 's1', 's1', 'shared', 'u1', 'active', 1, 20000, 0, '{}', 1, 0)",
+    )
+    .bind(inc.as_slice())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 2000)
+         INSERT INTO folder_heads(space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
+            display_name, is_project, project_slug, project_slug_fold, project_archived,
+            project_marked_seq, lifecycle_state, head_rev_id, rev_seq, created_seq, updated_seq,
+            updated_at_sec, updated_at_nsec)
+         SELECT 's1', 'root', NULL, 1, 'root', 'root', 'root', 1, 'root', 'root', 0, 1,
+                'active', 'r_root', 1, 0, 1, 1, 0
+         UNION ALL
+         SELECT 's1', 'P', 'root', 0, 'p', 'p', 'p', 1, 'p', 'p', 0, 2,
+                'active', 'r_p', 1, 2, 2, 1, 0
+         UNION ALL
+         SELECT 's1', 'Q', 'root', 0, 'q', 'q', 'q', 1, 'q', 'q', 0, 3,
+                'active', 'r_q', 1, 3, 3, 1, 0
+         UNION ALL
+         SELECT 's1', 'q_' || n, 'Q', 0, 'q_' || n, 'q_' || n, 'q_' || n, 0, NULL, NULL, 0, NULL,
+                'active', 'r_q_' || n, 1, 100 + n, 100 + n, 1, 0
+         FROM seq",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    for analyze in [false, true] {
+        if analyze {
+            sqlx::query("ANALYZE").execute(&mut conn).await.unwrap();
+        }
+        let explain = format!("EXPLAIN QUERY PLAN {OWN_FOLDER_CUT_CHANGED_SQLITE}");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(explain))
+            .bind("s1")
+            .bind(50i64)
+            .bind("P")
+            .bind(false)
+            .bind(ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>(3)).collect();
+        for line in &details {
+            assert!(
+                !line.contains("SCAN f") && !line.contains("SCAN a") && !line.contains("SCAN r"),
+                "analyze={analyze}: unexpected full scan in own cut plan: {details:#?}"
+            );
+        }
+        let explain_child = format!("EXPLAIN QUERY PLAN {CHILD_FOLDERS_CUT_PINNED_SQLITE}");
+        let child_rows = sqlx::query(sqlx::AssertSqlSafe(explain_child))
+            .bind("s1")
+            .bind("Q")
+            .bind(50i64)
+            .bind(false)
+            .bind(ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        let child_details: Vec<String> = child_rows.iter().map(|r| r.get::<String, _>(3)).collect();
+        for line in &child_details {
+            assert!(
+                !line.contains("SCAN f") && !line.contains("SCAN a") && !line.contains("SCAN r"),
+                "analyze={analyze}: unexpected full scan in child cut plan: {child_details:#?}"
+            );
+        }
+    }
+
+    // Functional check: `P` and `Q` were originally created as projects at
+    // seq=2..3 (`project_marked_seq == created_seq`), so querying `root`
+    // (updated_seq=1) after cut=1 must NOT flag them via `mark_project`.
+    // By contrast, an ordinary child `q_1` created at seq=101 and later marked
+    // at seq=1500 (`project_marked_seq > created_seq`) IS flagged after cut=50.
+    let before_mark: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+        sqlx::query_as(OWN_FOLDER_CUT_CHANGED_SQLITE)
+            .bind("s1")
+            .bind(1i64)
+            .bind("root")
+            .bind(false)
+            .bind(ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert!(
+        before_mark.is_empty(),
+        "folder originally created as a project must not trigger mark_project cut check: {before_mark:?}"
+    );
+    sqlx::query(
+        "UPDATE folder_heads
+         SET is_project=1, project_slug='marked', project_slug_fold='marked',
+             project_marked_seq=3000, updated_seq=3000
+         WHERE space_id='s1' AND folder_id='q_1'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let after_mark: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+        sqlx::query_as(CHILD_FOLDERS_CUT_PINNED_SQLITE)
+            .bind("s1")
+            .bind("Q")
+            .bind(2500i64)
+            .bind(false)
+            .bind(ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        after_mark,
+        vec![(Some("q_1".to_owned()), Some(3000), None)],
+        "child folder marked as a project after cut_seq must return mark_seq=3000"
+    );
+
+    // When an ordinary child also changed after cut_seq, the `gate` CTE must
+    // short-circuit `touched`/`u` and return only the direct `(NULL, NULL, NULL)` hit.
+    sqlx::query("UPDATE folder_heads SET updated_seq=3001 WHERE space_id='s1' AND folder_id='q_2'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let direct_hit: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+        sqlx::query_as(CHILD_FOLDERS_CUT_PINNED_SQLITE)
+            .bind("s1")
+            .bind("Q")
+            .bind(2500i64)
+            .bind(false)
+            .bind(ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(direct_hit, vec![(None, None, None)]);
+
+    // All heads predate the cut. Only the overflow sentinel can make the
+    // second walk stale, even when the malformed branch contains a cycle.
+    sqlx::query(
+        "UPDATE folder_heads SET parent_folder_id = 'q_4'
+         WHERE space_id = 's1' AND folder_id = 'q_3'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for cycle in [false, true] {
+        if cycle {
+            sqlx::query(
+                "UPDATE folder_heads SET parent_folder_id = 'q_3'
+                 WHERE space_id = 's1' AND folder_id = 'q_4'",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let rows: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+            sqlx::query_as(OWN_FOLDER_CUT_CHANGED_SQLITE)
+                .bind("s1")
+                .bind(20_000_i64)
+                .bind("q_4")
+                .bind(false)
+                .bind(ABILITIES_FOLDER_SLUG)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            if cycle {
+                vec![(None, None, None)]
+            } else {
+                vec![]
+            }
+        );
+    }
 }
 
 #[tokio::test]

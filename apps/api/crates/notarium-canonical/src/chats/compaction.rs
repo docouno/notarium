@@ -61,6 +61,7 @@ struct PrefixChainRow {
     parent_seq: Option<i64>,
     revision_id: String,
     kind: String,
+    human_origin: i32,
     tool_call_id: Option<String>,
     author_id: String,
     agent_run_id: Option<String>,
@@ -75,6 +76,7 @@ struct PrefixChainRow {
     created_space_seq: i64,
     body_format: i32,
     compacts_through: Option<i64>,
+    has_branch_egress_json: i32,
     egress_anchor_seq: Option<i64>,
 }
 
@@ -427,17 +429,15 @@ async fn load_prefix_rows_by_seq_tx(
             let mut qb = sqlx::QueryBuilder::new(
                 "SELECT e.entry_seq, e.parent_seq, e.revision_id,
                         CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END AS kind,
-                        e.tool_call_id, e.author_id, e.agent_run_id, e.inline_text, e.payload_blake3,
+                        CAST(e.human_origin AS INTEGER) AS human_origin, e.tool_call_id, e.author_id, e.agent_run_id, e.inline_text, e.payload_blake3,
                         e.referenced_notes_json, CAST(e.ext_space_tainted AS INTEGER) AS ext_space_tainted,
                         CAST(e.is_chain_node AS INTEGER) AS is_chain_node,
                         CAST(e.branch_depth AS INTEGER) AS branch_depth,
                         e.anc_16_seq, e.anc_256_seq, e.created_space_seq,
                         CAST(e.body_format AS INTEGER) AS body_format,
                         CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
-                        CASE
-                            WHEN e.branch_egress_json IS NOT NULL THEN e.entry_seq
-                            ELSE e.egress_anchor_seq
-                        END AS egress_anchor_seq
+                        CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_branch_egress_json,
+                        e.egress_anchor_seq
                  FROM chat_entries e
                  WHERE e.space_id = ",
             );
@@ -457,21 +457,19 @@ async fn load_prefix_rows_by_seq_tx(
         BackendConn::Postgres(conn) => {
             const PG_SQL: &str = "SELECT e.entry_seq, e.parent_seq, e.revision_id,
                         CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END AS kind,
-                        e.tool_call_id, e.author_id, e.agent_run_id, e.inline_text, e.payload_blake3,
+                        CAST(e.human_origin AS INTEGER) AS human_origin, e.tool_call_id, e.author_id, e.agent_run_id, e.inline_text, e.payload_blake3,
                         e.referenced_notes_json, CAST(e.ext_space_tainted AS INTEGER) AS ext_space_tainted,
                         CAST(e.is_chain_node AS INTEGER) AS is_chain_node,
                         CAST(e.branch_depth AS INTEGER) AS branch_depth,
                         e.anc_16_seq, e.anc_256_seq, e.created_space_seq,
                         CAST(e.body_format AS INTEGER) AS body_format,
                         CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
-                        CASE
-                            WHEN e.branch_egress_json IS NOT NULL THEN e.entry_seq
-                            ELSE e.egress_anchor_seq
-                        END AS egress_anchor_seq
+                        CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_branch_egress_json,
+                        e.egress_anchor_seq
                  FROM unnest($3::BIGINT[]) AS req(entry_seq)
                  JOIN LATERAL (
                      SELECT entry_seq, parent_seq, revision_id, checkpoint_stale, kind,
-                            tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+                            human_origin, tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
                             referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
                             anc_16_seq, anc_256_seq, created_space_seq, body_format,
                             compacts_through, branch_egress_json, egress_anchor_seq
@@ -517,8 +515,10 @@ fn decode_prefix_row(
     )?;
     let payload = content::PayloadRow {
         entry_seq: row.entry_seq,
+        parent_seq: row.parent_seq,
         revision_id: row.revision_id,
         kind: row.kind,
+        human_origin: row.human_origin,
         author_id: row.author_id,
         agent_run_id: row.agent_run_id,
         tool_call_id: row.tool_call_id,
@@ -528,6 +528,7 @@ fn decode_prefix_row(
         body_format: row.body_format,
         created_space_seq: row.created_space_seq,
         branch_depth: row.branch_depth,
+        has_branch_egress_json: row.has_branch_egress_json,
         egress_anchor_seq: row.egress_anchor_seq,
     };
     Ok((entry, payload))
@@ -1158,6 +1159,13 @@ async fn oldest_prefix(
                             uses_s3,
                         )
                         .await?;
+                        let leaf_egress = super::read::load_leaf_egress_tx(
+                            tx,
+                            &scope.space_id,
+                            &request.thread,
+                            request.leaf,
+                        )
+                        .await?;
                         Ok((
                             space,
                             th,
@@ -1165,6 +1173,7 @@ async fn oldest_prefix(
                                 thread,
                                 entries,
                                 next_ancestor: None,
+                                leaf_egress,
                             },
                             payloads,
                             egress_scopes,

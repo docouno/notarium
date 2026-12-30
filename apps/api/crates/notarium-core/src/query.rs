@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeMap};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FieldObservation<T> {
     Ok(T),
     Bad { diagnostic: Diagnostic },
     Absent,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FieldValue {
     Scalar(ScalarValue),
     List(Vec<ScalarValue>),
@@ -43,25 +45,31 @@ impl ScalarType {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FieldType {
     Scalar(ScalarType),
     List(ScalarType),
     Map,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldSchema {
     pub kind: FieldType,
     pub nullable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Bound<T> {
     pub value: T,
     pub inclusive: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
 pub struct ValueRange<T> {
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub lower: Option<Bound<T>>,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub upper: Option<Bound<T>>,
 }
 impl<T: Ord> ValueRange<T> {
@@ -85,6 +93,7 @@ impl<T: Ord> ValueRange<T> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Predicate {
     Eq {
         key: String,
@@ -120,6 +129,7 @@ pub enum Predicate {
     Not(Box<Predicate>),
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldFilterAstV1 {
     pub version: u8,
     pub predicate: Predicate,
@@ -295,11 +305,13 @@ pub enum Direction {
     Desc,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SortColumn {
     UpdatedAt,
     Field { key: String, schema: FieldSchema },
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SortKey {
     pub column: SortColumn,
     pub direction: Direction,
@@ -380,6 +392,7 @@ impl From<SortSpec> for Vec<SortKey> {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SortCell {
     Value(ScalarValue),
     Null,
@@ -387,6 +400,7 @@ pub enum SortCell {
     Absent,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SortTuple<I = NoteId> {
     pub cells: Vec<SortCell>,
     pub entity_id: I,
@@ -415,6 +429,7 @@ fn normalize_cell<'a>(cell: &'a SortCell, key: &SortKey) -> &'a SortCell {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeysetCursor<I = NoteId> {
     pub version: u8,
     pub scope: HistoryScope,

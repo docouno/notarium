@@ -56,6 +56,11 @@ async fn administration(pg: bool) {
         ProviderConfig::default(),
     )
     .unwrap();
+    // Legacy 12-char and 16-hex CredentialIds are rejected at the type boundary.
+    for legacy_id in ["abcdefghijkl", "0123456789abcdef"] {
+        assert!(CredentialId::parse(legacy_id).is_err());
+        assert!(serde_json::from_value::<CredentialId>(serde_json::json!(legacy_id)).is_err());
+    }
     let first = command(&owner, &owner, 1, bootstrap.account.revision);
     let created = provider
         .create_credential(
@@ -249,22 +254,36 @@ async fn administration(pg: bool) {
             .await
             .is_err()
     );
+    let pref_identity = command(&owner, &owner, 30, revision);
+    let pref_input = SetProviderPreference {
+        scope: ProviderPreferenceScope::Personal,
+        kind: PreferenceModelKind::Completion,
+        resource: resource.id.clone(),
+        model: model.id.clone(),
+    };
     let preferred = provider
         .set_preference(
             ctx.clone(),
             AccountMutation {
-                identity: command(&owner, &owner, 30, revision),
-                input: SetProviderPreference {
-                    scope: ProviderPreferenceScope::Personal,
-                    kind: PreferenceModelKind::Completion,
-                    resource: resource.id.clone(),
-                    model: model.id.clone(),
-                },
+                identity: pref_identity.clone(),
+                input: pref_input.clone(),
             },
         )
         .await
         .unwrap();
     revision = preferred.revision;
+    let replayed_pref = provider
+        .set_preference(
+            ctx.clone(),
+            AccountMutation {
+                identity: pref_identity,
+                input: pref_input,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(replayed_pref.replayed);
+    assert_eq!(replayed_pref.revision, revision);
     assert_eq!(
         provider
             .select_provider(
@@ -282,11 +301,12 @@ async fn administration(pg: bool) {
         resource.id
     );
 
+    let rotated_identity = command(&owner, &owner, 5, revision);
     let rotated = provider
         .update_credential(
             ctx.clone(),
             AccountMutation {
-                identity: command(&owner, &owner, 5, revision),
+                identity: rotated_identity.clone(),
                 input: UpdateProviderCredential {
                     id: created.value.id.clone(),
                     expected: created.value.revision,
@@ -491,19 +511,54 @@ async fn administration(pg: bool) {
             .await,
         0
     );
+    let del_cred_identity = command(&owner, &owner, 12, revision);
+    let del_cred_input = DeleteProviderCredential {
+        credential: created.value.id.clone(),
+        expected: changed_credential_revision(),
+    };
     provider
         .delete_credential(
             ctx.clone(),
             AccountMutation {
-                identity: command(&owner, &owner, 12, revision),
-                input: DeleteProviderCredential {
-                    credential: created.value.id,
-                    expected: changed_credential_revision(),
+                identity: del_cred_identity.clone(),
+                input: del_cred_input.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    // Intact idempotent replays of credential deletion and rotation succeed cleanly.
+    let replayed_delete = provider
+        .delete_credential(
+            ctx.clone(),
+            AccountMutation {
+                identity: del_cred_identity,
+                input: del_cred_input,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(replayed_delete.replayed);
+    let replayed_rotate = provider
+        .update_credential(
+            ctx.clone(),
+            AccountMutation {
+                identity: rotated_identity,
+                input: UpdateProviderCredential {
+                    id: created.value.id.clone(),
+                    expected: created.value.revision,
+                    name: "Primary credential".into(),
+                    injection: created.value.injection.clone(),
+                    secret: Some(SecretString::new("rotated-secret".into())),
+                    limits: created.value.limits,
+                    disabled: false,
                 },
             },
         )
         .await
         .unwrap();
+    assert!(replayed_rotate.replayed);
+    // Legacy non-v1 CredentialId is rejected at the type boundary.
+    assert!(notarium_core::ids::CredentialId::parse("abcdefghijkl").is_err());
     assert!(
         provider
             .list_credentials(ctx.clone(), ControlPageRequest::new(10, None).unwrap())

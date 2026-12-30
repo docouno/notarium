@@ -9,7 +9,9 @@ pub use builder::{FastIndexBuilder, GraphSections};
 pub use delta::L0Delta;
 #[cfg(feature = "test-support")]
 pub use model::L0_IDLE;
-pub use model::{IndexNote, L0_BYTE_LIMIT, L0_EVENT_LIMIT, NoteSortHeader, PostingKey};
+pub use model::{
+    IndexNote, L0_BYTE_LIMIT, L0_EVENT_LIMIT, NotePartition, NoteSortHeader, PostingKey,
+};
 #[cfg(feature = "test-support")]
 pub use predicates::FilterCandidates;
 
@@ -33,7 +35,7 @@ pub use crate::mmap::{
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::mmap::{IndexIdentity, MappedFastIndex};
 
-use delta::{ChangedNote, ClusterOverlay, EdgeOverlay};
+use delta::{ClusterOverlay, EdgeOverlay};
 use model::{
     BsiKind, FIELD_SCALAR, TAG_NAMESPACE, bucket_key, bucket_marker, field_prefix, simple_scalar,
 };
@@ -80,25 +82,21 @@ impl IndexView {
         self.base.folder_count().max(self.l0.folder_count)
     }
 
-    fn l0_note(&self, index: u32) -> Option<&ChangedNote> {
-        for layer in self.l0.iter_layers_newest_first() {
-            if layer.replaced.contains(index) {
-                return layer.notes.get(&index).map(Arc::as_ref);
-            }
-        }
-        None
+    pub fn dense_id(&self, note: &NoteId) -> Option<u32> {
+        self.dense_id_with_delta(note, &self.l0)
     }
 
-    pub fn dense_id(&self, note: &NoteId) -> Option<u32> {
-        for layer in self.l0.iter_layers_newest_first() {
+    /// Resolve a cover after this command has allocated its new dense slots.
+    pub(crate) fn dense_id_with_delta(&self, note: &NoteId, delta: &L0Delta) -> Option<u32> {
+        for layer in delta.iter_layers_newest_first() {
             if let Some(&dense) = layer.note_lookup.get(note) {
                 // Verify this slot wasn't deleted or overwritten by a newer layer.
-                return (self.l0_note(dense).is_some_and(|n| &n.id == note)).then_some(dense);
+                return (delta.note(dense).is_some_and(|n| &n.id == note)).then_some(dense);
             }
         }
         self.base
             .lookup(note)
-            .filter(|index| !self.l0.all_replaced.contains(*index))
+            .filter(|index| !delta.all_replaced.contains(*index))
     }
 
     pub fn dense_id_str(&self, note: &str) -> Option<u32> {
@@ -107,7 +105,7 @@ impl IndexView {
                 if let Some((&dense, _)) =
                     layer.notes.iter().find(|(_, row)| row.id.as_str() == note)
                 {
-                    return (self.l0_note(dense).is_some_and(|n| n.id.as_str() == note))
+                    return (self.l0.note(dense).is_some_and(|n| n.id.as_str() == note))
                         .then_some(dense);
                 }
             }
@@ -121,7 +119,8 @@ impl IndexView {
         let index = note.index(self.generation())?;
         if self.l0.all_replaced.contains(index) {
             return self
-                .l0_note(index)
+                .l0
+                .note(index)
                 .map(|row| row.id.clone())
                 .ok_or(DomainError::ResourceNotFound);
         }
@@ -130,21 +129,21 @@ impl IndexView {
 
     pub fn note_id_str(&self, index: u32) -> Option<&str> {
         if self.l0.all_replaced.contains(index) {
-            return self.l0_note(index).map(|row| row.id.as_str());
+            return self.l0.note(index).map(|row| row.id.as_str());
         }
         self.base.note_id_str(index)
     }
 
     pub fn note_header(&self, index: u32) -> Option<NoteSortHeader> {
         if self.l0.all_replaced.contains(index) {
-            return self.l0_note(index).map(|row| row.header);
+            return self.l0.note(index).map(|row| row.header);
         }
         self.base.note_header(index)
     }
 
     pub(crate) fn updated_at_prefix(&self, index: u32) -> Option<(i64, u16)> {
         if self.l0.all_replaced.contains(index) {
-            return self.l0_note(index).map(|row| row.header.updated_prefix());
+            return self.l0.note(index).map(|row| row.header.updated_prefix());
         }
         self.base.updated_at_prefix(index)
     }
@@ -193,50 +192,71 @@ impl IndexView {
         if self.tags_bucketed() {
             return Ok(None);
         }
+        if limit == 0 || visible.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         // Borrow keys across layers until the final selection is byte-checked.
         const PREFIX: &[u8] = &[TAG_NAMESPACE];
-        let mut tags = std::collections::BTreeSet::<&str>::new();
-        let mut error = None;
-        let mut visit = |key: &'a [u8]| {
-            let Ok(tag) = std::str::from_utf8(&key[1..]) else {
-                error = Some(IndexError::Untrusted("invalid tag posting"));
-                return false;
-            };
-            if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
-                return false;
-            }
-            match self.ordinary_posting_in(key, visible) {
-                Ok(rows) if !rows.is_empty() => {
+        let mut tags = std::collections::BTreeSet::<&'a str>::new();
+        let base_owned;
+        let base_visible = if self.l0.all_replaced.is_empty() {
+            visible
+        } else {
+            base_owned = visible.andnot(&self.l0.all_replaced);
+            &base_owned
+        };
+        if !base_visible.is_empty() {
+            let mut error = None;
+            self.base.visit_posting_views(PREFIX, |key, view| {
+                let Ok(tag) = std::str::from_utf8(&key[1..]) else {
+                    error = Some(IndexError::Untrusted("invalid tag posting"));
+                    return false;
+                };
+                if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
+                    return false;
+                }
+                if view.and_cardinality(base_visible) > 0 {
                     tags.insert(tag);
                     if tags.len() > limit {
                         tags.pop_last();
                     }
                 }
-                Ok(_) => (),
-                Err(e) => {
-                    error = Some(e);
-                    return false;
-                }
+                true
+            })?;
+            if let Some(error) = error {
+                return Err(error);
             }
-            true
-        };
-        self.base.visit_posting_keys(PREFIX, &mut visit);
-        for layer in self.l0.iter_layers_newest_first() {
-            for key in layer
-                .postings
-                .range(PREFIX.to_vec()..)
-                .map(|(key, _)| key)
-                .take_while(|key| key.starts_with(PREFIX))
-            {
-                if !visit(key) {
+        }
+        if !self.l0.all_replaced.is_empty() {
+            let mut remaining_l0 = visible.and(&self.l0.all_replaced);
+            for layer in self.l0.iter_layers_newest_first() {
+                if remaining_l0.is_empty() {
                     break;
                 }
+                for (key, posting) in layer
+                    .postings
+                    .range::<[u8], _>((
+                        std::ops::Bound::Included(PREFIX),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(key, _)| key.starts_with(PREFIX))
+                {
+                    let tag = std::str::from_utf8(&key[1..])
+                        .map_err(|_| IndexError::Untrusted("invalid tag posting"))?;
+                    if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
+                        break;
+                    }
+                    if !tags.contains(tag) && posting.and_cardinality(&remaining_l0) > 0 {
+                        tags.insert(tag);
+                        if tags.len() > limit {
+                            tags.pop_last();
+                        }
+                    }
+                }
+                remaining_l0.andnot_inplace(&layer.replaced);
             }
         }
-        match error {
-            Some(error) => Err(error),
-            None => Ok(Some(tags.into_iter().collect())),
-        }
+        Ok(Some(tags.into_iter().collect()))
     }
 
     pub fn posting(&self, key: &PostingKey) -> Result<Bitmap, IndexError> {
@@ -255,20 +275,26 @@ impl IndexView {
             main.andnot_inplace(&self.l0.deleted);
             return Ok(main);
         }
-        if let PostingKey::FolderSubtree(folder) = key {
+        if self.l0.requires_membership_fold(key) {
             let encoded = key.encode();
             let mut posting = self.base.bitmap(&encoded, false)?;
+            // A cover belongs to a folder binding. Replacing the note's text
+            // or fields never changes that binding.
+            let cover = matches!(key, PostingKey::CoverNotes);
             for layer in self.l0.iter_layers_oldest_first() {
-                if !layer.replaced.is_empty() {
+                if !cover && !layer.replaced.is_empty() {
                     posting.andnot_inplace(&layer.replaced);
                 }
                 if let Some(added) = layer.postings.get(&encoded) {
                     posting.or_inplace(added);
                 }
-                if let Some(overlay) = layer.subtree_overrides.get(folder) {
+                if let Some(overlay) = layer.memberships.get(&encoded) {
                     posting.or_inplace(&overlay.added);
                     posting.andnot_inplace(&overlay.removed);
                 }
+            }
+            if cover {
+                posting.andnot_inplace(&self.l0.deleted);
             }
             return Ok(posting);
         }
@@ -295,10 +321,9 @@ impl IndexView {
         if target.is_empty() {
             return Ok(());
         }
-        if matches!(
-            key,
-            PostingKey::ClusterMembers(_) | PostingKey::FolderSubtree(_)
-        ) || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
+        if self.l0.requires_membership_fold(key)
+            || matches!(key, PostingKey::ClusterMembers(_))
+            || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
         {
             let set = self.posting(key)?;
             target.and_inplace(&set);
@@ -340,10 +365,7 @@ impl IndexView {
                 "cannot subtract bucketed tag posting",
             ));
         }
-        if matches!(
-            key,
-            PostingKey::ClusterMembers(_) | PostingKey::FolderSubtree(_)
-        ) {
+        if self.l0.requires_membership_fold(key) || matches!(key, PostingKey::ClusterMembers(_)) {
             let set = self.posting(key)?;
             target.andnot_inplace(&set);
             return Ok(());
@@ -372,10 +394,9 @@ impl IndexView {
         key: &PostingKey,
         universe: &Bitmap,
     ) -> Result<Bitmap, IndexError> {
-        if matches!(
-            key,
-            PostingKey::ClusterMembers(_) | PostingKey::FolderSubtree(_)
-        ) || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
+        if self.l0.requires_membership_fold(key)
+            || matches!(key, PostingKey::ClusterMembers(_))
+            || (matches!(key, PostingKey::Tag(_)) && self.tags_bucketed())
         {
             return self.posting(key).map(|set| set.and(universe));
         }
@@ -627,28 +648,22 @@ impl Iterator for NeighborIter<'_> {
     }
 }
 
-/// Zero-allocation cluster key unifying 16-byte mmap cluster IDs and borrowed
+/// Zero-allocation 16-byte v1 cluster key unifying mmap cluster IDs and
 /// in-memory `ClusterId` values without heap allocation per node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum ClusterKey<'a> {
-    Bytes([u8; 16]),
-    Borrowed(&'a ClusterId),
-}
+pub(crate) struct ClusterKey([u8; 16]);
 
-impl<'a> ClusterKey<'a> {
-    pub(crate) fn from_borrowed(id: &'a ClusterId) -> Self {
-        if let Some(bytes) = decode_v1_cluster_bytes(id) {
-            Self::Bytes(bytes)
-        } else {
-            Self::Borrowed(id)
-        }
+impl ClusterKey {
+    pub(crate) fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn try_from_id(id: &ClusterId) -> Option<Self> {
+        decode_v1_cluster_bytes(id).map(Self)
     }
 
     pub(crate) fn into_cluster_id(self) -> ClusterId {
-        match self {
-            Self::Bytes(bytes) => ClusterId::from_bytes(bytes),
-            Self::Borrowed(id) => id.clone(),
-        }
+        ClusterId::from_bytes(self.0)
     }
 }
 
@@ -671,19 +686,19 @@ fn decode_v1_cluster_bytes(id: &ClusterId) -> Option<[u8; 16]> {
 }
 
 impl IndexView {
-    pub(crate) fn cluster_key(&self, index: u32) -> Option<ClusterKey<'_>> {
+    pub(crate) fn cluster_key(&self, index: u32) -> Option<ClusterKey> {
         if self.l0.deleted.contains(index) {
             return None;
         }
         if let Some(overridden) = self.l0.cluster_delta.get(&index) {
-            return overridden.as_ref().map(ClusterKey::from_borrowed);
+            return overridden.as_ref().and_then(ClusterKey::try_from_id);
         }
         match &self.l0.cluster_overlay {
             Some(ClusterOverlay::Resident(snapshot, _)) => {
-                snapshot.cluster(index).map(ClusterKey::from_borrowed)
+                snapshot.cluster(index).and_then(ClusterKey::try_from_id)
             }
             Some(ClusterOverlay::Deferred(_)) => None,
-            None => self.base.cluster_bytes(index).map(ClusterKey::Bytes),
+            None => self.base.cluster_bytes(index).map(ClusterKey::from_bytes),
         }
     }
 

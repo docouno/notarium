@@ -78,9 +78,10 @@ impl ControlPort for ControlPlane {
     fn list_projects(
         &self,
         ctx: AccountContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-        Box::pin(self.control.list_projects(ctx, page))
+        Box::pin(self.control.list_projects(ctx, visibility, page))
     }
     fn create_space(
         &self,
@@ -121,6 +122,13 @@ impl ControlPort for ControlPlane {
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
         Box::pin(self.control.get_episode(ctx, episode))
     }
+    fn episode_project_hint(
+        &self,
+        ctx: AccountContext,
+        episode: EpisodeId,
+    ) -> PortFuture<'_, Option<FolderRef>> {
+        Box::pin(self.control.episode_project_hint(ctx, episode))
+    }
     fn get_episode_by_name(
         &self,
         ctx: AccountContext,
@@ -145,6 +153,9 @@ impl ControlPort for ControlPlane {
         page: ControlPageRequest,
     ) -> PortFuture<'_, BootstrapContext> {
         Box::pin(self.control.bootstrap_context(ctx, episode, space, page))
+    }
+    fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, AbilityMuteFilter> {
+        Box::pin(self.control.ability_mute_filter(ctx))
     }
     fn list_ability_mutes(
         &self,

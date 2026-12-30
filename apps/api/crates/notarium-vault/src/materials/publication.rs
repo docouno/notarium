@@ -17,7 +17,7 @@ use notarium_core::{
     ports::SpaceContext,
 };
 use notarium_syntax::{
-    ability::ABILITIES_FOLDER_SLUG,
+    ability::{ABILITIES_FOLDER_SLUG, FolderName, PROJECT_ABILITIES_FOLDER_SLUG},
     unicode::{PortableFilename, lookup_key},
 };
 use serde::{Deserialize, Serialize};
@@ -35,9 +35,10 @@ use crate::{
 
 const RECORD_EXTENSION: &str = "material";
 const SLOT_EXTENSION: &str = "material-slot";
-// Both record shapes hold a fixed number of stamps and short relative
-// paths (at most three portable components), independent of edit count.
-const MAX_RECORD_BYTES: u64 = 32 * 1024;
+// Both record shapes hold a fixed number of stamps and bounded relative
+// paths (up to MAX_RELATIVE_PATH_BYTES across nested project trees),
+// independent of edit count.
+const MAX_RECORD_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MaterialError {
@@ -62,14 +63,16 @@ pub enum ReservedConflictKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReservedConflict {
     pub path: PathBuf,
     pub kind: ReservedConflictKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub preserved_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Target {
     Schema,
     Ability(NoteId, PathBuf),
@@ -96,46 +99,57 @@ impl Target {
 
 fn ability_path(folders: &[String], slug: &str) -> Result<PathBuf, DomainError> {
     let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
-    let mut path = PathBuf::new();
-    let folder = match folders {
-        [folder] => folder,
-        [project, folder] if !project.starts_with('.') => {
-            path.push(PortableFilename::parse(project)?.as_str());
-            folder
-        }
+    let (last, parents) = folders.split_last().ok_or_else(invalid)?;
+    if folders.len() > notarium_core::model::MAX_FOLDER_DEPTH {
+        return Err(invalid());
+    }
+    let canonical_dir = match (parents.is_empty(), FolderName::classify(&lookup_key(last))) {
+        (_, FolderName::Abilities) => ABILITIES_FOLDER_SLUG,
+        (true, FolderName::ProjectAbilities) => PROJECT_ABILITIES_FOLDER_SLUG,
         _ => return Err(invalid()),
     };
-    if lookup_key(folder) != ABILITIES_FOLDER_SLUG {
-        return Err(invalid());
+    let mut path = PathBuf::new();
+    for folder in parents {
+        if folder.starts_with('.') {
+            return Err(invalid());
+        }
+        path.push(PortableFilename::parse(folder)?.as_str());
     }
     let file = PortableFilename::note_slug(slug)?;
     if slug.starts_with('.') || is_internal_name(OsStr::new(file.as_str())) {
         return Err(invalid());
     }
-    path.push(ABILITIES_FOLDER_SLUG);
+    path.push(canonical_dir);
     path.push(file.as_str());
+    if path.as_os_str().len() > notarium_canonical::vault::MAX_RELATIVE_PATH_BYTES {
+        return Err(invalid());
+    }
     Ok(path)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Version {
     Schema(ContentDigest),
     Ability(RevisionId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Published {
     version: Version,
     stamp: FileStamp,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Pending {
     Staging {
         slot: PathBuf,
     },
     Ready {
         slot: PathBuf,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         next: Option<Published>,
     },
     Cleanup {
@@ -146,13 +160,17 @@ enum Pending {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Record {
     scope: HistoryScope,
     generation: ContentDigest,
     root_identity: ContentDigest,
     target: Target,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     current: Option<Published>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pending: Option<Pending>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     conflict: Option<ReservedConflict>,
 }
 
@@ -174,6 +192,24 @@ impl Record {
             .is_some_and(|issue| issue.kind == ReservedConflictKind::ExternalChange)
     }
 
+    fn is_uncertain(&self) -> bool {
+        self.conflict
+            .as_ref()
+            .is_some_and(|issue| issue.kind == ReservedConflictKind::PublicationUncertain)
+    }
+
+    fn flag_external_change(&mut self) -> bool {
+        if self.is_uncertain() {
+            return false;
+        }
+        self.set_conflict(ReservedConflictKind::ExternalChange);
+        true
+    }
+
+    fn flag_publication_uncertain(&mut self) {
+        self.set_conflict(ReservedConflictKind::PublicationUncertain);
+    }
+
     fn can_replace_missing(&self) -> bool {
         self.conflict.as_ref().is_none_or(|issue| {
             matches!(
@@ -183,7 +219,7 @@ impl Record {
         })
     }
 
-    fn flag(&mut self, kind: ReservedConflictKind) {
+    fn set_conflict(&mut self, kind: ReservedConflictKind) {
         self.conflict = Some(ReservedConflict {
             path: self.target.path().to_owned(),
             kind,
@@ -196,6 +232,7 @@ impl Record {
 // parked. Each location has its own durable entry. Resolve absolute
 // locations again under the verified roots before reporting them.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SlotRecord {
     scope: HistoryScope,
     generation: ContentDigest,
@@ -258,6 +295,21 @@ pub struct ReservedMaterials {
 }
 
 impl ReservedMaterials {
+    /// Prepare the generation-specific `vault-materials-<space>/<generation>`
+    /// directory before replacing an active vault binding so bad permissions,
+    /// immutable directories, or symlink tampering fail before `bind_vault`.
+    pub(crate) fn prepare_generation_dir(
+        private_root: &Dir,
+        space_id: &notarium_core::ids::SpaceId,
+        generation: &ContentDigest,
+    ) -> io::Result<crate::filesystem::PreparedGenerationDir> {
+        crate::filesystem::PreparedGenerationDir::prepare(
+            private_root,
+            format!("vault-materials-{space_id}"),
+            generation.to_hex(),
+        )
+    }
+
     /// Use a generation-specific journal and reject mismatched history or roots.
     /// The vault worker holds the private worker lock for the journal lifetime.
     pub fn open(private_root: &Dir, binding: &VaultBinding) -> Result<Self, MaterialError> {
@@ -529,7 +581,7 @@ impl ReservedMaterials {
     ) -> Result<(), MaterialError> {
         // A rename changes the reserved path even if the body and revision
         // stay the same. Withdraw only previously witnessed, unchanged files.
-        let stale: Vec<_> = self
+        let mut stale: Vec<_> = self
             .records
             .range(Target::Ability(note.clone(), PathBuf::new())..)
             .map(|(target, _)| target)
@@ -550,6 +602,106 @@ impl ReservedMaterials {
                 {
                     self.flag_path_error(target, error)?;
                 }
+            }
+            // If an ancestor folder was case-renamed on disk (e.g. `team -> Team`),
+            // the published file already lives at `path` with the exact same file
+            // stamp while the old spelling is gone. Adopt that record before
+            // `observe_record` or `update_record` flags either spelling as a conflict,
+            // and complete an interrupted adoption idempotently if a crash occurred
+            // between saving the new record and clearing the old spelling.
+            let desired_target = Target::Ability(note.clone(), path.clone());
+            let desired_key = watcher_key(&path);
+            let desired_free = self.records.get(&desired_target).is_none_or(|record| {
+                record.current.is_none()
+                    && record.pending.is_none()
+                    && (record.conflict.is_none() || record.external_change())
+            });
+            if desired_free {
+                let mut adopted_from = None;
+                for target in &stale {
+                    let Some(prior) = self.records.get(target) else {
+                        continue;
+                    };
+                    if prior.pending.is_some()
+                        || (prior.conflict.is_some() && !prior.external_change())
+                    {
+                        continue;
+                    }
+                    let Some(published) = prior.current.clone() else {
+                        continue;
+                    };
+                    if watcher_key(target.path()) != desired_key {
+                        continue;
+                    }
+                    let old_absent = match vault.entry_kind_exact(target.path()) {
+                        Ok(None) => true,
+                        Ok(Some(_)) => false,
+                        Err(error) if path_error(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if !old_absent {
+                        continue;
+                    }
+                    let new_matches = match vault.matches_stamp(&path, Some(&published.stamp)) {
+                        Ok(matched) => matched,
+                        Err(error) if path_error(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if new_matches {
+                        let mut adopted = self.record(&desired_target);
+                        adopted.current = Some(published);
+                        adopted.conflict = None;
+                        self.save(adopted)?;
+                        let mut cleared = self.record(target);
+                        cleared.current = None;
+                        cleared.conflict = None;
+                        self.save(cleared)?;
+                        adopted_from = Some(target.clone());
+                        break;
+                    }
+                }
+                if let Some(old_target) = adopted_from {
+                    stale.retain(|target| target != &old_target);
+                }
+            }
+            let desired_adopted = self.records.get(&desired_target).and_then(|record| {
+                (record.pending.is_none()
+                    && (record.conflict.is_none() || record.external_change()))
+                .then(|| record.current.clone())
+                .flatten()
+            });
+            if let Some(existing_published) = desired_adopted {
+                let mut cleared_targets = Vec::new();
+                for target in &stale {
+                    let Some(prior) = self.records.get(target) else {
+                        continue;
+                    };
+                    if prior.pending.is_some()
+                        || (prior.conflict.is_some() && !prior.external_change())
+                        || prior.current.as_ref() != Some(&existing_published)
+                        || watcher_key(target.path()) != desired_key
+                    {
+                        continue;
+                    }
+                    let old_absent = match vault.entry_kind_exact(target.path()) {
+                        Ok(None) => true,
+                        Ok(Some(_)) => false,
+                        Err(error) if path_error(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if old_absent {
+                        let mut cleared = self.record(target);
+                        cleared.current = None;
+                        cleared.conflict = None;
+                        self.save(cleared)?;
+                        cleared_targets.push(target.clone());
+                    }
+                }
+                if !cleared_targets.is_empty() {
+                    stale.retain(|target| !cleared_targets.contains(target));
+                }
+            }
+            for target in &stale {
                 if self
                     .records
                     .get(target)
@@ -799,10 +951,14 @@ impl ReservedMaterials {
         match vault.matches_stamp(target.path(), expected) {
             Ok(true) if record.conflict.is_some() => record.conflict = None,
             Ok(false) if record.conflict.is_none() => {
-                record.flag(ReservedConflictKind::ExternalChange)
+                let _ = record.flag_external_change();
             }
             Ok(_) => return Ok(()),
-            Err(error) if path_error(&error) => record.flag(ReservedConflictKind::ExternalChange),
+            Err(error) if path_error(&error) => {
+                if !record.flag_external_change() {
+                    return Ok(());
+                }
+            }
             Err(error) => return Err(error.into()),
         }
         self.save(record)
@@ -924,7 +1080,11 @@ impl ReservedMaterials {
             return self.save(record);
         }
         let path = target.path().to_owned();
-        let missing = vault.entry_kind(&path)?.is_none();
+        let missing = if desired.is_none() {
+            vault.entry_kind_exact(&path)?.is_none()
+        } else {
+            vault.entry_kind(&path)?.is_none()
+        };
         if missing
             && record.can_replace_missing()
             && let (Some(current), Some((desired, _))) = (&record.current, &desired)
@@ -933,9 +1093,7 @@ impl ReservedMaterials {
             record.current = None;
         }
         let expected = record.current.as_ref().map(|published| &published.stamp);
-        if desired.is_none()
-            && (missing || (expected.is_none() && vault.entry_kind_exact(&path)?.is_none()))
-        {
+        if desired.is_none() && missing {
             if record.current.take().is_some() || record.conflict.is_some() {
                 record.conflict = None;
                 self.save(record)?;
@@ -943,7 +1101,7 @@ impl ReservedMaterials {
             return Ok(());
         }
         if !vault.matches_stamp(&path, expected)? {
-            record.flag(ReservedConflictKind::ExternalChange);
+            record.flag_external_change();
             self.path_error_targets.remove(target);
             return self.save(record);
         }
@@ -978,7 +1136,7 @@ impl ReservedMaterials {
                 Err(error) => {
                     if path_error(&error) && matches!(vault.entry_kind(&slot), Ok(None)) {
                         record.pending = None;
-                        record.flag(ReservedConflictKind::ExternalChange);
+                        let _ = record.flag_external_change();
                         self.save(record)?;
                     }
                     return Err(error.into());
@@ -1214,7 +1372,7 @@ impl ReservedMaterials {
                         // Live withdrawal failed before creating `slot` and left
                         // `path` intact; clear the unused intent before flagging.
                         record.pending = None;
-                        record.flag(ReservedConflictKind::ExternalChange);
+                        let _ = record.flag_external_change();
                         self.save(record.clone())?;
                     } else if let Some(slot_state) = capture_entry_state(vault, slot) {
                         self.ready_path_errors.insert(
@@ -1252,7 +1410,7 @@ impl ReservedMaterials {
                     record.current = None;
                     record.conflict = None;
                 } else {
-                    record.flag(ReservedConflictKind::ExternalChange);
+                    let _ = record.flag_external_change();
                     self.path_error_targets.remove(&record.target);
                 }
             } else if live_not_applied
@@ -1266,7 +1424,7 @@ impl ReservedMaterials {
                     displaced: desired.clone(),
                     disposing: false,
                 });
-                record.flag(ReservedConflictKind::ExternalChange);
+                let _ = record.flag_external_change();
                 self.path_error_targets.remove(&record.target);
             } else {
                 self.archive_uncertain(vault, record, &path, slot, slot_present)?;
@@ -1293,7 +1451,7 @@ impl ReservedMaterials {
             )?;
         }
         let expected = record.current.as_ref().map(|item| &item.stamp);
-        if expected.is_some() && !slot_present && !vault.matches_stamp(path, expected)? {
+        if !slot_present && !vault.matches_stamp(path, expected)? {
             // A missing shared slot does not prove that the displaced
             // object was retired. Keep this evidence after unbinding.
             self.archive_slot(
@@ -1302,7 +1460,7 @@ impl ReservedMaterials {
                 SlotLocation::Shared(None),
             )?;
         }
-        record.flag(ReservedConflictKind::PublicationUncertain);
+        record.flag_publication_uncertain();
         record.pending = None;
         Ok(())
     }
@@ -1440,9 +1598,10 @@ impl ReservedMaterials {
         match error {
             MaterialError::Io(error) if path_error(&error) => {
                 let mut record = self.record(target);
-                record.flag(ReservedConflictKind::ExternalChange);
-                self.save(record)?;
-                self.path_error_targets.insert(target.clone());
+                if record.flag_external_change() {
+                    self.save(record)?;
+                    self.path_error_targets.insert(target.clone());
+                }
                 Ok(())
             }
             error => Err(error),
@@ -1783,7 +1942,7 @@ mod tests {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project,
-                        name: ".hidden".into(),
+                        project_slug: Some(".hidden".into()),
                         display_name: None,
                     },
                 },
@@ -1938,9 +2097,22 @@ mod tests {
         assert!(ability_path(&root, ".notarium-\u{017f}tage-audit").is_err());
         assert!(ability_path(&[".git".into(), ".abilities".into()], "test").is_err());
         assert!(ability_path(&["project".into(), "visible".into()], "test").is_err());
-        assert!(
+        assert_eq!(
+            ability_path(&[".project-abilities".into()], "test").unwrap(),
+            Path::new(".project-abilities/test.md")
+        );
+        assert_eq!(
             ability_path(
                 &["project".into(), "sub".into(), ".abilities".into()],
+                "test"
+            )
+            .unwrap(),
+            Path::new("project/sub/.abilities/test.md")
+        );
+        assert!(ability_path(&["project".into(), ".project-abilities".into()], "test").is_err());
+        assert!(
+            ability_path(
+                &["project".into(), ".hidden".into(), ".abilities".into()],
                 "test"
             )
             .is_err()
@@ -2084,7 +2256,7 @@ mod tests {
         let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
         let target = Target::Ability(NoteId::from_bytes([1; 16]), ".abilities/audit.md".into());
         let mut record = state.record(&target);
-        record.flag(ReservedConflictKind::ExternalChange);
+        let _ = record.flag_external_change();
         state.save(record.clone()).unwrap();
 
         state.state_dir.remove_file(target.name()).unwrap();
@@ -2376,7 +2548,17 @@ mod tests {
         let (_directory, roots, binding) = fixture();
         let vault = roots.vault().unwrap();
         let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
-        let path = ability_path(&["p".repeat(252), ".abilities".into()], "audit").unwrap();
+        let path = ability_path(
+            &[
+                "p".repeat(252),
+                "q".repeat(252),
+                "r".repeat(252),
+                "s".repeat(252),
+                ".abilities".into(),
+            ],
+            "audit",
+        )
+        .unwrap();
         let absolute = vault.path_for_watcher().join(&path);
         let note = NoteId::from_bytes([1; 16]);
         let desired = |version| {
@@ -2387,7 +2569,7 @@ mod tests {
             ))
         };
         state.update_ability(vault, &note, desired(1)).unwrap();
-        for version in 2..=97 {
+        for version in 2..=131 {
             let editor = fs::OpenOptions::new().write(true).open(&absolute).unwrap();
             state
                 .update_ability(vault, &note, desired(version))
@@ -2395,14 +2577,14 @@ mod tests {
             drop(editor);
         }
         let locations = state.conflicts().cloned().collect::<Vec<_>>();
-        assert_eq!(locations.len(), 96);
+        assert_eq!(locations.len(), 130);
         assert!(serde_json::to_vec(&locations).unwrap().len() as u64 > MAX_RECORD_BYTES);
         drop(state);
         let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
         state.recover(vault).unwrap();
         assert_eq!(state.conflicts().cloned().collect::<Vec<_>>(), locations);
-        state.update_ability(vault, &note, desired(98)).unwrap();
-        assert_eq!(fs::read(absolute).unwrap(), [98]);
+        state.update_ability(vault, &note, desired(132)).unwrap();
+        assert_eq!(fs::read(absolute).unwrap(), [132]);
     }
 
     #[cfg(target_os = "linux")]
@@ -2733,6 +2915,61 @@ mod tests {
                 .any(|issue| issue.path == slot
                     && issue.kind == ReservedConflictKind::DisplacedChange),
             "independent slot archive must remain after unbinding"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_uncertain_on_unpublished_ability_missing_slot_retains_capture() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([25; 16]);
+        let target = Target::Ability(note.clone(), ".abilities/first-publish-raced.md".into());
+        let path = target.path().to_owned();
+        let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+        let desired = b"canonical skill".to_vec();
+        vault.prepare_parent(&path, PublishMode::Regular).unwrap();
+        let staged = vault.stage(&path, &slot, &desired).unwrap();
+        // Simulate a displaced manual file at the live path while the staged
+        // shared slot is already absent during crash recovery (`current == None`).
+        fs::remove_file(vault.path_for_watcher().join(&slot)).unwrap();
+        fs::write(vault.path_for_watcher().join(&path), b"manual skill").unwrap();
+
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(Published {
+                version: Version::Ability(RevisionId::from_bytes([26; 16])),
+                stamp: staged,
+            }),
+        });
+        state.save(record).unwrap();
+        state.recover(vault).unwrap();
+        assert!(
+            state.conflicts().any(|issue| issue.path == path
+                && issue.kind == ReservedConflictKind::PublicationUncertain),
+            "raced unpublished Ability must record PublicationUncertain"
+        );
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == slot
+                    && issue.kind == ReservedConflictKind::RetainedCapture),
+            "missing slot on raced unpublished Ability must archive RetainedCapture"
+        );
+
+        state.withdraw_ability(vault, &note).unwrap();
+        assert!(
+            !state.conflicts().any(|issue| issue.path == path),
+            "withdrawing unpublished Ability clears PublicationUncertain"
+        );
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == slot
+                    && issue.kind == ReservedConflictKind::RetainedCapture),
+            "RetainedCapture slot evidence must survive unbinding"
         );
     }
 
@@ -3265,7 +3502,7 @@ mod tests {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project,
-                        name: long_project.clone(),
+                        project_slug: Some(long_project.clone()),
                         display_name: None,
                     },
                 },
@@ -4623,7 +4860,7 @@ mod tests {
             VaultDir::operation_slot(&schema_path, &random_digest().unwrap().to_hex()).unwrap();
         let mut record = state.record(&schema);
         record.pending = Some(Pending::Staging { slot });
-        record.flag(ReservedConflictKind::ExternalChange);
+        let _ = record.flag_external_change();
         state.save(record).unwrap();
         state.path_error_targets.insert(schema.clone());
 
@@ -5026,5 +5263,153 @@ mod tests {
             "upfront disposal revalidation must prevent silent drop after GitBusy abort: {:?}",
             final_state.conflicts().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn interrupted_case_rename_adoption_completes_idempotently_and_preserves_uncertain() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+        let note = NoteId::from_bytes([88; 16]);
+        let revision = RevisionId::from_bytes([89; 16]);
+        let bytes = b"---\nname: helper\n---\nBody\n".to_vec();
+        let old_path = PathBuf::from("team/.abilities/helper.md");
+        let new_path = PathBuf::from("Team/.abilities/helper.md");
+
+        // Publish at new spelling first, then simulate crash between
+        // `save(adopted)` and `save(cleared)` by restoring the duplicate stale
+        // spelling in the journal with the identical `Published` stamp.
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state
+            .update_ability(
+                vault,
+                &note,
+                Some((new_path.clone(), revision.clone(), bytes.clone())),
+            )
+            .unwrap();
+        let published = state
+            .records
+            .get(&Target::Ability(note.clone(), new_path.clone()))
+            .and_then(|rec| rec.current.clone())
+            .expect("published record");
+
+        let mut stale_rec = state.record(&Target::Ability(note.clone(), old_path.clone()));
+        stale_rec.current = Some(published);
+        state.save(stale_rec).unwrap();
+        drop(state);
+
+        let mut reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        reopened
+            .update_ability(
+                vault,
+                &note,
+                Some((new_path.clone(), revision.clone(), bytes.clone())),
+            )
+            .unwrap();
+        assert!(
+            reopened.conflicts().next().is_none(),
+            "interrupted adoption must complete idempotently without conflicts: {:?}",
+            reopened.conflicts().collect::<Vec<_>>()
+        );
+        assert!(
+            reopened
+                .records
+                .get(&Target::Ability(note.clone(), old_path.clone()))
+                .is_none_or(|rec| rec.current.is_none()),
+            "duplicate stale spelling must be cleared on restart"
+        );
+        assert!(root.join(&new_path).is_file());
+
+        // Second check: `PublicationUncertain` on `desired_target` must NOT be
+        // silently overwritten by adoption from a stale case spelling.
+        let note2 = NoteId::from_bytes([90; 16]);
+        let old2 = PathBuf::from("proj/.abilities/guard.md");
+        let new2 = PathBuf::from("Proj/.abilities/guard.md");
+        reopened
+            .update_ability(
+                vault,
+                &note2,
+                Some((old2.clone(), revision.clone(), bytes.clone())),
+            )
+            .unwrap();
+        fs::rename(root.join("proj"), root.join("Proj")).unwrap();
+        let mut desired_uncertain = reopened.record(&Target::Ability(note2.clone(), new2.clone()));
+        desired_uncertain.current = None;
+        desired_uncertain.pending = None;
+        desired_uncertain.flag_publication_uncertain();
+        reopened.save(desired_uncertain).unwrap();
+
+        reopened
+            .update_ability(vault, &note2, Some((new2.clone(), revision, bytes)))
+            .unwrap();
+        let rec2 = reopened
+            .records
+            .get(&Target::Ability(note2.clone(), new2.clone()))
+            .expect("desired record with PublicationUncertain");
+        assert!(
+            rec2.current.is_none(),
+            "adoption must not adopt onto a target holding PublicationUncertain"
+        );
+        assert_eq!(
+            rec2.conflict.as_ref().map(|c| c.kind),
+            Some(ReservedConflictKind::PublicationUncertain),
+            "adoption must never overwrite PublicationUncertain"
+        );
+
+        // Third check: live path errors (`update_ability`, `observe_record` with
+        // `current = Some(...)`, and `withdraw`) must NEVER downgrade
+        // `PublicationUncertain` to `ExternalChange`.
+        #[cfg(unix)]
+        if rustix::process::geteuid().as_raw() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let guard_target = Target::Ability(note2.clone(), new2.clone());
+            // Exercise `observe_record` when `current = Some(...)` and `PublicationUncertain`.
+            let stamp = FileStamp {
+                identity: crate::filesystem::FileIdentity { volume: 1, file: 1 },
+                size: 1,
+                mtime_ns: 1,
+                digest: digest(b"old"),
+            };
+            let mut rec_with_current = reopened.record(&guard_target);
+            rec_with_current.current = Some(Published {
+                version: Version::Ability(RevisionId::from_bytes([88; 16])),
+                stamp,
+            });
+            rec_with_current.pending = None;
+            rec_with_current.flag_publication_uncertain();
+            reopened.save(rec_with_current).unwrap();
+
+            let proj_dir = root.join("Proj");
+            let saved_mode = fs::metadata(&proj_dir).unwrap().permissions().mode();
+            fs::set_permissions(&proj_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(
+                vault.entry_kind(&new2).is_err(),
+                "0o000 directory must deny path traversal for non-root UID"
+            );
+            let observe_res = reopened.observe_record(vault, &guard_target);
+            let update_res = reopened.update_ability(
+                vault,
+                &note2,
+                Some((
+                    new2.clone(),
+                    RevisionId::from_bytes([89; 16]),
+                    b"---\nname: helper\n---\nBody\n".to_vec(),
+                )),
+            );
+            let withdraw_res = reopened.update_ability(vault, &note2, None);
+            fs::set_permissions(&proj_dir, fs::Permissions::from_mode(saved_mode)).unwrap();
+            observe_res.unwrap();
+            update_res.unwrap();
+            withdraw_res.unwrap();
+            let rec2_after = reopened
+                .records
+                .get(&guard_target)
+                .expect("desired record still present");
+            assert_eq!(
+                rec2_after.conflict.as_ref().map(|c| c.kind),
+                Some(ReservedConflictKind::PublicationUncertain),
+                "path_error in observe/update/withdraw must never downgrade PublicationUncertain"
+            );
+        }
     }
 }

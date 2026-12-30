@@ -7,6 +7,7 @@ use notarium_canonical::CreateFolderSpec;
 use notarium_core::{
     auth::ChatAudience,
     classes::DocClass,
+    model::FolderRef,
     ports::provider::{ProviderToolCall, ProviderToolCallId},
 };
 use tokio::net::TcpListener;
@@ -225,7 +226,6 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         "create_note",
         json!({
             "project":project, "path":path, "title":"Additive draft", "body":"Additive content.",
-            "versionToken":"v3:legacy-read-token",
         }),
     )
     .await;
@@ -252,6 +252,15 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     call(fixture, owner, 49, "create_note", json!({
         "project":project, "path":"occupied", "title":"Independent draft", "body":"Creates the prefix.",
     })).await.unwrap();
+    assert_eq!(
+        fixture
+            .registry
+            .preview_proposed_diff(owner.clone(), occupied.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        "revision_conflict",
+    );
     assert_eq!(
         fixture
             .registry
@@ -432,7 +441,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     let batch_args = json!({
         "project": project,
         "notes": [
-            {"title": "Lost ack direct note", "body": "Persisted before ack dropped."},
+            {"path":"loose", "title": "Lost ack direct note", "body": "Persisted before ack dropped."},
             {"fileName": "batch.md\n", "body": "Invalid filename."}
         ],
     });
@@ -449,7 +458,30 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         ),
         "create_notes must surface CommitEffect::Unknown + RetrySameCommand on lost ack: {unknown_direct:?}"
     );
-    let replayed_direct = call(fixture, owner, 71, "create_notes", batch_args)
+    let store = &fixture.canonical;
+    let loose = store
+        .resolve_folder_path(
+            personal.clone(),
+            Some(project_folder.clone()),
+            "loose".into(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .reference;
+    let mark = MarkProject {
+        folder: loose.folder_id.clone(),
+        project_slug: "loose".into(),
+        display_name: None,
+    };
+    store
+        .mark_project(
+            personal.clone(),
+            super::project_tree::change(store, personal, &loose, mark).await,
+        )
+        .await
+        .unwrap();
+    let replayed_direct = call(fixture, owner, 71, "create_notes", batch_args.clone())
         .await
         .expect("replaying create_notes with the same key must recover the committed note");
     let direct_results = &replayed_direct.structured_content["results"];
@@ -462,7 +494,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         .get_note(
             personal.clone(),
             GetNote {
-                note: direct_note_id,
+                note: direct_note_id.clone(),
                 revision: None,
                 causal: CausalBasis::Await(Default::default()),
             },
@@ -476,6 +508,24 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
             .unwrap()
             .contains("Persisted before ack dropped.")
     );
+
+    // The current note can move back while its original receipt still
+    // names a folder outside the command's original project.
+    let mut moved = super::project_tree::mutation(
+        personal,
+        MoveNote {
+            note: direct_note_id,
+            parent: Some(project_folder.clone()),
+            slug: "back-in-project".into(),
+        },
+    );
+    moved.preconditions.revision =
+        Some(RevisionId::parse(direct_item["versionToken"].as_str().unwrap()).unwrap());
+    store.move_note(personal.clone(), moved).await.unwrap();
+    let again = call(fixture, owner, 71, "create_notes", batch_args)
+        .await
+        .unwrap();
+    assert_eq!(again.structured_content["results"], *direct_results);
 
     // Confirmed batch ProposedDiff for create_notes must likewise surface
     // CommitEffect::Unknown + RetrySameCommand on lost commit ack and replay cleanly.
@@ -545,6 +595,49 @@ pub(super) async fn pending_note_action(
     tool: &str,
     arguments: Value,
 ) -> (ConfirmProposedDiff, Value) {
+    pending_note_action_in(
+        fixture,
+        (personal, None),
+        provider,
+        model_id,
+        tag,
+        tool,
+        arguments,
+    )
+    .await
+}
+
+pub(super) async fn pending_note_action_in(
+    fixture: &RuntimeFixture,
+    (personal, project): (&SpaceContext, Option<&FolderRef>),
+    provider: &ProviderResourceId,
+    model_id: &ModelProfileId,
+    tag: u8,
+    tool: &str,
+    arguments: Value,
+) -> (ConfirmProposedDiff, Value) {
+    try_pending_note_action_in(
+        fixture,
+        (personal, project),
+        provider,
+        model_id,
+        tag,
+        tool,
+        arguments,
+    )
+    .await
+    .unwrap()
+}
+
+pub(super) async fn try_pending_note_action_in(
+    fixture: &RuntimeFixture,
+    (personal, project): (&SpaceContext, Option<&FolderRef>),
+    provider: &ProviderResourceId,
+    model_id: &ModelProfileId,
+    tag: u8,
+    tool: &str,
+    arguments: Value,
+) -> Result<(ConfirmProposedDiff, Value), PortError> {
     let owner = &fixture.human;
     let scope = personal.scope();
     let actor = owner.auth().principal();
@@ -567,7 +660,7 @@ pub(super) async fn pending_note_action(
                     thread: thread.clone(),
                     kind: ChatThreadKind::Personal,
                     owner: actor.clone(),
-                    project_folder: None,
+                    project_folder: project.map(|project| project.folder_id.clone()),
                     title: "Note confirmation fixture".into(),
                 },
             },
@@ -639,7 +732,7 @@ pub(super) async fn pending_note_action(
                 target: EgressTarget::InAppProvider {
                     provider: provider.clone(),
                     model: model_id.clone(),
-                    primary_project: None,
+                    primary_project: project.cloned(),
                 },
                 request_key: key.clone(),
             },
@@ -652,8 +745,7 @@ pub(super) async fn pending_note_action(
             tool,
             arguments,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(result.structured_content["outcome"], "approvalRequired");
     let proposal = result.proposal().unwrap();
     let entry = fixture
@@ -681,7 +773,7 @@ pub(super) async fn pending_note_action(
         )
         .await
         .unwrap();
-    (
+    Ok((
         ConfirmProposedDiff {
             source: scope.clone(),
             thread,
@@ -689,5 +781,5 @@ pub(super) async fn pending_note_action(
             proposal: proposal.id(),
         },
         result.structured_content,
-    )
+    ))
 }

@@ -18,6 +18,10 @@ pub mod index;
 mod index;
 #[forbid(unsafe_code)]
 mod links;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[forbid(unsafe_code)]
+pub mod measurement;
 mod mmap;
 #[cfg(feature = "test-support")]
 #[forbid(unsafe_code)]

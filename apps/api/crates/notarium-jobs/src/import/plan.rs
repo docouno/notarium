@@ -72,6 +72,7 @@ pub(crate) async fn bind_paths(
         .await?;
     let mut ordinal = 1;
     let mut refresh_after = MAX_BATCH_NOTES;
+    let mut deferred_hidden: Option<PortError> = None;
     while ordinal <= entries {
         // Keep the authorization interval across shorter reads split by folders.
         if refresh_after == 0 {
@@ -145,6 +146,12 @@ pub(crate) async fn bind_paths(
                         updates.push((placement.path_key.clone(), placement.entry_path.clone(), id))
                     }
                     Ok(None) => {}
+                    Err(err @ PortError::Domain(DomainError::ResourceNotFound)) => {
+                        // Defer hidden-occupant rejections without attaching
+                        // `entry_path` so any visible archive rejection later
+                        // in the plan wins and hidden paths are never leaked.
+                        deferred_hidden.get_or_insert(err);
+                    }
                     Err(err) => return Ok(Err(PreflightError::at(err, &placement.entry_path))),
                 }
             }
@@ -165,6 +172,9 @@ pub(crate) async fn bind_paths(
         }
         ordinal += page.len() as u64;
         tokio::task::yield_now().await;
+    }
+    if let Some(err) = deferred_hidden {
+        return Ok(Err(PreflightError::from(err)));
     }
     scratch
         .run(job.io(), move |_, _| {

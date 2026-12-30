@@ -15,11 +15,11 @@ fn first_message_is_exactly_one_hello_and_preserves_incarnation_bytes() {
     assert_eq!(LineageHello::Fresh.encode(), [100, 2, 1, 0]);
     let incarnation = HistoryIncarnation::from_bytes([0x80; 16]);
     let epoch = LineageEpoch::new(200).unwrap();
-    let base = RevisionId::parse("Abcd0123_Z-z").unwrap();
+    let base = RevisionId::from_bytes([0xab; 16]);
     let expected_payload = [
         &[1, 1][..],
         incarnation.as_bytes(),
-        &[0xc8, 1, 1, 12],
+        &[0xc8, 1, 1, base.as_str().len() as u8],
         base.as_str().as_bytes(),
     ]
     .concat();
@@ -55,7 +55,7 @@ fn first_message_is_exactly_one_hello_and_preserves_incarnation_bytes() {
 #[test]
 fn server_control_frames_use_documented_field_order() {
     let history_incarnation = HistoryIncarnation::from_bytes([0x33; 16]);
-    let current_rev_id = RevisionId::parse("Abcd0123_Z-z").unwrap();
+    let current_rev_id = RevisionId::from_bytes([0xab; 16]);
     let lease_epoch = LeaseEpoch::new(130).unwrap();
     let lineage_epoch = LineageEpoch::new(9).unwrap();
     let ready = LineageReady {
@@ -69,7 +69,7 @@ fn server_control_frames_use_documented_field_order() {
     let expected_ready = [
         &[1][..],
         history_incarnation.as_bytes(),
-        &[9, 12],
+        &[9, current_rev_id.as_str().len() as u8],
         current_rev_id.as_str().as_bytes(),
         &[0x82, 1, 1, 0],
     ]
@@ -88,7 +88,7 @@ fn server_control_frames_use_documented_field_order() {
     let expected_mismatch = [
         &[1][..],
         history_incarnation.as_bytes(),
-        &[12],
+        &[current_rev_id.as_str().len() as u8],
         current_rev_id.as_str().as_bytes(),
         &[9, 0],
     ]

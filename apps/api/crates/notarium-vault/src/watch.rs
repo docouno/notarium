@@ -58,8 +58,55 @@ impl Dirty {
 }
 
 #[derive(Default)]
+struct DirtyTrie {
+    terminal: bool,
+    children: HashMap<std::ffi::OsString, DirtyTrie>,
+}
+
+impl DirtyTrie {
+    fn insert(&mut self, path: &Path) {
+        let mut node = self;
+        let mut inserted = false;
+        for component in path.components() {
+            if node.terminal {
+                return;
+            }
+            node = node
+                .children
+                .entry(component.as_os_str().to_os_string())
+                .or_default();
+            inserted = true;
+        }
+        if inserted {
+            node.terminal = true;
+            node.children.clear();
+        }
+    }
+
+    fn contains_ancestor(&self, path: &Path) -> bool {
+        let mut node = self;
+        for component in path.components() {
+            let Some(next) = node.children.get(component.as_os_str()) else {
+                return false;
+            };
+            if next.terminal {
+                return true;
+            }
+            node = next;
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.terminal = false;
+        self.children.clear();
+    }
+}
+
+#[derive(Default)]
 struct Window {
     dirty: Dirty,
+    dirty_keys: DirtyTrie,
     split: HashMap<usize, SplitRename>,
     untracked: HashSet<PathBuf>,
     completed: HashSet<usize>,
@@ -135,7 +182,9 @@ impl Inbox {
                 } else {
                     window.dirty.removed_files.remove(path);
                 }
-                window.dirty.paths.insert(path.clone());
+                if window.dirty.paths.insert(path.clone()) {
+                    window.dirty_keys.insert(&watcher_key(path));
+                }
             }
             if window.dirty.paths.len() > MAX_PATHS {
                 Self::lose(&mut state, now);
@@ -158,6 +207,7 @@ impl Inbox {
         let window = &mut state.window;
         window.dirty.rescan = true;
         window.dirty.paths.clear();
+        window.dirty_keys.clear();
         window.dirty.removed_files.clear();
         window.dirty.renames.clear();
         window.split.clear();
@@ -179,9 +229,15 @@ impl Inbox {
         if state.loss != loss || state.window.dirty.rescan {
             return false;
         }
+        if state.window.dirty.paths.is_empty() {
+            return true;
+        }
+        if state.window.dirty.paths.contains(Path::new(GIT_LOCK)) {
+            return false;
+        }
         !paths.iter().any(|path| {
-            path.ancestors()
-                .any(|name| !name.as_os_str().is_empty() && state.window.dirty.paths.contains(name))
+            let key = watcher_key(path);
+            state.window.dirty_keys.contains_ancestor(&key)
         })
     }
 
@@ -319,16 +375,16 @@ fn ignored(path: &Path, event: EventKind) -> bool {
             if schema.starts_with(&key) {
                 return false;
             }
-            let mut parts = key.components();
-            if !parts
-                .any(|part| part.as_os_str() == notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
-            {
+            let Some((crate::paths::ReservedKind::AbilityDir, dir_len)) =
+                crate::paths::reserved_kind(&key)
+            else {
                 return true;
-            }
-            let Some(name) = parts.next() else {
+            };
+            let mut rest = key.components().skip(dir_len);
+            let Some(name) = rest.next() else {
                 return false;
             };
-            parts.next().is_some()
+            rest.next().is_some()
                 || !Path::new(name.as_os_str())
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
@@ -759,6 +815,40 @@ mod tests {
     }
 
     #[test]
+    fn ignored_keeps_root_project_and_nested_ability_events() {
+        for watched in [
+            ".abilities",
+            ".abilities/audit.md",
+            ".project-abilities",
+            ".project-abilities/audit.md",
+            ".Project-Abilities/Audit.MD",
+            "team/docs/.abilities",
+            "team/docs/.abilities/audit.md",
+            "Team/Docs/.ABILITIES/Audit.md",
+            ".notarium/fields/schema.yaml",
+        ] {
+            assert!(
+                !ignored(Path::new(watched), EventKind::Any),
+                "expected watcher to keep {watched}"
+            );
+        }
+        for skipped in [
+            ".project-abilities/sub/audit.md",
+            ".project-abilities/readme.txt",
+            "team/.project-abilities/audit.md",
+            "team/docs/.abilities/sub/audit.md",
+            "team/docs/.abilities/readme.txt",
+            "team/.hidden/.abilities/audit.md",
+            ".notarium/other.txt",
+        ] {
+            assert!(
+                ignored(Path::new(skipped), EventKind::Any),
+                "expected watcher to ignore {skipped}"
+            );
+        }
+    }
+
+    #[test]
     fn preserves_rename_pair_without_reading_git_metadata() {
         let inbox = inbox();
         let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)));
@@ -989,6 +1079,40 @@ mod tests {
         let drained = watch.take();
         assert!(drained.paths.contains(Path::new("doc.md")));
         assert!(!watch.has_pending_events());
+    }
+
+    #[test]
+    fn paths_quiet_since_matches_normalized_casing_and_git_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let watch = VaultWatch::open(root.path()).unwrap();
+        let _ = watch.take();
+        let loss = watch.loss();
+        let fenced = vec![
+            PathBuf::from("Team/docs/guide.md"),
+            PathBuf::from("TeAm/docs/guide.md"),
+        ];
+        assert!(watch.paths_quiet_since(loss, &fenced));
+
+        // A third casing (`TEAM`) on a case-sensitive filesystem still shares
+        // the normalized watcher key and must invalidate the fence.
+        watch.inbox.push(Ok(
+            Event::new(EventKind::Any).add_path(root.path().join("TEAM"))
+        ));
+        assert!(
+            !watch.paths_quiet_since(loss, &fenced),
+            "third casing TEAM event must invalidate paths_quiet_since for Team/TeAm paths"
+        );
+        let _ = watch.take();
+        assert!(watch.paths_quiet_since(loss, &fenced));
+
+        // `.git/index.lock` signals an active git operation and must invalidate the fence.
+        watch.inbox.push(Ok(
+            Event::new(EventKind::Any).add_path(root.path().join(GIT_LOCK))
+        ));
+        assert!(
+            !watch.paths_quiet_since(loss, &fenced),
+            ".git/index.lock event must invalidate paths_quiet_since"
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -5,7 +5,7 @@ use crate::layout::{RemoteVectorModel, VectorModel};
 pub use notarium_canonical::changes::search::{
     SearchDocumentTarget, SearchIndexedNote, SearchNotesSeedPage, SearchOverlayNote,
 };
-use notarium_canonical::{CanonicalStore, chats::search::HydratedChatHit};
+use notarium_canonical::{CanonicalStore, chats::search::PreparedSearchChatHits};
 use notarium_core::{
     classes::{ClassifiedDocument, ProviderPolicy},
     ids::{
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvedEmbeddingTarget {
     pub model: ModelProfileId,
     pub dimension: u32,
@@ -52,6 +53,7 @@ impl ResolvedEmbeddingTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EmbeddingBackendTarget {
     /// Token-level output uses masked mean pooling.
     LocalOnnx,
@@ -60,6 +62,7 @@ pub enum EmbeddingBackendTarget {
     Remote {
         provider: ProviderResourceId,
         runtime_epochs: ProviderRuntimeEpochs,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         project: Option<FolderRef>,
     },
 }
@@ -140,15 +143,10 @@ pub trait SearchCarrierReadPort: Send + Sync {
         ctx: SpaceContext,
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
+        max_batch_bytes: u64,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>>;
 
-    fn read_authorized_documents_for_search(
-        &self,
-        ctx: SpaceContext,
-        targets: Vec<SearchDocumentTarget>,
-    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>>;
-
-    /// Bounded variant that stops adding targets to a batch once cumulative
+    /// Bounded carrier fetch that stops adding targets to a batch once cumulative
     /// carrier `byte_size` exceeds `max_batch_bytes` (always fetching at least
     /// the first target). Returns a prefix `1..=targets.len()`.
     fn read_authorized_documents_for_search_bounded(
@@ -156,33 +154,23 @@ pub trait SearchCarrierReadPort: Send + Sync {
         ctx: SpaceContext,
         targets: Vec<SearchDocumentTarget>,
         max_batch_bytes: u64,
-    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
-        let _ = max_batch_bytes;
-        self.read_authorized_documents_for_search(ctx, targets)
-    }
+    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>>;
 
     fn visible_chat_hit_keys<'a>(
         &'a self,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&'a notarium_core::ids::FolderId>,
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>>;
 
     /// Prepare authorized candidate text without marking the caller's branch taint.
-    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<
-        'a,
-        (
-            Vec<HydratedChatHit>,
-            bool,
-            Option<(ChatThreadId, ThreadEntrySeq)>,
-        ),
-    >;
+    ) -> PortFuture<'a, PreparedSearchChatHits>;
 }
 
 impl SearchCarrierReadPort for CanonicalStore {
@@ -223,21 +211,18 @@ impl SearchCarrierReadPort for CanonicalStore {
         ctx: SpaceContext,
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
+        max_batch_bytes: u64,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>> {
         Box::pin(async move {
-            self.read_note_revisions_for_overlay(&authority, ctx, filter_cut, targets)
-                .await
+            self.read_note_revisions_for_overlay(
+                &authority,
+                ctx,
+                filter_cut,
+                targets,
+                max_batch_bytes,
+            )
+            .await
         })
-    }
-
-    fn read_authorized_documents_for_search(
-        &self,
-        ctx: SpaceContext,
-        targets: Vec<SearchDocumentTarget>,
-    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
-        Box::pin(CanonicalStore::read_authorized_documents_for_search(
-            self, ctx, targets,
-        ))
     }
 
     fn read_authorized_documents_for_search_bounded(
@@ -251,7 +236,7 @@ impl SearchCarrierReadPort for CanonicalStore {
                 self,
                 ctx,
                 targets,
-                Some(max_batch_bytes),
+                max_batch_bytes,
             ),
         )
     }
@@ -260,25 +245,20 @@ impl SearchCarrierReadPort for CanonicalStore {
         &'a self,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&'a notarium_core::ids::FolderId>,
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>> {
-        Box::pin(CanonicalStore::visible_chat_hit_keys(self, ctx, candidates))
+        Box::pin(CanonicalStore::visible_chat_hit_keys(
+            self, ctx, candidates, folder,
+        ))
     }
 
-    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<
-        'a,
-        (
-            Vec<HydratedChatHit>,
-            bool,
-            Option<(ChatThreadId, ThreadEntrySeq)>,
-        ),
-    > {
+    ) -> PortFuture<'a, PreparedSearchChatHits> {
         Box::pin(CanonicalStore::prepare_search_chat_hits(
             self, authority, ctx, candidates, limit,
         ))

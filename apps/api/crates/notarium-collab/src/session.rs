@@ -13,7 +13,7 @@ use notarium_core::{
     auth::ResourceFacts,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{LeaseEpoch, LineageEpoch, NoteId},
+    ids::{LeaseEpoch, LineageEpoch, NoteId, RevisionId},
     model::HistoryScope,
     ports::{CallBudget, Cancellation, RevocationLease, SpaceContext},
 };
@@ -256,6 +256,7 @@ impl CollabPeerReceiver {
             lease,
             lineage,
             owner,
+            ready: None,
         } = authority
         {
             if scope != self.context.scope() {
@@ -294,34 +295,48 @@ impl CollabPeerReceiver {
             if let Some(stall) = stall_auth {
                 stall.notified().await;
             }
-            let (facts, role) = match authority {
+            // A handshake can wait in the queue while its advertised head
+            // becomes historical. Check that ID under the original project
+            // as well as today's grant before releasing it.
+            let (role, head) = match authority {
                 OutboundAuthority::Active {
                     scope,
                     role,
                     lease,
                     lineage,
                     owner,
-                } if scope == context.scope() => (
-                    store
+                    ready,
+                } if scope == context.scope() => {
+                    let facts = store
                         .read_active_room_facts(Some(&budget), scope, note, *lease, *lineage, owner)
                         .await
-                        .map(|facts| facts.resource),
-                    *role,
-                ),
-                OutboundAuthority::Admission { scope, role } if scope == context.scope() => (
-                    store
-                        .read_room_resource_facts(Some(&budget), scope, note)
-                        .await,
-                    *role,
-                ),
+                        .map_err(|error| close_for_auth_error(&error))?;
+                    if !is_authorized(context, *role, &facts.resource) {
+                        return Err(SessionClose::POLICY);
+                    }
+                    let Some(head) = ready.as_ref().filter(|id| **id != facts.head_rev_id) else {
+                        return Ok(());
+                    };
+                    (*role, head)
+                }
+                OutboundAuthority::Admission { scope, role, head } if scope == context.scope() => {
+                    (*role, head)
+                }
                 _ => return Err(SessionClose::POLICY),
             };
-            let facts = facts.map_err(|error| close_for_auth_error(&error))?;
-            if is_authorized(context, role, &facts) {
-                Ok(())
-            } else {
-                Err(SessionClose::POLICY)
+            let mut read = context.with_staged_taint();
+            read.budget = budget.clone();
+            let admission = store
+                .read_note_collab_admission_meta(&read, note, Some(head))
+                .await
+                .map_err(|error| close_for_auth_error(&error))?;
+            if !context.auth().is_external_principal()
+                || admission.verified_base_rev_id.as_ref() != Some(head)
+                || role == PeerRole::Editor && !admission.can_write
+            {
+                return Err(SessionClose::POLICY);
             }
+            Ok(())
         };
         let res = timeout(budget.remaining, check)
             .await
@@ -377,9 +392,11 @@ pub(crate) enum OutboundAuthority {
         lease: LeaseEpoch,
         lineage: LineageEpoch,
         owner: Arc<str>,
+        ready: Option<RevisionId>,
     },
     Admission {
         scope: HistoryScope,
+        head: RevisionId,
         role: PeerRole,
     },
 }
@@ -636,14 +653,22 @@ impl PeerGuard {
 
     fn open(&self) -> Result<MutexGuard<'_, PeerState>, SessionClosed> {
         let state = self.state();
-        let PeerState::Open(lease) = &*state else {
-            return Err(SessionClosed);
-        };
-        if self.credentials_valid(lease.as_ref()) {
-            return Ok(state);
+        match &*state {
+            PeerState::Open(lease) => {
+                if self.credentials_valid(lease.as_ref()) {
+                    return Ok(state);
+                }
+                self.close_locked(state, SessionClose::POLICY);
+                Err(SessionClosed)
+            }
+            PeerState::Ending { lease, .. } => {
+                if !self.credentials_valid(lease.as_ref()) {
+                    self.close_locked(state, SessionClose::POLICY);
+                }
+                Err(SessionClosed)
+            }
+            PeerState::Closed(_) => Err(SessionClosed),
         }
-        self.close_locked(state, SessionClose::POLICY);
-        Err(SessionClosed)
     }
 
     pub(crate) fn stopped(&self) -> &Cancellation {
@@ -665,26 +690,85 @@ impl PeerGuard {
     }
 
     pub(crate) fn policy_closed(&self) -> bool {
-        matches!(&*self.state(), PeerState::Closed(close) | PeerState::Ending { close, .. }
-            if close.code == SessionClose::POLICY.code)
+        self.policy_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn resolve_close(&self, lease: &dyn RevocationLease, requested: SessionClose) -> SessionClose {
+        if self.credentials_valid(lease) {
+            requested
+        } else {
+            SessionClose::POLICY
+        }
     }
 
     pub(crate) fn close(&self, close: SessionClose) {
-        let state = self.state();
-        if let PeerState::Closed(_) = &*state {
-            return;
+        let mut state = self.state();
+        match &*state {
+            PeerState::Closed(existing) => {
+                if close.code == SessionClose::POLICY.code
+                    && existing.code != SessionClose::POLICY.code
+                {
+                    self.policy_closed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    *state = PeerState::Closed(SessionClose::POLICY);
+                }
+            }
+            PeerState::Open(lease) => {
+                let effective = self.resolve_close(lease.as_ref(), close);
+                self.close_locked(state, effective);
+            }
+            PeerState::Ending {
+                lease,
+                close: existing,
+                ..
+            } => {
+                let effective = if existing.code == SessionClose::POLICY.code {
+                    SessionClose::POLICY
+                } else {
+                    self.resolve_close(lease.as_ref(), close)
+                };
+                self.close_locked(state, effective);
+            }
         }
-        self.close_locked(state, close);
     }
 
     fn finish(&self, final_frame: Option<Outgoing>, close: SessionClose) {
         let mut state = self.state();
-        let PeerState::Open(lease) = &*state else {
-            return;
-        };
-        if !self.credentials_valid(lease.as_ref()) {
-            self.close_locked(state, SessionClose::POLICY);
-            return;
+        match &*state {
+            PeerState::Closed(existing) => {
+                if close.code == SessionClose::POLICY.code
+                    && existing.code != SessionClose::POLICY.code
+                {
+                    self.policy_closed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    *state = PeerState::Closed(SessionClose::POLICY);
+                }
+                return;
+            }
+            PeerState::Ending {
+                lease,
+                close: existing,
+                ..
+            } => {
+                if !self.credentials_valid(lease.as_ref())
+                    || (close.code == SessionClose::POLICY.code
+                        && existing.code != SessionClose::POLICY.code)
+                {
+                    self.close_locked(state, SessionClose::POLICY);
+                }
+                return;
+            }
+            PeerState::Open(lease) => {
+                if !self.credentials_valid(lease.as_ref()) {
+                    self.close_locked(state, SessionClose::POLICY);
+                    return;
+                }
+            }
+        }
+        if close.code == SessionClose::POLICY.code {
+            self.policy_closed
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         if let PeerState::Open(lease) = std::mem::replace(&mut *state, PeerState::Closed(close)) {
             *state = PeerState::Ending {
@@ -699,9 +783,18 @@ impl PeerGuard {
     }
 
     fn ending(&self) -> Option<Ending> {
-        match &*self.state() {
+        let state = self.state();
+        match &*state {
             PeerState::Open(_) => None,
-            PeerState::Ending { final_frame, .. } => Some(Ending::Drain(final_frame.clone())),
+            PeerState::Ending {
+                lease, final_frame, ..
+            } => {
+                if !self.credentials_valid(lease.as_ref()) {
+                    self.close_locked(state, SessionClose::POLICY);
+                    return Some(Ending::Closed(SessionClose::POLICY));
+                }
+                Some(Ending::Drain(final_frame.clone()))
+            }
             PeerState::Closed(close) => Some(Ending::Closed(*close)),
         }
     }
@@ -718,7 +811,12 @@ impl PeerGuard {
         };
         match result {
             Err(status) => {
-                self.close_locked(state, status);
+                let effective = if close.code == SessionClose::POLICY.code {
+                    SessionClose::POLICY
+                } else {
+                    status
+                };
+                self.close_locked(state, effective);
                 false
             }
             Ok(()) => {
@@ -835,6 +933,7 @@ mod tests {
         Outgoing::new(
             vec![102],
             OutboundAuthority::Admission {
+                head: RevisionId::from_bytes([0; 16]),
                 scope: HistoryScope {
                     space_id: SpaceId::from_bytes([0; 16]),
                     incarnation: HistoryIncarnation::from_bytes([0; 16]),
@@ -1088,6 +1187,7 @@ mod tests {
             .send(
                 vec![1, 2, 3],
                 OutboundAuthority::Admission {
+                    head: RevisionId::from_bytes([0; 16]),
                     scope: scope.clone(),
                     role: PeerRole::Editor,
                 },
@@ -1108,6 +1208,7 @@ mod tests {
             .send(
                 vec![4, 5, 6],
                 OutboundAuthority::Admission {
+                    head: RevisionId::from_bytes([0; 16]),
                     scope,
                     role: PeerRole::Editor,
                 },
@@ -1147,6 +1248,7 @@ mod tests {
             .send(
                 vec![7, 8, 9],
                 OutboundAuthority::Admission {
+                    head: RevisionId::from_bytes([0; 16]),
                     scope,
                     role: PeerRole::Editor,
                 },
@@ -1159,5 +1261,122 @@ mod tests {
         drop(outbound);
         drop(rx);
         runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_and_revocation_latch_policy_closed() {
+        // Case 1: SLOW_CONSUMER arrives first, then POLICY re-close upgrades and latches.
+        let (guard, _, _) = registration(None);
+        guard.close(SessionClose::SLOW_CONSUMER);
+        assert!(!guard.policy_closed());
+        assert!(matches!(
+            guard.ending(),
+            Some(Ending::Closed(SessionClose::SLOW_CONSUMER))
+        ));
+        guard.close(SessionClose::POLICY);
+        assert!(guard.policy_closed());
+        assert!(matches!(
+            guard.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 2: cancellation already fired before SLOW_CONSUMER close arrives -> resolves to POLICY.
+        let (guard2, cancel2, _) = registration(None);
+        cancel2.cancel();
+        guard2.close(SessionClose::SLOW_CONSUMER);
+        assert!(guard2.policy_closed());
+        assert!(matches!(
+            guard2.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 3: finish with POLICY latches policy_closed immediately even while draining.
+        let (guard3, _, _) = registration(None);
+        guard3.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard3.policy_closed());
+        assert!(matches!(guard3.ending(), Some(Ending::Drain(Some(_)))));
+
+        // Case 4: finish with POLICY on revoked credentials immediately closes with POLICY
+        // instead of draining a final frame.
+        let (guard4, cancel4, _) = registration(None);
+        cancel4.cancel();
+        guard4.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard4.policy_closed());
+        assert!(matches!(
+            guard4.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 5: SLOW_CONSUMER close followed by finish(..., POLICY) upgrades and latches POLICY.
+        let (guard5, _, _) = registration(None);
+        guard5.close(SessionClose::SLOW_CONSUMER);
+        assert!(!guard5.policy_closed());
+        guard5.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard5.policy_closed());
+        assert!(matches!(
+            guard5.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 6: Ending(non-POLICY) followed by finish(..., POLICY) or revoked credentials
+        // immediately closes with POLICY and latches policy_closed.
+        let (guard6, _, _) = registration(None);
+        guard6.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        assert!(!guard6.policy_closed());
+        guard6.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard6.policy_closed());
+        assert!(matches!(
+            guard6.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        let (guard7, cancel7, _) = registration(None);
+        guard7.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        cancel7.cancel();
+        guard7.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        assert!(guard7.policy_closed());
+        assert!(matches!(
+            guard7.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 8: Ending(GOING_AWAY) with revoked credentials escalates to POLICY on check()/ending().
+        let (guard8, cancel8, _) = registration(None);
+        guard8.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        cancel8.cancel();
+        assert!(guard8.check().is_err());
+        assert!(guard8.policy_closed());
+        assert!(matches!(
+            guard8.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        let (guard9, cancel9, _) = registration(None);
+        guard9.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        cancel9.cancel();
+        assert!(matches!(
+            guard9.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+        assert!(guard9.policy_closed());
+
+        // Case 9: Ending(POLICY) never downgrades to non-POLICY on close or finish_delivery.
+        let (guard10, _, _) = registration(None);
+        guard10.finish(Some(terminal_frame()), SessionClose::POLICY);
+        guard10.close(SessionClose::GOING_AWAY);
+        assert!(guard10.policy_closed());
+        assert!(matches!(
+            guard10.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+        let (guard11, _, _) = registration(None);
+        guard11.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(matches!(guard11.ending(), Some(Ending::Drain(_))));
+        guard11.finish_delivery(Err(SessionClose::UNAVAILABLE), false);
+        assert!(guard11.policy_closed());
+        assert!(matches!(
+            guard11.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
     }
 }

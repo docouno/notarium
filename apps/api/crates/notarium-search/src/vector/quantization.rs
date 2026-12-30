@@ -1,6 +1,7 @@
 use super::{MAX_DIMENSION, MIN_DIMENSION, VectorError};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuantizedVector {
     scale: f32,
     values: Vec<i8>,

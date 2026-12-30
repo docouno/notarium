@@ -219,9 +219,13 @@ with at most 200 rows and 8 MiB of encoded target rows.
 
 ## Space coordination and revocation
 
-A new shared Space requires a minted v1 Space ID. The catalog uses the ID as
-its slug and compares slugs without case distinctions. Control validates the
-ID before staging a new operation. Import and replay preserve legacy IDs.
+All Control entities, commands, replays, and imports require strict native v1
+IDs (`<prefix><32hex>`). Offline v0-to-v1 remapping belongs to
+`notarium-migrate`. A new shared Space uses its minted v1 Space ID as its slug
+and compares slugs without case distinctions. Plain human chat inputs
+(`CanonicalEffect::ChatInput`) revalidate and subscribe to revocations for the
+target Space only; cross-Space chat appends referencing foreign notes use
+`CanonicalEffect::ChatInputWithSpaces` scoped to the referenced Spaces.
 
 Account/personal-Space and shared-Space creation first commit a pending operation
 and membership, then call the idempotent canonical catalog outside SQL, and finally
@@ -572,11 +576,11 @@ also requires a currently approved Space or project attachment. For any
 `(resource, space)` pair, non-revoked Space-wide (`space`) and project
 (`project`) attachments are mutually exclusive — switching between Space-wide
 and project-scoped consent requires revoking the active attachment first, while
-personal attachments coexist with either mode. Project-only approval checks each
-source's current canonical ancestry; a selected project is not evidence that
-unrelated content belongs to it, and project-confined providers do not read
-Space-root `.abilities/` outside the consented project. In-app provider
-narrowing represents each accessible Space with one flat `SpaceGrant`: the
+personal attachments coexist with either mode. Project-only approval requires
+each source's current nearest project to match the approved folder exactly.
+This excludes nested projects and Space services such as the Space root's
+`.abilities/` even when the approved project is the root. In-app provider
+narrowing represents each accessible Space with one flat `SpaceGrant`. The
 primary Space is either Space-wide or pinned to one project, and secondary
 Shared Spaces are admitted only under Space-wide provider consent. Shared
 disclosure excludes profiles, and encrypted notes never leave through a
@@ -593,8 +597,8 @@ admission also checks `provider_call_log` (`policy_epochs` v2, indexed by
 and respects the project confinement previously disclosed to that run; missing,
 unparseable, non-v2, or overflow (>64 rows) call-log entries fail closed.
 For a folder-scoped query with project consent, the canonical egress lease
-verifies the requested folder's current membership in that project (and pins
-it against local canonical mutations on SQLite until dispatch).
+verifies that the requested folder's nearest project matches the consent
+and pins it against local canonical mutations on SQLite until dispatch.
 An implicit call registers `SearchEmbeddingDefault(space)` at the observed
 Space revision. If another project preference becomes eligible and the choice
 changes or becomes ambiguous, Control advances the Space revision and delivers
@@ -672,6 +676,27 @@ selects candidates: the registry must atomically exclude live calls before recov
 settles unknown spending. Failed finalization remains recoverable; recovery never
 resends or refunds an abandoned call on an assumption that it was unsent.
 
+## Project discovery and scope
+
+A project is an explicitly marked folder, including a marked Space root.
+The stable key is a `FolderRef`. The root's public handle is `space`.
+Every project also resolves by `space/project_slug`, independent of depth.
+An unmarked root has no project handle. The Instance Space has no projects.
+
+`list_projects` spans accessible Spaces and binds its continuation to current
+authority and `ProjectVisibility`. The default `ActiveOnly` skips archived
+projects. `IncludeArchived` lists both states and `ArchivedOnly` lists just
+archived projects. Archive changes discovery only. Direct references, access,
+bindings and the visibility of nested projects continue to work independently.
+An inactive folder anywhere on the path hides the whole subtree.
+
+Space-wide readers can select a folder subtree including nested projects.
+A project pin admits resources whose nearest project is exactly that folder.
+It excludes other projects, Space services and Space-wide disclosures even at
+the root. `ProjectInfo` includes the current folder revision, root and archive
+flags, path and visible parent. A pinned caller sees the path starting at the
+project folder and no parent above it. The root path is empty.
+
 ## Sessions, context references and abilities
 
 Agent sessions (`agent_sessions`) belong to an account independently of browser
@@ -726,40 +751,66 @@ corpus. Cursors bind authority, session
 selection and metadata revisions. `users.metadata_revision` changes with reference
 preferences.
 
-Canonical storage owns current note/folder facts and `.abilities/*.md`
-(`DocClass::Skill`) ability notes across project folders, Space roots, and the
-singleton `SpaceKind::Instance` Space. Control exposes `instance_space` lookup
-and stores per-user suppression in `ability_mutes`. Effective
-precedence is project, Space, Instance, then System. A muted or wrong-kind
-candidate yields to visible candidates per scope rules. For bare-name resolution
+Canonical storage owns current note and folder facts and Markdown ability notes
+(`DocClass::Skill`). At the root, `.abilities/` holds Space or Instance abilities
+and `.project-abilities/` holds root project abilities. Every non-root project
+uses its own `.abilities/` directory. Control exposes `instance_space` lookup
+and stores per-user suppression in `ability_mutes`. Resolution checks the
+selected project, then the permitted Space, Instance and System scopes.
+It skips ancestor projects and Skill notes outside an ability directory.
+Chat role selection uses the run's grants. For a role link with a bare note ID,
+an ability in an unrelated project cannot shadow an Instance skill with the same ID,
+even if the user muted that project ability. An eligible local ID still
+takes precedence and muting it blocks activation through that link. For bare-name resolution
 (`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing
-arbitrary tie-breaking; under stateless external MCP, unscoped runtime discovery
-(`list_abilities` with stable `cursor`/`nextCursor` pagination, and `start_session`)
-defaults to the caller's Personal Space (or pinned write Space when set), `Instance`,
-and `System` (while explicit `space`/`project` selectors inspect that target plus
-`Instance`/`System`), and owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
+arbitrary tie-breaking; under stateless external MCP, unscoped ability tools
+(`list_abilities` with stable `cursor`/`nextCursor` pagination, `use_role`,
+`use_skill`, and `get_ability`) default to the caller's Personal Space (or
+pinned write Space when set, or sole non-Instance project-pinned Space carrying
+its `project_root` pin), `Instance`, and `System`, whereas unscoped
+`start_session` requires an external caller without a `project_root` pin and
+with at least one readable non-Instance Space (or, for Space-narrowed callers,
+a Space-wide Personal Space; project-pinned callers must pass an explicit
+`project`).
+Explicit `space`/`project` selectors inspect that target plus
+`Instance`/`System`, and explicit cross-Space `note:<space>:<id>` or multi-Space
+bare `NoteId` references remain addressable across all authorized Spaces; owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
 bare-name or bare-ID lookups stay within the primary Space (and primary project
 when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
-`note:<space>:<id>` targets require Space-wide `Skill` consent and stage branch
-taint plus `skill_spaces` witness before probing the foreign catalog, settling
-on `Ok` or `commits_on_error` / foreign cursor incarnation drift and rolling
-back cleanly on transient failures. `list_ability_mutes`
-filters muted notes to those visible within a project-pinned caller's project.
-`ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
-`ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup, recording,
+`note:<space>:<id>` targets require Space-wide `Skill` consent and record
+branch taint plus coarse `class_scopes(Skill)` / `folder_scopes` post-admission,
+retaining them on `Ok` or `commits_on_error` and discarding them on uncommitted
+transient and authentication failures. Within a pinned Space, `list_ability_mutes`
+returns only visible notes in the exact project.
+MCP supplies the live ability version when muting a note. With an expected
+version, Control verifies the ability scope under the canonical lease that
+pins the revision. The receipt survives edits and deletion. A live note
+that changed scope or left its ability directory cannot satisfy that receipt.
+Without an expected version the command binds only the ability identity,
+so a project change alone does not invalidate its receipt. Wire and journal
+DTOs (`SetAbilityMute`, `StartEpisode`, `MembershipResult`, and nested refs)
+require explicit optional fields (`null` allowed, omission rejected) and reject
+unknown fields; pure replay timeouts before any write report
+`CommitEffect::NotCommitted`.
+`ControlPort` / `ControlPlane` also exposes `episode_project_hint`,
+`get_episode_by_name`, `ability_mutes` mutations/reads, and `mcp_dedup`
+idempotency lookup, recording,
 and `abort_tentative_mcp_dedup` cleanup with explicit `replayed` status and
 `state` (`tentative` / `shared` / `committed`) plus `owner_call` tracking so
 unshared tentative plans can be aborted on deterministic pre-commit rejections
-without affecting concurrently observed or committed entries. Authoring `.abilities/*.md` notes requires
+without affecting concurrently observed or committed entries. Authoring ability notes requires
 `Cap::AbilityWrite` and write access to the target Space (with admin authority
 required for `SpaceKind::Instance`). Both PAT and OAuth token issuance require
 the caller to hold `Cap::AbilityWrite` when minting ability-write tokens and to
 hold `Instance` `Skill` read when minting tokens with instance-ability visibility.
 
-Memory targets are fixed account/project/category references. Categories are
-bounded lowercase slugs, not filesystem paths. Control verifies current authority,
-project ancestry and AgentMemory write permission, then asks the idempotent canonical
-owner to resolve or create the target. It never writes a second copy of note bodies.
+Memory slots are keyed by user or exact project and a bounded lowercase category
+slug. User memory requires Space-wide authority in the owner's Personal Space.
+Root project memory shares its physical parent but has a distinct canonical
+binding and note ID. Control verifies `AgentMemory` write permission and asks
+canonical storage to inspect the slot (created on first `append_memory`). The resolved project slot
+must be a direct child of the target project with that exact project scope.
+Control stores no copy of note bodies.
 
 ## Schedule persistence and run authority
 

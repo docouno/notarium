@@ -221,6 +221,9 @@ async fn creation_replay(pg: bool) {
 fn check_command_mismatch(command: &TargetRecord, expected: ContentDigest) {
     let mut changed = command.clone();
     let TargetRecord::ControlCommands {
+        owner,
+        actor,
+        command_key,
         target,
         request_hash,
         safe_result: Some(result),
@@ -232,8 +235,35 @@ fn check_command_mismatch(command: &TargetRecord, expected: ContentDigest) {
     match target.as_str() {
         "create-space" => request_hash.fill(0),
         "change-space-lifecycle" => {
+            // Unbound revocation event IDs are rejected directly by row validation.
+            let mut bad_event = command.clone();
+            if let TargetRecord::ControlCommands {
+                safe_result: Some(bad_result),
+                ..
+            } = &mut bad_event
+            {
+                let mut saved: serde_json::Value = serde_json::from_str(bad_result).unwrap();
+                saved["events"][0] = serde_json::json!(RequestId::from_bytes([93; 16]));
+                *bad_result = saved.to_string();
+            }
+            assert!(
+                bad_event.validate().is_err(),
+                "tampered unbound revocation event ID must fail row validation"
+            );
+            // Replacing request_hash together with its deterministically derived
+            // revocation event ID still passes row validation; cross-page binding
+            // catches the mismatch against control_operations.
+            request_hash.fill(0);
             let mut saved: serde_json::Value = serde_json::from_str(result).unwrap();
-            saved["events"][0] = serde_json::json!(RequestId::from_bytes([93; 16]));
+            let derived = crate::service::command_revocation_event_id(
+                owner,
+                actor,
+                command_key,
+                request_hash,
+                target,
+                0,
+            );
+            saved["events"][0] = serde_json::json!(derived);
             *result = saved.to_string();
         }
         "create-account" => {

@@ -15,7 +15,7 @@ use notarium_core::{
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::oneshot;
@@ -76,11 +76,27 @@ pub struct ProjectionFixtures {
     pub(super) real: OnceLock<super::real_reads::DerivedReads>,
     pub admitted_sql_effects: AtomicUsize,
     pub(super) get_note_calls: AtomicUsize,
+    pub(super) note_metadata_calls: AtomicUsize,
+    pub(super) note_metadata_batch_calls: AtomicUsize,
+    pub(super) swap_next_note_metadata_batch_for_test: AtomicBool,
+    pub(super) override_metadata_batch_scope:
+        Mutex<Option<(SpaceId, NoteId, notarium_core::model::HistoryScope)>>,
+    pub(super) override_metadata_batch_hits: AtomicUsize,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
+    pub(super) fail_next_query_graph: Mutex<Option<DomainError>>,
+    pub(super) fail_next_query_view: Mutex<Option<DomainError>>,
+    pub(super) fail_next_search: Mutex<Option<DomainError>>,
+    pub(super) omit_search_chunks_for: Mutex<std::collections::BTreeSet<NoteId>>,
+    pub(super) note_delete_calls: AtomicUsize,
+    pub(super) project_bootstraps: AtomicUsize,
+    after_project_bootstrap: Mutex<Option<MutationPause>>,
+    before_child_folders: Mutex<Option<MutationPause>>,
+    after_child_folders: Mutex<Option<MutationPause>>,
     pub(super) fail_next_child_folders: Mutex<Option<DomainError>>,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
     before_note_read: Mutex<Option<MutationPause>>,
+    before_note_metadata: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
@@ -90,8 +106,21 @@ pub struct ProjectionFixtures {
     fail_nth_create_note_not_committed: Mutex<Option<usize>>,
     fail_next_move_note_not_committed: Mutex<bool>,
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
+    pub fail_create_at: Mutex<Option<(NoteId, DomainError)>>,
+    pub fail_next_create_domain: Mutex<Option<DomainError>>,
+    pub fail_next_move_domain: Mutex<Option<DomainError>>,
+    pub create_note_at_calls: std::sync::atomic::AtomicUsize,
+    pub fail_next_edit_domain: Mutex<Option<DomainError>>,
     pub fail_next_link_domain: Mutex<Option<DomainError>>,
+    pub fail_next_folder_domain: Mutex<Option<DomainError>>,
+    pub fail_next_memory_domain: Mutex<Option<DomainError>>,
+    pub fail_next_delete_domain: Mutex<Option<DomainError>>,
+    pub fail_next_resolve_folder_domain: Mutex<Option<DomainError>>,
+    pub last_create_at_domain_error: Mutex<Option<DomainError>>,
+    pub on_domain_fault: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
+    pub fail_note_metadata_for: Mutex<Option<(NoteId, DomainError)>>,
+    pub fail_get_note_for: Mutex<Option<(NoteId, DomainError)>>,
     lose_chat_append_acks: Mutex<usize>,
     before_chat_consume: Mutex<Option<MutationPause>>,
     before_chat_hydration: Mutex<Option<MutationPause>>,
@@ -159,6 +188,26 @@ pub struct ProjectionFixture {
 }
 
 impl ProjectionFixtures {
+    pub fn pause_after_project_bootstrap(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.after_project_bootstrap)
+    }
+
+    pub fn pause_child_folders(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_child_folders)
+    }
+
+    pub fn pause_after_child_folders(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.after_child_folders)
+    }
+
+    pub fn pause_note_metadata(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_note_metadata)
+    }
+
     pub fn pause_note_read(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_read)
     }
@@ -329,21 +378,72 @@ macro_rules! canonical_port {
 }
 
 canonical_port!(NoteWritePort;
+    replay_create_note_at(Mutation<notarium_core::ports::CreateNoteAtProof>) -> Option<Committed<NotePlacement>>,
+    replay_note_placement_parent(Mutation<notarium_core::ports::NotePlacementReplayProof>) -> Option<FolderRef>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
-    rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,
-    move_folder(Mutation<MoveFolder>) -> Committed<FolderRevision>,
-    rename_folder(Mutation<RenameFolder>) -> Committed<FolderRevision>,
-    rename_project(Mutation<RenameProject>) -> Committed<FolderRevision>,
+    mark_project(Mutation<MarkProject>) -> Committed<FolderRevision>,
+    set_project_archived(Mutation<SetProjectArchived>) -> Committed<FolderRevision>,
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
+
+    fn rename_note(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<RenameNote>,
+    ) -> PortFuture<'_, Committed<NoteRevision>> {
+        NoteWritePort::rename_note(&self.0, ctx, request)
+    }
+
+    fn replay_note_write(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NoteWriteProof>,
+    ) -> PortFuture<'_, Option<Committed<NoteRevision>>> {
+        NoteWritePort::replay_note_write(&self.0, ctx, request)
+    }
+
+    fn rename_project(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<RenameProject>,
+    ) -> PortFuture<'_, notarium_core::ports::FolderWriteOutcome> {
+        NoteWritePort::rename_project(&self.0, ctx, request)
+    }
+
+    fn move_folder(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MoveFolder>,
+    ) -> PortFuture<'_, notarium_core::ports::FolderWriteOutcome> {
+        NoteWritePort::move_folder(&self.0, ctx, request)
+    }
+
+    fn rename_folder(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<RenameFolder>,
+    ) -> PortFuture<'_, notarium_core::ports::FolderWriteOutcome> {
+        Box::pin(async move {
+            if let Some(err) = self.1.fail_next_folder_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
+                return Err(err.into());
+            }
+            NoteWritePort::rename_folder(&self.0, ctx, request).await
+        })
+    }
 
     fn link(
         &self,
         ctx: SpaceContext,
         request: Mutation<Link>,
-    ) -> PortFuture<'_, Committed<Link>> {
+    ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
             if let Some(err) = self.1.fail_next_link_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 return Err(err.into());
             }
             NoteWritePort::link(&self.0, ctx, request).await
@@ -356,7 +456,14 @@ canonical_port!(NoteWritePort;
         request: Mutation<DeleteNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
+            self.1.note_delete_calls.fetch_add(1, Ordering::SeqCst);
             MutationPause::enter(&self.1.before_note_delete, ctx.budget.cancellation.clone()).await;
+            if let Some(err) = self.1.fail_next_delete_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
+                return Err(err.into());
+            }
             NoteWritePort::delete_note(&self.0, ctx, request).await
         })
     }
@@ -365,7 +472,7 @@ canonical_port!(NoteWritePort;
         &self,
         ctx: SpaceContext,
         request: LinkBatch,
-    ) -> PortFuture<'_, BatchResult<Link>> {
+    ) -> PortFuture<'_, BatchResult<NoteRevision>> {
         Box::pin(async move {
             let should_fail = {
                 let mut slot = self.1.fail_nth_link_many_not_committed.lock().unwrap();
@@ -398,6 +505,13 @@ canonical_port!(NoteWritePort;
             {
                 let mut filtered = request.items;
                 filtered.remove(fail_idx);
+                if filtered.is_empty() {
+                    let space = self.0.read_space(&ctx.scope().space_id).await?;
+                    return Ok(BatchResult {
+                        items: vec![Err(domain_err)],
+                        committed_high_watermark: space.last_seq,
+                    });
+                }
                 let mut batch = NoteWritePort::link_many(
                     &self.0,
                     ctx,
@@ -464,6 +578,19 @@ canonical_port!(NoteWritePort;
         request: Mutation<CreateNoteAt>,
     ) -> PortFuture<'_, Committed<NotePlacement>> {
         Box::pin(async move {
+            self.1
+                .create_note_at_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(error) = self.1.fail_next_create_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
+                return Err(error.into());
+            }
+            if let Some((note, error)) = self.1.fail_create_at.lock().unwrap().take() {
+                assert_eq!(request.input.note, note);
+                return Err(error.into());
+            }
             let should_fail = {
                 let mut slot = self.1.fail_nth_create_note_not_committed.lock().unwrap();
                 match *slot {
@@ -489,7 +616,12 @@ canonical_port!(NoteWritePort;
                     .unwrap(),
                 ));
             }
-            let committed = NoteWritePort::create_note_at(&self.0, ctx, request).await?;
+            let result = NoteWritePort::create_note_at(&self.0, ctx, request).await;
+            *self.1.last_create_at_domain_error.lock().unwrap() = match &result {
+                Err(PortError::Domain(err)) => Some(err.clone()),
+                _ => None,
+            };
+            let committed = result?;
             if lose_ack(&self.1.lose_note_create_acks) {
                 return Err(PortError::Unavailable(
                     OperationalFailure::new(
@@ -542,6 +674,12 @@ canonical_port!(NoteWritePort;
     ) -> PortFuture<'_, Committed<NotePlacement>> {
         Box::pin(async move {
             MutationPause::enter(&self.1.before_note_move, ctx.budget.cancellation.clone()).await;
+            if let Some(error) = self.1.fail_next_move_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
+                return Err(error.into());
+            }
             if std::mem::take(&mut *self.1.fail_next_move_note_not_committed.lock().unwrap()) {
                 return Err(PortError::DeadlineExceeded(
                     OperationalFailure::new(
@@ -574,6 +712,13 @@ canonical_port!(NoteWritePort;
         request: Mutation<EditNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
+            if let Some(error) = self.1.fail_next_edit_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
+                drop(ctx);
+                return Err(error.into());
+            }
             let committed = NoteWritePort::edit_note(&self.0, ctx, request).await?;
             if std::mem::take(&mut *self.1.lose_note_edit_ack.lock().unwrap()) {
                 return Err(PortError::Unavailable(
@@ -594,10 +739,14 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             let cancel = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_memory_append, cancel.clone()).await;
-            let result = NoteWritePort::append_memory(&self.0, ctx, request).await;
-            if result.is_ok() {
-                MutationPause::enter(&self.1.after_memory_append, cancel).await;
+            if let Some(err) = self.1.fail_next_memory_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
+                return Err(err.into());
             }
+            let result = NoteWritePort::append_memory(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_memory_append, cancel).await;
             result
         })
     }
@@ -860,21 +1009,39 @@ impl NoteReadPort for TestEngine {
         base: Option<FolderId>,
         path: String,
     ) -> PortFuture<'_, Option<FolderSnapshot>> {
-        Box::pin(self.0.resolve_folder_path(ctx, base, path))
+        Box::pin(async move {
+            if let Some(error) = self
+                .1
+                .fail_next_resolve_folder_domain
+                .lock()
+                .unwrap()
+                .take()
+            {
+                return Err(error.into());
+            }
+            self.0.resolve_folder_path(ctx, base, path).await
+        })
     }
 
     fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: notarium_core::ports::ChildFoldersRequest,
     ) -> PortFuture<'_, ChildFolders> {
         if let Some(error) = self.1.fail_next_child_folders.lock().unwrap().take() {
             return Box::pin(async move { Err(error.into()) });
         }
-        Box::pin(self.0.list_child_folders(ctx, base, after, at_seq, limit))
+        Box::pin(async move {
+            MutationPause::enter(
+                &self.1.before_child_folders,
+                ctx.budget.cancellation.clone(),
+            )
+            .await;
+            let cancellation = ctx.budget.cancellation.clone();
+            let page = self.0.list_child_folders(ctx, request).await?;
+            MutationPause::enter(&self.1.after_child_folders, cancellation).await;
+            Ok(page)
+        })
     }
 
     fn note_claims_authored_link(
@@ -895,17 +1062,53 @@ impl NoteReadPort for TestEngine {
         Box::pin(self.0.space_schema_snapshot(ctx, revision))
     }
 
+    fn project_bootstrap_snapshot(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        children_limit: PageLimit,
+    ) -> PortFuture<'_, ProjectBootstrapSnapshot> {
+        Box::pin(async move {
+            let cancellation = ctx.budget.cancellation.clone();
+            self.1.project_bootstraps.fetch_add(1, Ordering::Relaxed);
+            let mut snapshot = if let Some(real) = self.1.real.get() {
+                real.notes
+                    .project_bootstrap_snapshot(ctx, project, children_limit)
+                    .await?
+            } else {
+                self.0
+                    .project_bootstrap_snapshot(ctx, project, children_limit)
+                    .await?
+            };
+            if let Some(error) = self.1.fail_next_child_folders.lock().unwrap().take() {
+                match error {
+                    DomainError::ValidationFailed { diagnostic }
+                        if diagnostic.reason == ValidationReason::BudgetExceeded =>
+                    {
+                        snapshot.children = None;
+                    }
+                    error => return Err(error.into()),
+                }
+            }
+            MutationPause::enter(&self.1.after_project_bootstrap, cancellation).await;
+            Ok(snapshot)
+        })
+    }
+
     fn project_note_counts(
         &self,
         ctx: SpaceContext,
         project: FolderRef,
         causal: CausalBasis,
+        expected_folder_cut: Option<SpaceSeq>,
     ) -> PortFuture<'_, ProjectNoteCounts> {
         if let Some(error) = self.1.fail_next_project_counts.lock().unwrap().take() {
             return Box::pin(async move { Err(error.into()) });
         }
         if let Some(real) = self.1.real.get() {
-            return real.notes.project_note_counts(ctx, project, causal);
+            return real
+                .notes
+                .project_note_counts(ctx, project, causal, expected_folder_cut);
         }
         Box::pin(async {
             Err(PortError::Unavailable(
@@ -926,6 +1129,16 @@ impl NoteReadPort for TestEngine {
         Box::pin(async move {
             fixtures.get_note_calls.fetch_add(1, Ordering::Relaxed);
             MutationPause::enter(&fixtures.before_note_read, ctx.budget.cancellation.clone()).await;
+            {
+                let mut guard = fixtures.fail_get_note_for.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|(note, _)| *note == request.note)
+                {
+                    let (_, error) = guard.take().unwrap();
+                    return Err(error.into());
+                }
+            }
             if let Some(real) = fixtures.real.get() {
                 return real.notes.get_note(ctx, request).await;
             }
@@ -938,10 +1151,28 @@ impl NoteReadPort for TestEngine {
         ctx: SpaceContext,
         request: GetNote,
     ) -> PortFuture<'_, NoteMetadataSnapshot> {
-        if let Some(real) = self.1.real.get() {
-            return real.notes.get_note_metadata(ctx, request);
-        }
-        Box::pin(self.0.get_note_metadata(ctx, request))
+        Box::pin(async move {
+            self.1.note_metadata_calls.fetch_add(1, Ordering::Relaxed);
+            MutationPause::enter(
+                &self.1.before_note_metadata,
+                ctx.budget.cancellation.clone(),
+            )
+            .await;
+            {
+                let mut guard = self.1.fail_note_metadata_for.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|(note, _)| *note == request.note)
+                {
+                    let (_, error) = guard.take().unwrap();
+                    return Err(error.into());
+                }
+            }
+            if let Some(real) = self.1.real.get() {
+                return real.notes.get_note_metadata(ctx, request).await;
+            }
+            self.0.get_note_metadata(ctx, request).await
+        })
     }
 
     fn get_note_metadata_batch(
@@ -949,10 +1180,45 @@ impl NoteReadPort for TestEngine {
         ctx: SpaceContext,
         requests: Vec<GetNote>,
     ) -> PortFuture<'_, Vec<Option<ClassifiedMetadata>>> {
-        if let Some(real) = self.1.real.get() {
-            return real.notes.get_note_metadata_batch(ctx, requests);
-        }
-        Box::pin(self.0.get_note_metadata_batch(ctx, requests))
+        Box::pin(async move {
+            self.1
+                .note_metadata_batch_calls
+                .fetch_add(1, Ordering::Relaxed);
+            let mut overridden_target = None;
+            let ctx = if let Some((target_space, target_note, real_scope)) =
+                self.1.override_metadata_batch_scope.lock().unwrap().clone()
+                && ctx.scope().space_id == target_space
+                && ctx.scope() != &real_scope
+            {
+                overridden_target = Some(target_note);
+                SpaceContext::new(ctx.auth().clone(), real_scope, ctx.budget).unwrap()
+            } else {
+                ctx
+            };
+            let mut rows = if let Some(real) = self.1.real.get() {
+                real.notes.get_note_metadata_batch(ctx, requests).await?
+            } else {
+                self.0.get_note_metadata_batch(ctx, requests).await?
+            };
+            if let Some(target_note) = overridden_target
+                && rows.iter().any(|row| {
+                    row.as_ref()
+                        .is_some_and(|meta| meta.reference().note_id == target_note)
+                })
+            {
+                self.1
+                    .override_metadata_batch_hits
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            if self
+                .1
+                .swap_next_note_metadata_batch_for_test
+                .swap(false, Ordering::SeqCst)
+            {
+                rows.swap(0, 1);
+            }
+            Ok(rows)
+        })
     }
 
     fn list_notes(
@@ -989,6 +1255,9 @@ impl ViewGraphPort for TestEngine {
         ctx: SpaceContext,
         request: ReadRequest<ViewQuery>,
     ) -> PortFuture<'_, ViewResult> {
+        if let Some(error) = self.1.fail_next_query_view.lock().unwrap().take() {
+            return Box::pin(async move { Err(error.into()) });
+        }
         if let Some(real) = self.1.real.get() {
             let required = match &request {
                 ReadRequest::Open {
@@ -1050,6 +1319,28 @@ impl ViewGraphPort for TestEngine {
                     },
                 )
                 .await?;
+            let grant = ctx
+                .auth()
+                .spaces()
+                .get(&cut.scope.space_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let source_folder_id = match &grant.project_root {
+                Some(pin) => pin.clone(),
+                None => self.0.read_space(&cut.scope.space_id).await?.root_folder_id,
+            };
+            let source_folder = FolderRef {
+                space_id: cut.scope.space_id.clone(),
+                folder_id: source_folder_id,
+            };
+            let source_project = self
+                .0
+                .resolve_folder_path(
+                    ctx.clone(),
+                    Some(source_folder.folder_id.clone()),
+                    String::new(),
+                )
+                .await?
+                .and_then(|snap| snap.project);
             Ok(ViewResult {
                 rows: CursorPage {
                     items,
@@ -1066,6 +1357,8 @@ impl ViewGraphPort for TestEngine {
                 }],
                 effective_read: read,
                 view_revision: view_meta.metadata.revision().clone(),
+                source_folder,
+                source_project,
             })
         })
     }
@@ -1079,6 +1372,9 @@ impl ViewGraphPort for TestEngine {
     }
 
     fn query_graph(&self, ctx: SpaceContext, request: GraphQuery) -> PortFuture<'_, GraphResult> {
+        if let Some(err) = self.1.fail_next_query_graph.lock().unwrap().take() {
+            return Box::pin(async move { Err(err.into()) });
+        }
         if let Some(real) = self.1.real.get() {
             let required = match request.causal.as_ref() {
                 Some(CausalBasis::Await(watermarks)) => watermarks.required(ctx.scope()).ok(),
@@ -1132,6 +1428,9 @@ impl SearchPort for TestEngine {
         request: SearchQuery,
         recipient: Option<&'a dyn SearchRecipient>,
     ) -> PortFuture<'a, SearchResult> {
+        if let Some(error) = self.1.fail_next_search.lock().unwrap().take() {
+            return Box::pin(async move { Err(error.into()) });
+        }
         if let Some(real) = self.1.real.get() {
             return real.search.search_for(ctx, request, recipient);
         }
@@ -1182,7 +1481,10 @@ impl TestEngine {
                 (query, cursor.effective_read, Some(cursor.last.entity_id))
             }
         };
-        let folder_id = query.folder.clone().ok_or(DomainError::ResourceNotFound)?;
+        let folder = FolderRef {
+            space_id: ctx.scope().space_id.clone(),
+            folder_id: query.folder.clone().ok_or(DomainError::ResourceNotFound)?,
+        };
         let mut cards = Vec::new();
         for note in fixture.notes {
             let snapshot = match self
@@ -1205,7 +1507,12 @@ impl TestEngine {
                 continue;
             };
             let document = snapshot.document.metadata();
-            if snapshot.parent.as_ref() != Some(&folder_id)
+            let selected = if query.recursive {
+                document.in_project_subtree(&folder, ctx.auth())
+            } else {
+                snapshot.parent.as_ref() == Some(&folder.folder_id)
+            };
+            if !selected
                 || meta.folder_page
                 || document.lifecycle() != Lifecycle::Active
                 || !query.classes.contains(&document.class())
@@ -1261,10 +1568,7 @@ impl TestEngine {
             None
         };
         Ok(FolderPage {
-            folder: FolderRef {
-                space_id: cut.scope.space_id.clone(),
-                folder_id,
-            },
+            folder,
             page: None,
             children: CursorPage {
                 items: cards
@@ -1345,16 +1649,19 @@ impl TestEngine {
         let query_lower = request.text.to_lowercase();
         let match_all = request.text == "runtime fixture";
         for note in fixture.notes {
-            let (card, snapshot) = match self.card(ctx, note).await {
+            let (card, snapshot) = match self.card(ctx, note.clone()).await {
                 Ok(pair) => pair,
                 Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
                 Err(error) => return Err(error),
             };
             if request.folder.as_ref().is_some_and(|folder| {
-                !snapshot.document.in_project(&FolderRef {
-                    space_id: ctx.scope().space_id.clone(),
-                    folder_id: folder.clone(),
-                })
+                !card.document.provenance().in_project_subtree(
+                    &FolderRef {
+                        space_id: ctx.scope().space_id.clone(),
+                        folder_id: folder.clone(),
+                    },
+                    ctx.auth(),
+                )
             }) {
                 continue;
             }
@@ -1384,10 +1691,21 @@ impl TestEngine {
                     tokens: 16,
                 },
             )?;
+            let chunks = if self
+                .1
+                .omit_search_chunks_for
+                .lock()
+                .unwrap()
+                .contains(&note)
+            {
+                Vec::new()
+            } else {
+                vec![ClassEgressFence::search_part(part, ctx.auth())?]
+            };
             hits.push(SearchHit {
                 card,
                 score: 1.0,
-                chunks: vec![ClassEgressFence::search_part(part, ctx.auth())?],
+                chunks,
             });
             if hits.len() == usize::from(request.top_k.get()) {
                 break;

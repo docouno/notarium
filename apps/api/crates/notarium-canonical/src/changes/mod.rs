@@ -8,7 +8,7 @@ use std::{
 
 use notarium_core::{
     DomainError, DomainResult,
-    auth::{ResourceFacts, SpaceLifecycle},
+    auth::{EngineAuthContext, ResourceFacts, SpaceLifecycle},
     classes::{ClassifiedDocument, DocClass},
     error::{PortError, ValidationReason},
     ids::{
@@ -19,8 +19,8 @@ use notarium_core::{
     ports::{
         Change, ChangeBroadcast, ChangeKind, ChangeNotice, ChangePage, ChangeRead,
         ChangeReadResult, ChangeSeed, ChangeSubscription, ChatThread, CommandSeqRange, EntityId,
-        MaintenanceContext, NoteSnapshot, PageLimit, PortFuture, SeedCursor, SeedPosition,
-        ServiceAuthority, ServicePurpose, SpaceContext,
+        MaintenanceContext, MemorySlotBinding, NoteSnapshot, PageLimit, PortFuture, SeedCursor,
+        SeedPosition, ServiceAuthority, ServicePurpose, SpaceContext,
     },
     query::{FieldObservation, FieldValue},
     receipt::{
@@ -39,9 +39,11 @@ use crate::{
         decode_msgpack_bounded, doc_class_from_db, encode_msgpack, encode_msgpack_bounded,
         i64_to_space_seq, internal_not_committed, lifecycle_from_db,
     },
-    runtime::{
-        CanonicalStore, load_space_record, read_immutable_revision_tx, validate_snapshot_cutoff_tx,
+    domain::common::{
+        FolderAncestryCache, FolderAncestryFacts, HistoricalFolderCache, LiveNoteFacts,
+        RevisionAccess, combine_lifecycle,
     },
+    runtime::{CanonicalStore, SpaceRecord, load_space_record, validate_snapshot_cutoff_tx},
     sql_exec::BackendConn,
     writer::ChangePayloadDraft,
 };
@@ -58,6 +60,7 @@ mod test_support;
 pub use test_support::SyntheticNoteSpec;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangedNoteSummaryV1 {
     pub note_id: NoteId,
     pub revision: RevisionId,
@@ -92,7 +95,12 @@ impl StoredAwaitReasonV1 {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "mode",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum EffectBodyV1 {
     NoRelevantEffect,
     Notes { notes: Vec<ChangedNoteSummaryV1> },
@@ -100,6 +108,7 @@ pub enum EffectBodyV1 {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectEnvelopeV1 {
     pub version: u8,
     pub scope: HistoryScope,
@@ -476,15 +485,20 @@ impl CanonicalChangeSubscription {
                 let rec = load_space_record(tx, &processed.scope.space_id).await?;
                 let start = if lagged { processed.after } else { processed.after.max(checked) };
                 let must_reseed = if rec.scope == processed.scope && rec.last_seq > start {
-                    match tx {
+                    let has_purge = match tx {
                         BackendConn::Postgres(conn) => sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS (SELECT 1 FROM change_log WHERE space_id=$1
                              AND history_incarnation=$2 AND space_seq>$3 AND space_seq<=$4 AND op_kind='purge')",
-                        ).bind(rec.scope.space_id.as_str()).bind(rec.scope.incarnation.as_bytes().as_slice())
-                         .bind(start.get() as i64).bind(rec.last_seq.get() as i64)
-                         .fetch_one(&mut **conn).await.map_err(|e| crate::runtime::pg_read_error("pg_poll_purge_notice", e))?,
+                        )
+                        .bind(rec.scope.space_id.as_str())
+                        .bind(rec.scope.incarnation.as_bytes().as_slice())
+                        .bind(start.get() as i64)
+                        .bind(rec.last_seq.get() as i64)
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|e| crate::runtime::pg_read_error("pg_poll_purge_notice", e))?,
                         BackendConn::Sqlite(conn) => {
-                            let has_purge: bool = sqlx::query_scalar::<_, i64>(
+                            sqlx::query_scalar::<_, i64>(
                                 "SELECT EXISTS (SELECT 1 FROM change_log WHERE space_id=?
                                  AND history_incarnation=? AND space_seq>? AND space_seq<=? AND op_kind='purge')",
                             )
@@ -494,12 +508,16 @@ impl CanonicalChangeSubscription {
                             .bind(rec.last_seq.get() as i64)
                             .fetch_one(&mut **conn)
                             .await
-                            .map_err(|e| internal_not_committed("sqlite_poll_purge_notice", e.to_string()))?
-                                != 0;
-                            has_purge
-                                || has_erased_change_payload_in_range_tx(tx, &rec.scope, start, rec.last_seq).await?
+                            .map_err(|e| {
+                                internal_not_committed("sqlite_poll_purge_notice", e.to_string())
+                            })?
+                                != 0
                         }
-                    }
+                    };
+                    let erased_payload =
+                        has_erased_change_payload_in_range_tx(tx, &rec.scope, start, rec.last_seq)
+                            .await?;
+                    has_purge || erased_payload
                 } else {
                     false
                 };
@@ -931,9 +949,27 @@ impl CanonicalStore {
                 limit,
             } => {
                 caller.enforce_space_scope(&after.scope)?;
-                let (page, taint) = self
-                    .read_change_log_page(caller, after, through, limit, deadline)
-                    .await?;
+                let mut page_size = limit.get();
+                let (page, taint) = loop {
+                    let result = self
+                        .read_change_log_page(
+                            caller,
+                            after.clone(),
+                            through,
+                            PageLimit::new(page_size)?,
+                            deadline,
+                        )
+                        .await;
+                    match result {
+                        // A log page is an upper bound. Retry the same cursor
+                        // and cutoff under the original caller deadline.
+                        Err(PortError::DeadlineExceeded(_)) if page_size > 1 => {
+                            deadline.remaining(caller.budget())?;
+                            page_size = (page_size / 4).max(1);
+                        }
+                        result => break result?,
+                    }
+                };
                 Ok((ChangeReadResult::Log(page), taint))
             }
             ChangeRead::Seed {
@@ -1034,85 +1070,109 @@ impl CanonicalStore {
                         }
 
                         let space_auth = space_auth_in;
-                        let (rows, has_more) = load_log_rows(
+                        let vis_opt = space_auth.as_ref().map(|auth| {
+                            crate::domain::change_visibility::ChangeVisibility::new(
+                                &space_rec, auth,
+                            )
+                        });
+                        let need_rev_preload = vis_opt
+                            .as_ref()
+                            .is_some_and(|vis| !vis.all_notes_visible() || with_provenance);
+                        let (rows, mut has_more) = load_log_rows(
                             tx,
                             &after,
                             validated_through,
                             limit,
-                            space_auth.is_some(),
+                            need_rev_preload,
                             with_provenance,
                         )
                         .await?;
                         let page_rows = rows.as_slice();
 
-                        let mut access = if let Some(auth) = space_auth.as_ref() {
-                            let vis = crate::domain::change_visibility::ChangeVisibility::new(
-                                &space_rec, auth,
-                            );
+                        let mut access = if let Some(vis) = vis_opt {
+                            let all_notes_visible = vis.all_notes_visible();
                             let mut preloaded_notes = std::collections::HashSet::new();
                             let mut note_id_list = Vec::new();
+                            let mut live_folder_seeds = Vec::new();
                             for row in page_rows {
                                 if row.entity_type == "note"
                                     && let Ok(nid) = NoteId::parse(&row.entity_id)
                                     && preloaded_notes.insert(nid.clone())
                                 {
                                     note_id_list.push(nid);
+                                } else if !all_notes_visible
+                                    && row.entity_type == "folder"
+                                    && let Ok(fid) = FolderId::parse(&row.entity_id)
+                                {
+                                    live_folder_seeds.push(fid);
+                                }
+                                if need_rev_preload
+                                    && let Some(Ok(rev)) = &row.preloaded_rev
+                                    && let Some((parent, _)) = &rev.note
+                                {
+                                    live_folder_seeds.push(parent.clone());
                                 }
                             }
-                            let folder_cuts: Vec<i64> = match (page_rows.first(), page_rows.last())
-                            {
-                                (Some(first), Some(last))
-                                    if first.command_last_seq < last.command_last_seq =>
-                                {
-                                    load_folder_cuts_tx(
-                                        tx,
-                                        &after.scope,
-                                        first.command_last_seq,
-                                        last.command_last_seq,
-                                    )
-                                    .await?
-                                }
-                                _ => Vec::new(),
-                            };
                             let fenced_notes = crate::runtime::purge_fenced_note_ids_tx(
                                 tx,
                                 &after.scope.space_id,
                                 &note_id_list,
                             )
                             .await?;
-                            let note_heads = if !vis.all_notes_visible() && !note_id_list.is_empty()
-                            {
-                                Some(
-                                    crate::domain::common::load_note_heads_batch_tx(
-                                        tx,
-                                        &after.scope.space_id,
-                                        &note_id_list,
-                                    )
-                                    .await?,
+                            let note_heads = if !all_notes_visible && !note_id_list.is_empty() {
+                                let heads = crate::domain::common::load_note_heads_batch_tx(
+                                    tx,
+                                    &after.scope.space_id,
+                                    &note_id_list,
                                 )
+                                .await?;
+                                for head in heads.values() {
+                                    if head.lifecycle != Lifecycle::Purged {
+                                        live_folder_seeds.push(head.parent_folder_id.clone());
+                                    }
+                                }
+                                Some(heads)
                             } else {
                                 None
                             };
-                            Some(vis.with_preload(
+                            let mut vis = vis.with_preload(
                                 crate::domain::change_visibility::ChangePagePreload {
-                                    folder_cuts,
                                     preloaded_notes,
                                     fenced_notes,
                                     note_heads,
                                 },
-                            ))
+                            );
+                            if !live_folder_seeds.is_empty() {
+                                vis.preload_live_folders_tx(tx, &live_folder_seeds).await?;
+                            }
+                            Some(vis)
                         } else {
                             None
                         };
-                        let mut payload_cache: HashMap<String, MutationEffect> = HashMap::new();
+                        type PayloadCacheKey = (String, u64, u64, Option<String>);
+                        let mut payload_cache: HashMap<PayloadCacheKey, MutationEffect> =
+                            HashMap::new();
                         let mut changes = Vec::with_capacity(page_rows.len());
                         let mut activity_remaining =
                             notarium_core::document::MAX_BATCH_METADATA_BYTES;
                         let mut latest_complete_in_page: Option<SpaceSeq> = None;
                         let mut page_taint = notarium_core::auth::PendingTaint::CLEAN;
 
+                        // Stop at the last processed event when independent
+                        // ancestry reads consume half a snapshot. The cursor
+                        // advances even over events filtered out by policy.
+                        let mut processed = after.after;
+                        let started = tokio::time::Instant::now();
                         for row in page_rows {
+                            if access.is_some()
+                                && processed != after.after
+                                && started.elapsed() >= crate::runtime::PG_READ_SNAPSHOT_LIMIT / 2
+                            {
+                                has_more = true;
+                                break;
+                            }
                             let seq = i64_to_space_seq(row.space_seq)?;
+                            processed = seq;
                             let first_seq = i64_to_space_seq(row.command_first_seq)?;
                             let last_seq = i64_to_space_seq(row.command_last_seq)?;
                             let command_range = CommandSeqRange::new(first_seq, last_seq)?;
@@ -1129,11 +1189,30 @@ impl CanonicalStore {
                                 &row.lifecycle_state,
                                 row.doc_class.as_deref(),
                             )?;
+                            let folder_effects =
+                                decode_folder_effects(&row.entity_type, row.folder_effects)?;
+                            if matches!(entity, EntityId::Folder(_)) && row.folder_command.is_none()
+                            {
+                                return Err(internal_not_committed(
+                                    "missing_folder_command",
+                                    "missing change_commands row for folder event",
+                                ));
+                            }
 
                             let effect = match &row.payload_id {
-                                None => default_effect_for_op(&row.entity_type, &row.op_kind),
+                                None => default_effect_for_op(
+                                    &row.entity_type,
+                                    &row.op_kind,
+                                    row.folder_command.as_deref(),
+                                ),
                                 Some(pid) => {
-                                    if let Some(cached) = payload_cache.get(pid) {
+                                    let cache_key = (
+                                        pid.clone(),
+                                        first_seq.get(),
+                                        last_seq.get(),
+                                        row.folder_command.clone(),
+                                    );
+                                    if let Some(cached) = payload_cache.get(&cache_key) {
                                         cached.clone()
                                     } else {
                                         let loaded = match decode_change_payload_row(
@@ -1147,7 +1226,7 @@ impl CanonicalStore {
                                                 )
                                             }),
                                             command_range,
-                                            None,
+                                            row.folder_command.as_deref(),
                                         ) {
                                             // Activity can still show independently authorized revision metadata
                                             // from this command, including siblings of a purged note.
@@ -1163,7 +1242,7 @@ impl CanonicalStore {
                                             }
                                             result => result?,
                                         };
-                                        payload_cache.insert(pid.clone(), loaded.clone());
+                                        payload_cache.insert(cache_key, loaded.clone());
                                         loaded
                                     }
                                 }
@@ -1177,6 +1256,7 @@ impl CanonicalStore {
                                 command_range,
                                 entity,
                                 kind,
+                                folder_effects,
                                 revision,
                                 lifecycle,
                                 class,
@@ -1204,51 +1284,6 @@ impl CanonicalStore {
                                     continue;
                                 };
                                 page_taint.merge(change_taint);
-                            } else if with_provenance
-                                && change.lifecycle != Lifecycle::Purged
-                                && change.class
-                                    != Some(notarium_core::classes::DocClass::EncryptedNote)
-                                && let EntityId::Note(note) = &change.entity
-                            {
-                                let record = match read_immutable_revision_tx(
-                                    tx,
-                                    &after.scope,
-                                    "note",
-                                    note.as_str(),
-                                    last_seq,
-                                )
-                                .await
-                                {
-                                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                        continue;
-                                    }
-                                    result => result?,
-                                };
-                                if let Some(record) = record
-                                    && record.revision_id == change.revision
-                                    && let RevisionMetadataPayload::Note(meta) =
-                                        record.metadata.payload
-                                {
-                                    let ancestry =
-                                        crate::domain::common::FolderAncestryCache::at_cut(
-                                            &after.scope,
-                                            last_seq,
-                                        )
-                                        .load_ancestry_tx(
-                                            tx,
-                                            &after.scope.space_id,
-                                            &meta.parent_folder_id,
-                                            false,
-                                        )
-                                        .await?;
-                                    change.provenance = Some(ancestry.note_provenance(
-                                        note,
-                                        &meta.slug,
-                                        meta.title,
-                                        record.actor_id,
-                                        meta.logical_updated_at.unwrap_or(record.created_at),
-                                    ));
-                                }
                             }
                             // Count only admitted results, including revisions read
                             // individually when they were absent from the preload.
@@ -1265,9 +1300,7 @@ impl CanonicalStore {
                         let next_seq = if complete {
                             validated_through
                         } else {
-                            i64_to_space_seq(
-                                page_rows.last().expect("nonempty limited page").space_seq,
-                            )?
+                            processed
                         };
 
                         let safe_ack_end = match latest_complete_in_page {
@@ -1321,9 +1354,6 @@ impl CanonicalStore {
         limit: PageLimit,
         deadline: &crate::domain::common::CommandDeadline,
     ) -> Result<(ChangeSeed, notarium_core::auth::PendingTaint), PortError> {
-        use crate::runtime::read_immutable_revision_with_size_tx;
-        use notarium_core::document::charge_metadata;
-
         let mut budget = caller.budget().clone();
         budget.remaining = deadline.remaining(&budget)?;
         let space_auth = match caller {
@@ -1332,377 +1362,97 @@ impl CanonicalStore {
         };
         let store_cl = self.clone();
 
-        // Execute metadata/revision/fence scan inside bounded short read transaction;
-        // then load immutable verified CAS blobs outside SQL lock!
-        let (tx_result, boundary) = self
-            .with_read_tx_budget(Some(&budget), |tx| {
-                let scope_in = scope.clone();
-                let auth_in = space_auth.clone();
-                Box::pin(async move {
-                    let space_rec = load_space_record(tx, &scope_in.space_id).await?;
-                    space_rec.scope.check(&scope_in)?;
-                    if auth_in.is_some()
-                        && space_rec.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let boundary = match &auth_in {
-                        Some(auth) => auth.check_space_boundary(&space_rec.space)?,
-                        None => notarium_core::auth::PendingTaint::CLEAN,
-                    };
-
-                    let inner = async {
-                        let valid_cutoff =
-                            validate_snapshot_cutoff_tx(tx, &scope_in, requested_cutoff).await?;
-                        let pinned = ChangeCursor {
-                            scope: scope_in.clone(),
-                            after: valid_cutoff,
-                        };
-
-                        if valid_cutoff == SpaceSeq::ZERO {
-                            return Ok((pinned, Vec::new(), Vec::new(), None));
-                        }
-
-                        // If any note that existed at or before `valid_cutoff` was purged AFTER `valid_cutoff`,
-                        // this seed cursor/cut is stale regardless of retention!
-                        if has_post_cutoff_purge_of_prior_note_tx(
-                            tx,
-                            &scope_in,
-                            valid_cutoff,
-                            space_rec.last_seq,
-                        )
-                        .await?
-                        {
-                            return Err(
-                                DomainError::validation(ValidationReason::CursorStale).into()
-                            );
-                        }
-
-                        // One metadata budget spans both phases. Charge only visible
-                        // rows retained on this page, excluding the continuation probe.
-                        let mut remaining = MAX_METADATA_BYTES;
-                        let max_items = usize::from(limit.get());
-                        struct PendingSeedThread {
-                            thread: ChatThread,
-                            rev_explicit_mask: u32,
-                        }
-                        let mut collected_notes: Vec<PendingSeedNote> = Vec::new();
-                        let mut collected_threads: Vec<PendingSeedThread> = Vec::new();
-
-                        let (in_notes_phase, mut note_cursor_after, mut thread_cursor_after) =
-                            match resume_after {
-                                None => (true, None, None),
-                                Some(SeedPosition::NotesAfter(nid)) => {
-                                    (true, Some(nid.as_str().to_owned()), None)
-                                }
-                                Some(SeedPosition::ThreadsAfter(tid)) => {
-                                    (false, None, Some(tid.as_str().to_owned()))
-                                }
-                            };
-
-                        let mut next_seed_pos: Option<SeedPosition> = None;
-                        let mut folder_cache =
-                            crate::domain::common::FolderAncestryCache::default();
-                        let mut historical = crate::domain::common::FolderAncestryCache::at_cut(
-                            &scope_in,
-                            valid_cutoff,
-                        );
-
-                        if in_notes_phase {
-                            let batch_size = (max_items + 16) as i64;
-                            'notes_scan: loop {
-                                let candidates = list_note_keys_at_or_below_cutoff_tx(
-                                    tx,
-                                    &scope_in,
-                                    valid_cutoff,
-                                    note_cursor_after.as_deref(),
-                                    batch_size,
-                                )
-                                .await?;
-                                if candidates.is_empty() {
-                                    break 'notes_scan;
-                                }
-
-                                for note_key in &candidates {
-                                    note_cursor_after = Some(note_key.clone());
-
-                                    // Skip notes already purged at or before `valid_cutoff`.
-                                    if crate::runtime::is_note_purge_fenced_tx(
-                                        tx,
-                                        &scope_in.space_id,
-                                        note_key,
-                                    )
-                                    .await?
-                                    {
-                                        continue;
-                                    }
-
-                                    // Load immutable revision at `valid_cutoff`; missing retained version => CursorStale!
-                                    let Some((rev_rec, bytes)) =
-                                        read_immutable_revision_with_size_tx(
-                                            tx,
-                                            &scope_in,
-                                            "note",
-                                            note_key,
-                                            valid_cutoff,
-                                        )
-                                        .await?
-                                    else {
-                                        return Err(DomainError::validation(
-                                            ValidationReason::CursorStale,
-                                        )
-                                        .into());
-                                    };
-
-                                    let RevisionMetadataPayload::Note(note_meta) =
-                                        rev_rec.metadata.payload
-                                    else {
-                                        return Err(internal_not_committed(
-                                            "corrupt_seed_note_meta",
-                                            "non-note metadata on note revision",
-                                        ));
-                                    };
-
-                                    if note_meta.lifecycle == Lifecycle::Purged {
-                                        continue;
-                                    }
-
-                                    // Current live fence check: if currently purged -> CursorStale;
-                                    // if SpaceContext caller, enforce BOTH current live fence AND snapshot facts!
-                                    let Some((live_facts, _)) = folder_cache
-                                        .live_note_facts(
-                                            tx,
-                                            &space_rec.space,
-                                            &note_meta.note_id,
-                                            false,
-                                        )
-                                        .await?
-                                    else {
-                                        return Err(DomainError::validation(
-                                            ValidationReason::CursorStale,
-                                        )
-                                        .into());
-                                    };
-                                    let (snap_facts, ancestry) = historical
-                                        .build_resource_facts_tx(
-                                            tx,
-                                            &space_rec.space,
-                                            &note_meta.parent_folder_id,
-                                            note_meta.doc_class,
-                                            Some(note_meta.note_id.clone()),
-                                            false,
-                                        )
-                                        .await?;
-                                    let recorded_lifecycle =
-                                        crate::domain::common::combine_lifecycle(
-                                            note_meta.lifecycle,
-                                            ancestry.folder_lifecycle,
-                                        );
-                                    if recorded_lifecycle == Lifecycle::Purged {
-                                        continue;
-                                    }
-
-                                    if let Some(auth) = &auth_in
-                                        && (auth.can_view_resource(&live_facts).is_err()
-                                            || auth.can_view_resource(&snap_facts).is_err())
-                                    {
-                                        continue;
-                                    }
-
-                                    if collected_notes.len() == max_items {
-                                        let last_id = collected_notes
-                                            .last()
-                                            .expect("non-empty notes")
-                                            .note_id
-                                            .clone();
-                                        next_seed_pos = Some(SeedPosition::NotesAfter(last_id));
-                                        break 'notes_scan;
-                                    }
-
-                                    charge_metadata(&mut remaining, bytes)?;
-                                    let digest = note_meta
-                                        .content_digest
-                                        .or(rev_rec.content_digest)
-                                        .ok_or_else(|| {
-                                            DomainError::validation(ValidationReason::CursorStale)
-                                        })?;
-
-                                    let NoteRevisionMetadata {
-                                        title,
-                                        byte_size,
-                                        evaluated_fields,
-                                        diagnostics,
-                                        ..
-                                    } = note_meta;
-                                    let provenance = ancestry.note_provenance(
-                                        &note_meta.note_id,
-                                        &note_meta.slug,
-                                        title,
-                                        rev_rec.actor_id,
-                                        note_meta.logical_updated_at.unwrap_or(rev_rec.created_at),
-                                    );
-                                    collected_notes.push(PendingSeedNote {
-                                        note_id: note_meta.note_id,
-                                        revision_id: rev_rec.revision_id,
-                                        parent: (note_meta.parent_folder_id
-                                            != space_rec.root_folder_id)
-                                            .then_some(note_meta.parent_folder_id),
-                                        facts: snap_facts,
-                                        recorded_lifecycle,
-                                        byte_size,
-                                        fields: evaluated_fields,
-                                        diagnostics,
-                                        digest,
-                                        provenance,
-                                    });
-                                }
-                                if (candidates.len() as i64) < batch_size {
-                                    break 'notes_scan;
-                                }
-                            }
-                        }
-
-                        // Only an authorized next row warrants a continuation, including
-                        // at the boundary between the note and thread phases.
-                        let remaining_slots = max_items - collected_notes.len();
-                        if next_seed_pos.is_none() {
-                            let batch_size = (remaining_slots + 16) as i64;
-                            'threads_scan: loop {
-                                let candidates = list_thread_keys_at_or_below_cutoff_tx(
-                                    tx,
-                                    &scope_in,
-                                    valid_cutoff,
-                                    thread_cursor_after.as_deref(),
-                                    batch_size,
-                                )
-                                .await?;
-                                if candidates.is_empty() {
-                                    break 'threads_scan;
-                                }
-
-                                for thread_key in &candidates {
-                                    thread_cursor_after = Some(thread_key.clone());
-
-                                    let Some((rev_rec, bytes)) =
-                                        read_immutable_revision_with_size_tx(
-                                            tx,
-                                            &scope_in,
-                                            "thread",
-                                            thread_key,
-                                            valid_cutoff,
-                                        )
-                                        .await?
-                                    else {
-                                        return Err(DomainError::validation(
-                                            ValidationReason::CursorStale,
-                                        )
-                                        .into());
-                                    };
-
-                                    let RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
-                                        thread_id,
-                                        kind,
-                                        owner_id,
-                                        project_folder_id,
-                                        title,
-                                        head_leaf_seq,
-                                        taint_mask: rev_explicit_mask,
-                                    }) = rev_rec.metadata.payload
-                                    else {
-                                        return Err(internal_not_committed(
-                                            "corrupt_seed_thread_meta",
-                                            "non-thread metadata on thread revision",
-                                        ));
-                                    };
-                                    let rev_tainted = rev_explicit_mask != 0;
-
-                                    if let Some(auth) = &auth_in
-                                        && auth
-                                            .can_view_chat_thread(
-                                                &space_rec.space,
-                                                &thread_id,
-                                                kind,
-                                                &owner_id,
-                                                project_folder_id.as_ref(),
-                                                rev_tainted,
-                                            )
-                                            .is_err()
-                                    {
-                                        continue;
-                                    }
-
-                                    if collected_threads.len() == remaining_slots {
-                                        next_seed_pos = collected_threads
-                                            .last()
-                                            .map(|item| {
-                                                SeedPosition::ThreadsAfter(item.thread.id.clone())
-                                            })
-                                            .or_else(|| {
-                                                collected_notes.last().map(|note| {
-                                                    SeedPosition::NotesAfter(note.note_id.clone())
-                                                })
-                                            });
-                                        break 'threads_scan;
-                                    }
-                                    charge_metadata(&mut remaining, bytes)?;
-                                    collected_threads.push(PendingSeedThread {
-                                        thread: ChatThread {
-                                            id: thread_id,
-                                            space: scope_in.space_id.clone(),
-                                            kind,
-                                            owner: owner_id,
-                                            project_folder: project_folder_id,
-                                            title: title.into(),
-                                            active_run: None,
-                                            head: head_leaf_seq,
-                                            revision: rev_rec.revision_id,
-                                            updated_seq: rev_rec.visibility_seq,
-                                            tainted: rev_tainted,
-                                            taint_mask: rev_explicit_mask,
-                                        },
-                                        rev_explicit_mask,
-                                    });
-                                }
-
-                                if (candidates.len() as i64) < batch_size {
-                                    break 'threads_scan;
-                                }
-                            }
-                        }
-
-                        let next = next_seed_pos.map(|after| SeedCursor {
-                            cutoff: pinned.clone(),
-                            after,
-                            limit,
-                        });
-
-                        Ok((pinned, collected_notes, collected_threads, next))
-                    }
-                    .await;
-                    Ok((inner, boundary))
-                })
-            })
-            .await?;
-
-        let (pinned_cutoff, note_items, thread_items, next_cursor) = match tx_result {
-            Ok(found) => found,
-            Err(err) => {
-                if let Some(auth) = &space_auth {
-                    if let Err(deadline_err) = deadline.remaining(&budget) {
-                        boundary.discard();
-                        return Err(deadline_err);
-                    }
-                    return boundary.finish_boundary(auth, Err(err));
-                }
-                boundary.discard();
-                return Err(err);
-            }
+        let (notes_phase, after) = match resume_after {
+            None => (true, None),
+            Some(SeedPosition::NotesAfter(id)) => (true, Some(id.to_string())),
+            Some(SeedPosition::ThreadsAfter(id)) => (false, Some(id.to_string())),
         };
+        let mut scan = SeedScan {
+            cutoff: requested_cutoff,
+            notes_phase,
+            after,
+            remaining: MAX_METADATA_BYTES,
+            notes: Vec::new(),
+            threads: Vec::new(),
+            witness: None,
+            skipped: None,
+        };
+        let boundary = crate::runtime::taint::BoundaryTaint::new();
+        loop {
+            budget.remaining = deadline.remaining(&budget)?;
+            let read = self
+                .with_read_tx_budget(Some(&budget), |tx| {
+                    let scope_in = scope.clone();
+                    let auth_in = space_auth.clone();
+                    let staged = boundary.clone();
+                    Box::pin(async move {
+                        let space_rec = load_space_record(tx, &scope_in.space_id).await?;
+                        space_rec.scope.check(&scope_in)?;
+                        if let Some(auth) = &auth_in {
+                            if space_rec.space.lifecycle != SpaceLifecycle::Active {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            staged.stage(auth.check_space_boundary(&space_rec.space)?);
+                        }
+                        let done = scan
+                            .advance(tx, &space_rec, auth_in.as_ref(), usize::from(limit.get()))
+                            .await?;
+                        Ok((done, scan))
+                    })
+                })
+                .await;
+            match read {
+                Ok((done, state)) => {
+                    scan = state;
+                    if done {
+                        break;
+                    }
+                    #[cfg(feature = "test-support")]
+                    crate::test_pause::pause().await;
+                }
+                Err(err) => {
+                    return match &space_auth {
+                        Some(auth) => {
+                            boundary.finish_err_with_deadline(auth, deadline, &budget, err)
+                        }
+                        None => Err(err),
+                    };
+                }
+            }
+        }
+        let pinned_cutoff = ChangeCursor {
+            scope,
+            after: scan.cutoff.expect("validated seed cutoff"),
+        };
+        #[cfg(feature = "test-support")]
+        if scan.witness.is_some() {
+            crate::test_pause::pause().await;
+        }
+        let next_cursor = scan.witness.as_ref().map(|_| {
+            let after = if let Some(last) = scan.threads.last() {
+                SeedPosition::ThreadsAfter(last.thread.id.clone())
+            } else {
+                SeedPosition::NotesAfter(
+                    scan.notes
+                        .last()
+                        .expect("nonempty seed page")
+                        .note_id
+                        .clone(),
+                )
+            };
+            SeedCursor {
+                cutoff: pinned_cutoff.clone(),
+                after,
+                limit,
+            }
+        });
+        let note_items = scan.notes;
+        let thread_items = scan.threads;
 
-        let post_auth = space_auth.clone();
         let post_res: Result<(ChangeSeed, notarium_core::auth::PendingTaint), PortError> = async {
             // Hydrate verified CAS carriers outside the SQL read transaction!
             let mut hydrated_notes = Vec::with_capacity(note_items.len());
+            let mut placements = Vec::with_capacity(note_items.len());
             for pending in note_items {
                 budget.remaining = deadline.remaining(&budget)?;
                 let raw_bytes = match store_cl
@@ -1723,7 +1473,7 @@ impl CanonicalStore {
                     internal_not_committed("corrupt_utf8_note_blob", "note CAS blob is not UTF-8")
                 })?;
 
-                let doc = ClassifiedDocument::from_canonical(
+                let mut doc = ClassifiedDocument::from_canonical(
                     NoteRef {
                         space_id: pinned_cutoff.scope.space_id.clone(),
                         note_id: pending.note_id,
@@ -1735,7 +1485,17 @@ impl CanonicalStore {
                     pending.digest,
                 )?;
 
+                if let Some(original) = pending.access.original {
+                    let (facts, lifecycle) = *original;
+                    doc.bind_original(facts, lifecycle)?;
+                }
+                placements.push(SeedPlacement {
+                    at: pending.current.0,
+                    live: pending.current.1,
+                    requires_head: pending.access.deferred_origin.is_some(),
+                });
                 hydrated_notes.push(NoteSnapshot {
+                    current_ability_scope: None,
                     document: doc,
                     parent: pending.parent,
                     byte_size: pending.byte_size,
@@ -1745,174 +1505,748 @@ impl CanonicalStore {
                 });
             }
 
-            let cutoff = pinned_cutoff.clone();
-            budget.remaining = deadline.remaining(&budget)?;
-            self.with_read_tx_budget(Some(&budget), |tx| {
-                Box::pin(async move {
-                    let space = load_space_record(tx, &cutoff.scope.space_id).await?;
-                    space.scope.check(&cutoff.scope)?;
-                    if space_auth.is_some()
-                        && space.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if has_post_cutoff_purge_of_prior_note_tx(
-                        tx,
-                        &cutoff.scope,
-                        cutoff.after,
-                        space.last_seq,
-                    )
-                    .await?
-                    {
-                        return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                    }
-                    let mut current = crate::domain::common::FolderAncestryCache::default();
-                    let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
-                    for note in &mut hydrated_notes {
-                        let (facts, lifecycle) = current
-                            .live_note_facts(
+            let mut thread_items = thread_items;
+            let (notes, threads, extra_taint) = loop {
+                let space_auth = space_auth.clone();
+                let cutoff = pinned_cutoff.clone();
+                let witness = scan.witness.clone();
+                let skipped = scan.skipped.clone();
+                budget.remaining = deadline.remaining(&budget)?;
+                let delivery = self
+                    .with_read_tx_budget(Some(&budget), |tx| {
+                        Box::pin(async move {
+                            let space = load_space_record(tx, &cutoff.scope.space_id).await?;
+                            space.scope.check(&cutoff.scope)?;
+                            if space_auth.is_some()
+                                && space.space.lifecycle
+                                    != notarium_core::auth::SpaceLifecycle::Active
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            if has_post_cutoff_purge_of_prior_note_tx(
                                 tx,
-                                &space.space,
-                                &note.document.reference().note_id,
-                                false,
+                                &cutoff.scope,
+                                cutoff.after,
+                                space.last_seq,
                             )
                             .await?
-                            .ok_or_else(|| {
-                                DomainError::validation(ValidationReason::CursorStale)
-                            })?;
-                        if let Some(auth) = &space_auth {
-                            extra_taint.merge(auth.check_read(&facts)?);
-                        }
-                        note.document.bind_current(facts, lifecycle)?;
-                    }
-                    let mut resolved_threads = Vec::with_capacity(thread_items.len());
-                    if !thread_items.is_empty() {
-                        let thread_ids: Vec<ChatThreadId> = thread_items
-                            .iter()
-                            .map(|item| item.thread.id.clone())
-                            .collect();
-                        let live_heads = crate::chats::load_thread_heads_batch_tx(
-                            tx,
-                            &cutoff.scope.space_id,
-                            &thread_ids,
-                        )
-                        .await?;
-                        for mut item in thread_items {
-                            if let Some(auth) = &space_auth {
-                                let live_head = live_heads
-                                    .get(&item.thread.id)
-                                    .ok_or(DomainError::ResourceNotFound)?;
-                                let live_mask = live_head.taint_mask();
-                                auth.can_view_chat_thread(
-                                    &space.space,
-                                    &live_head.thread_id,
-                                    live_head.kind,
-                                    &live_head.owner,
-                                    live_head.project_folder.as_ref(),
-                                    live_mask != 0,
-                                )?;
-                                let effective_mask = crate::chats::merge_thread_taint_mask(
-                                    live_mask,
-                                    item.rev_explicit_mask,
+                            {
+                                return Err(
+                                    DomainError::validation(ValidationReason::CursorStale).into()
                                 );
-                                item.thread.taint_mask = effective_mask;
-                                item.thread.tainted = effective_mask != 0;
-                                extra_taint.merge(auth.check_chat_thread_read_mask(
-                                    &space.space,
-                                    &item.thread.id,
-                                    item.thread.kind,
-                                    &item.thread.owner,
-                                    item.thread.project_folder.as_ref(),
-                                    effective_mask,
-                                )?);
-                            } else {
-                                let live_mask = live_heads
-                                    .get(&item.thread.id)
-                                    .map_or(0, |head| head.taint_mask());
-                                let effective_mask = crate::chats::merge_thread_taint_mask(
-                                    live_mask,
-                                    item.rev_explicit_mask,
-                                );
-                                item.thread.taint_mask = effective_mask;
-                                item.thread.tainted = effective_mask != 0;
                             }
-                            resolved_threads.push(item.thread);
-                        }
-                    }
-                    Ok((
-                        ChangeSeed {
-                            notes: hydrated_notes,
-                            threads: resolved_threads,
-                            cutoff: pinned_cutoff,
-                            next: next_cursor,
-                        },
-                        extra_taint,
-                    ))
-                })
-            })
-            .await
+                            let SeedRefresh::Ready { skipped_changed } = refresh_seed_placements(
+                                tx,
+                                &space,
+                                &mut placements,
+                                skipped.as_ref(),
+                            )
+                            .await?
+                            else {
+                                return Ok(Err((hydrated_notes, placements, thread_items)));
+                            };
+                            let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
+                            let mut head_advanced = false;
+                            for (
+                                note,
+                                SeedPlacement {
+                                    live,
+                                    requires_head,
+                                    ..
+                                },
+                            ) in hydrated_notes.iter_mut().zip(placements)
+                            {
+                                // Withdrawal of a returned note takes precedence over
+                                // staleness checks on head advancement, witnesses, or skipped rows.
+                                if let Some(auth) = &space_auth {
+                                    extra_taint.merge(auth.check_read(&live.facts)?);
+                                }
+                                if requires_head && note.document.revision() != &live.revision {
+                                    head_advanced = true;
+                                }
+                                note.current_ability_scope = live.ability_scope;
+                                note.document.bind_current(live.facts, live.lifecycle)?;
+                            }
+                            let mut resolved_threads = Vec::with_capacity(thread_items.len());
+                            if !thread_items.is_empty() {
+                                let thread_ids: Vec<ChatThreadId> = thread_items
+                                    .iter()
+                                    .map(|item| item.thread.id.clone())
+                                    .collect();
+                                let live_heads = crate::chats::load_thread_heads_batch_tx(
+                                    tx,
+                                    &cutoff.scope.space_id,
+                                    &thread_ids,
+                                )
+                                .await?;
+                                for mut item in thread_items {
+                                    if let Some(auth) = &space_auth {
+                                        let live_head = live_heads
+                                            .get(&item.thread.id)
+                                            .ok_or(DomainError::ResourceNotFound)?;
+                                        let live_mask = live_head.taint_mask();
+                                        auth.can_view_chat_thread(
+                                            &space.space,
+                                            &live_head.thread_id,
+                                            live_head.kind,
+                                            &live_head.owner,
+                                            live_head.project_folder.as_ref(),
+                                            live_mask != 0,
+                                        )?;
+                                        let effective_mask = crate::chats::merge_thread_taint_mask(
+                                            live_mask,
+                                            item.rev_explicit_mask,
+                                        );
+                                        item.thread.taint_mask = effective_mask;
+                                        item.thread.tainted = effective_mask != 0;
+                                        extra_taint.merge(auth.check_chat_thread_read_mask(
+                                            &space.space,
+                                            &item.thread.id,
+                                            item.thread.kind,
+                                            &item.thread.owner,
+                                            item.thread.project_folder.as_ref(),
+                                            effective_mask,
+                                        )?);
+                                    } else {
+                                        let live_mask = live_heads
+                                            .get(&item.thread.id)
+                                            .map_or(0, |head| head.taint_mask());
+                                        let effective_mask = crate::chats::merge_thread_taint_mask(
+                                            live_mask,
+                                            item.rev_explicit_mask,
+                                        );
+                                        item.thread.taint_mask = effective_mask;
+                                        item.thread.tainted = effective_mask != 0;
+                                    }
+                                    resolved_threads.push(item.thread);
+                                }
+                            }
+                            // A head can become historical while its bytes are read outside SQL.
+                            if head_advanced {
+                                return Err(
+                                    DomainError::validation(ValidationReason::CursorStale).into()
+                                );
+                            }
+                            if let Some(witness) = witness {
+                                witness.check(tx, &space, space_auth.as_ref()).await?;
+                            }
+                            if skipped_changed {
+                                return Err(
+                                    DomainError::validation(ValidationReason::CursorStale).into()
+                                );
+                            }
+                            Ok(Ok((hydrated_notes, resolved_threads, extra_taint)))
+                        })
+                    })
+                    .await?;
+                match delivery {
+                    Ok(page) => break page,
+                    Err(pending) => (hydrated_notes, placements, thread_items) = pending,
+                }
+            };
+            Ok((
+                ChangeSeed {
+                    notes,
+                    threads,
+                    cutoff: pinned_cutoff,
+                    next: next_cursor,
+                },
+                extra_taint,
+            ))
         }
         .await;
         match post_res {
             Ok((seed, extra_taint)) => {
-                let mut seed_taint = boundary;
+                let mut seed_taint = boundary.to_pending();
                 seed_taint.merge(extra_taint);
                 Ok((seed, seed_taint))
             }
-            Err(err) => {
-                if let Some(auth) = &post_auth {
-                    if let Err(deadline_err) = deadline.remaining(&budget) {
-                        boundary.discard();
-                        return Err(deadline_err);
-                    }
-                    return boundary.finish_boundary(auth, Err(err));
-                }
-                boundary.discard();
-                Err(err)
-            }
+            Err(err) => match &space_auth {
+                Some(auth) => boundary.finish_err_with_deadline(auth, deadline, &budget, err),
+                None => Err(err),
+            },
         }
     }
 }
 
-async fn load_folder_cuts_tx(
+const SEED_PATHS_PER_READ: usize = 8;
+
+struct SeedPlacement {
+    at: SpaceSeq,
+    live: LiveNoteFacts,
+    requires_head: bool,
+}
+
+// A concurrent edit can invalidate placement proofs while we read CAS.
+// Recheck only affected notes in bounded snapshots. A busy Space must
+// still make progress when other notes keep changing between snapshots.
+#[derive(Debug, PartialEq, Eq)]
+enum SeedRefresh {
+    Pending,
+    Ready { skipped_changed: bool },
+}
+
+async fn refresh_seed_placements(
     tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    min_cut: i64,
-    max_cut: i64,
-) -> Result<Vec<i64>, PortError> {
-    match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT DISTINCT command_last_seq FROM change_log
-             WHERE space_id = ? AND history_incarnation = ?
-               AND space_seq > ? AND space_seq <= ?
-               AND entity_type = 'folder'
-             ORDER BY command_last_seq ASC",
+    space: &SpaceRecord,
+    placements: &mut [SeedPlacement],
+    skipped: Option<&SkippedNotes>,
+) -> Result<SeedRefresh, PortError> {
+    let head = space.last_seq;
+    let Some(oldest) = placements
+        .iter()
+        .map(|p| p.at)
+        .chain(skipped.map(|s| s.at))
+        .min()
+    else {
+        return Ok(SeedRefresh::Ready {
+            skipped_changed: false,
+        });
+    };
+    // Bound the journal span independently of the duration of the CAS
+    // reads. Anything older is recomputed without relying on the log.
+    let after = oldest.get().max(head.get().saturating_sub(1024));
+    let mut skipped_changed = skipped.is_some_and(|s| s.at.get() < after);
+    let mut changed = HashMap::new();
+    if after < head.get() {
+        let rows: Vec<(String, i64, String)> =
+            crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(
+                "SELECT entity_id, space_seq, entity_type FROM change_log
+             WHERE space_id=$1 AND history_incarnation=$2 AND space_seq>$3
+               AND entity_type IN ('note','folder') ORDER BY space_seq"
+            )
+            .bind(space.space.id.as_str())
+            .bind(space.scope.incarnation.as_bytes().as_slice())
+            .bind(after as i64)
+            .fetch_all(&mut **conn)
+            .await)
+            .map_err(|err| {
+                if tx.is_postgres() {
+                    crate::runtime::pg_read_error("pg_seed_changes", err)
+                } else {
+                    internal_not_committed("sqlite_seed_changes", err.to_string())
+                }
+            })?;
+        for (id, seq, kind) in rows {
+            // A skipped row can become visible without any returned row
+            // changing. Do not advance a public cursor across such a gap.
+            if let Some(s) = skipped
+                && seq > s.at.get() as i64
+                && (kind == "folder" || (s.first <= id && id <= s.last))
+            {
+                skipped_changed = true;
+            }
+            changed.insert(id, seq);
+        }
+    }
+    let mut current = FolderAncestryCache::default();
+    let mut refreshed = 0;
+    for SeedPlacement { at, live, .. } in placements {
+        if *at == head && live.facts.space == space.space {
+            continue;
+        }
+        let note = live
+            .facts
+            .note
+            .as_ref()
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
+        let modified = |id: &str| changed.get(id).is_some_and(|seq| *seq > at.get() as i64);
+        if live.facts.space != space.space
+            || at.get() < after
+            || modified(note.as_str())
+            || live
+                .facts
+                .ancestor_folders
+                .iter()
+                .any(|id| modified(id.as_str()))
+        {
+            if refreshed == SEED_PATHS_PER_READ {
+                return Ok(SeedRefresh::Pending);
+            }
+            *live = current
+                .live_note_facts(tx, &space.space, note, false)
+                .await?
+                .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
+            refreshed += 1;
+        }
+        *at = head;
+    }
+    Ok(SeedRefresh::Ready { skipped_changed })
+}
+
+// Only authorized rows can produce a public cursor. The private position
+// also advances over rejected candidates, within one caller deadline.
+struct SeedScan {
+    cutoff: Option<SpaceSeq>,
+    notes_phase: bool,
+    after: Option<String>,
+    remaining: usize,
+    notes: Vec<PendingSeedNote>,
+    threads: Vec<PendingSeedThread>,
+    witness: Option<SeedWitness>,
+    skipped: Option<SkippedNotes>,
+}
+
+// Bound memory for long runs of hidden rows, including a completely empty page.
+#[derive(Clone)]
+struct SkippedNotes {
+    at: SpaceSeq,
+    first: String,
+    last: String,
+}
+
+// A cursor discloses a further eligible row, but not its body or taint.
+#[derive(Clone)]
+enum SeedWitness {
+    Note {
+        note: NoteId,
+        required_head: Option<RevisionId>,
+    },
+    Thread(ChatThreadId),
+}
+
+impl SeedWitness {
+    async fn check(
+        self,
+        tx: &mut BackendConn<'_>,
+        space: &SpaceRecord,
+        auth: Option<&EngineAuthContext>,
+    ) -> Result<(), PortError> {
+        let stale = || DomainError::validation(ValidationReason::CursorStale);
+        match self {
+            Self::Note {
+                note,
+                required_head,
+            } => {
+                let live = FolderAncestryCache::default()
+                    .live_note_facts(tx, &space.space, &note, false)
+                    .await?
+                    .ok_or_else(stale)?;
+                if required_head
+                    .as_ref()
+                    .is_some_and(|id| id != &live.revision)
+                    || auth.is_some_and(|auth| auth.can_view_resource(&live.facts).is_err())
+                {
+                    return Err(stale().into());
+                }
+            }
+            Self::Thread(id) => {
+                let heads = crate::chats::load_thread_heads_batch_tx(
+                    tx,
+                    &space.space.id,
+                    std::slice::from_ref(&id),
+                )
+                .await?;
+                let head = heads.get(&id).ok_or_else(stale)?;
+                if let Some(auth) = auth {
+                    auth.can_view_chat_thread(
+                        &space.space,
+                        &id,
+                        head.kind,
+                        &head.owner,
+                        head.project_folder.as_ref(),
+                        head.taint_mask() != 0,
+                    )
+                    .map_err(|_| stale())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PendingSeedThread {
+    thread: ChatThread,
+    rev_explicit_mask: u32,
+}
+
+#[derive(sqlx::FromRow)]
+struct SeedNoteKey {
+    note_id: String,
+    parent_folder_id: String,
+    doc_class: String,
+    head_rev_id: String,
+    project_memory: bool,
+    lifecycle_state: String,
+}
+
+impl SeedScan {
+    async fn advance(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space_rec: &SpaceRecord,
+        auth: Option<&EngineAuthContext>,
+        max_items: usize,
+    ) -> Result<bool, PortError> {
+        use crate::runtime::read_immutable_revision_with_size_tx;
+        use notarium_core::document::charge_metadata;
+        let scope_in = &space_rec.scope;
+        let valid_cutoff = validate_snapshot_cutoff_tx(tx, scope_in, self.cutoff).await?;
+        self.cutoff = Some(valid_cutoff);
+        if valid_cutoff == SpaceSeq::ZERO {
+            return Ok(true);
+        }
+        if has_post_cutoff_purge_of_prior_note_tx(tx, scope_in, valid_cutoff, space_rec.last_seq)
+            .await?
+        {
+            return Err(DomainError::validation(ValidationReason::CursorStale).into());
+        }
+
+        if self.notes_phase {
+            let mut visibility = SeedNoteVisibility {
+                cutoff: valid_cutoff,
+                live: FolderAncestryCache::default(),
+                recorded: HistoricalFolderCache::default(),
+            };
+            // A long hidden run in a single folder only needs its live
+            // assignment once. Bound independent deep paths and historical
+            // revision lookups separately from the cheap key scan.
+            let batch_size =
+                if auth.is_some_and(|auth| !auth.can_access_space_wide(&space_rec.space.id)) {
+                    512
+                } else {
+                    (max_items + 16) as i64
+                };
+            let candidates = seed_note_candidates_tx(
+                tx,
+                scope_in,
+                valid_cutoff,
+                self.after.as_deref(),
+                batch_size,
+            )
+            .await?;
+            let mut parents = BTreeMap::new();
+            let mut revisions = 0;
+            for key in &candidates {
+                // One historical placement can need two distinct revisions
+                // of every ancestor. Leave the next key for a fresh snapshot.
+                if revisions == SEED_PATHS_PER_READ || visibility.recorded.read_historical_rows() {
+                    return Ok(false);
+                }
+                let parent = FolderId::parse(&key.parent_folder_id)?;
+                let class = doc_class_from_db(&key.doc_class)?;
+                let count = parents.len();
+                let (live, folder) =
+                    match parents.entry((parent.clone(), class, key.project_memory)) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            if count == SEED_PATHS_PER_READ {
+                                return Ok(false);
+                            }
+                            let ancestry = visibility
+                                .live
+                                .load_ancestry_tx(tx, &space_rec.space.id, &parent, false)
+                                .await?;
+                            entry.insert(ancestry.for_resource_scope(
+                                &space_rec.space,
+                                class,
+                                key.project_memory,
+                                None,
+                            ))
+                        }
+                    };
+                self.after = Some(key.note_id.clone());
+                // A pinned ability can grant access to one particular note.
+                live.note = Some(NoteId::parse(&key.note_id)?);
+                if auth.is_some_and(|auth| auth.can_view_resource(live).is_err()) {
+                    let skipped = self.skipped.get_or_insert_with(|| SkippedNotes {
+                        at: space_rec.last_seq,
+                        first: key.note_id.clone(),
+                        last: String::new(),
+                    });
+                    skipped.last.clone_from(&key.note_id);
+                    continue;
+                }
+                revisions += 1;
+
+                let Some((rev_rec, bytes)) = read_immutable_revision_with_size_tx(
+                    tx,
+                    scope_in,
+                    "note",
+                    &key.note_id,
+                    valid_cutoff,
+                )
+                .await?
+                else {
+                    return Err(DomainError::validation(ValidationReason::CursorStale).into());
+                };
+
+                let RevisionMetadataPayload::Note(note_meta) = rev_rec.metadata.payload else {
+                    return Err(internal_not_committed(
+                        "corrupt_seed_note_meta",
+                        "non-note metadata on note revision",
+                    ));
+                };
+
+                if live.note.as_ref() != Some(&note_meta.note_id) {
+                    return Err(internal_not_committed(
+                        "corrupt_seed_note_meta",
+                        "revision owner mismatch",
+                    ));
+                }
+                if note_meta.lifecycle == Lifecycle::Purged {
+                    continue;
+                }
+
+                let Some(VisibleSeedNote {
+                    facts: snap_facts,
+                    ancestry,
+                    lifecycle: recorded_lifecycle,
+                    access,
+                }) = visibility
+                    .resolve_tx(
+                        tx,
+                        space_rec,
+                        auth,
+                        &note_meta,
+                        rev_rec.revision_id.as_str() == key.head_rev_id,
+                        rev_rec.visibility_seq,
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+
+                if self.notes.len() == max_items {
+                    self.witness = Some(SeedWitness::Note {
+                        note: note_meta.note_id,
+                        required_head: access
+                            .deferred_origin
+                            .is_some()
+                            .then_some(rev_rec.revision_id),
+                    });
+                    return Ok(true);
+                }
+                charge_metadata(&mut self.remaining, bytes)?;
+                let digest = note_meta
+                    .content_digest
+                    .or(rev_rec.content_digest)
+                    .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
+
+                let NoteRevisionMetadata {
+                    title,
+                    byte_size,
+                    evaluated_fields,
+                    diagnostics,
+                    ..
+                } = note_meta;
+                let mut provenance = ancestry.note_provenance(
+                    &note_meta.note_id,
+                    &note_meta.slug,
+                    title,
+                    rev_rec.actor_id,
+                    note_meta.logical_updated_at.unwrap_or(rev_rec.created_at),
+                );
+                if let Some(auth) = auth
+                    && !auth.can_access_space_wide(&space_rec.space.id)
+                {
+                    provenance.path = auth.visible_note_path(&snap_facts, &provenance.path)?;
+                }
+                let current = LiveNoteFacts {
+                    facts: live.clone(),
+                    lifecycle: combine_lifecycle(
+                        lifecycle_from_db(&key.lifecycle_state)?,
+                        folder.folder_lifecycle,
+                    ),
+                    revision: RevisionId::parse(&key.head_rev_id)?,
+                    ability_scope: if class == DocClass::Skill {
+                        folder.ability_scope(&space_rec.space)
+                    } else {
+                        None
+                    },
+                };
+                if current.lifecycle == Lifecycle::Purged {
+                    return Err(DomainError::validation(ValidationReason::CursorStale).into());
+                }
+                self.notes.push(PendingSeedNote {
+                    current: (space_rec.last_seq, current),
+                    note_id: note_meta.note_id,
+                    revision_id: rev_rec.revision_id,
+                    parent: crate::domain::common::note_parent(
+                        auth,
+                        &snap_facts,
+                        note_meta.parent_folder_id,
+                        &space_rec.root_folder_id,
+                    ),
+                    facts: snap_facts,
+                    recorded_lifecycle,
+                    access,
+                    byte_size,
+                    fields: evaluated_fields,
+                    diagnostics,
+                    digest,
+                    provenance,
+                });
+            }
+
+            if candidates.len() as i64 == batch_size {
+                return Ok(false);
+            }
+            self.notes_phase = false;
+            self.after = None;
+            if !candidates.is_empty() {
+                return Ok(false);
+            }
+        }
+
+        let candidates = list_thread_keys_at_or_below_cutoff_tx(
+            tx,
+            scope_in,
+            valid_cutoff,
+            self.after.as_deref(),
+            64,
         )
-        .bind(scope.space_id.as_str())
-        .bind(scope.incarnation.as_bytes().as_slice())
-        .bind(min_cut)
-        .bind(max_cut)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_read_folder_cuts", err.to_string())),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT DISTINCT command_last_seq FROM change_log
-             WHERE space_id = $1 AND history_incarnation = $2
-               AND space_seq > $3 AND space_seq <= $4
-               AND entity_type = 'folder'
-             ORDER BY command_last_seq ASC",
-        )
-        .bind(scope.space_id.as_str())
-        .bind(scope.incarnation.as_bytes().as_slice())
-        .bind(min_cut)
-        .bind(max_cut)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("pg_read_folder_cuts", err)),
+        .await?;
+        for thread_key in &candidates {
+            self.after = Some(thread_key.clone());
+            let Some((rev_rec, bytes)) = read_immutable_revision_with_size_tx(
+                tx,
+                scope_in,
+                "thread",
+                thread_key,
+                valid_cutoff,
+            )
+            .await?
+            else {
+                return Err(DomainError::validation(ValidationReason::CursorStale).into());
+            };
+
+            let RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
+                thread_id,
+                kind,
+                owner_id,
+                project_folder_id,
+                title,
+                head_leaf_seq,
+                taint_mask: rev_explicit_mask,
+            }) = rev_rec.metadata.payload
+            else {
+                return Err(internal_not_committed(
+                    "corrupt_seed_thread_meta",
+                    "non-thread metadata on thread revision",
+                ));
+            };
+            let rev_tainted = rev_explicit_mask != 0;
+
+            if let Some(auth) = auth
+                && auth
+                    .can_view_chat_thread(
+                        &space_rec.space,
+                        &thread_id,
+                        kind,
+                        &owner_id,
+                        project_folder_id.as_ref(),
+                        rev_tainted,
+                    )
+                    .is_err()
+            {
+                continue;
+            }
+
+            if self.threads.len() + self.notes.len() == max_items {
+                self.witness = Some(SeedWitness::Thread(thread_id));
+                return Ok(true);
+            }
+            charge_metadata(&mut self.remaining, bytes)?;
+            self.threads.push(PendingSeedThread {
+                thread: ChatThread {
+                    id: thread_id,
+                    space: scope_in.space_id.clone(),
+                    kind,
+                    owner: owner_id,
+                    project_folder: project_folder_id,
+                    title: title.into(),
+                    active_run: None,
+                    head: head_leaf_seq,
+                    revision: rev_rec.revision_id,
+                    updated_seq: rev_rec.visibility_seq,
+                    tainted: rev_tainted,
+                    taint_mask: rev_explicit_mask,
+                },
+                rev_explicit_mask,
+            });
+        }
+
+        Ok(candidates.len() < 64)
+    }
+}
+
+struct SeedNoteVisibility {
+    cutoff: SpaceSeq,
+    live: FolderAncestryCache,
+    recorded: HistoricalFolderCache,
+}
+
+struct VisibleSeedNote {
+    facts: ResourceFacts,
+    ancestry: FolderAncestryFacts,
+    lifecycle: Lifecycle,
+    access: RevisionAccess,
+}
+
+impl SeedNoteVisibility {
+    async fn resolve_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space: &SpaceRecord,
+        auth: Option<&EngineAuthContext>,
+        note: &NoteRevisionMetadata,
+        is_head: bool,
+        recorded_at: SpaceSeq,
+    ) -> Result<Option<VisibleSeedNote>, PortError> {
+        let (facts, ancestry) = self
+            .recorded
+            .build_resource_facts_at_cut_tx(
+                tx,
+                &space.scope,
+                &space.space,
+                self.cutoff,
+                &self.live,
+                &note.parent_folder_id,
+                note.doc_class,
+                note.memory_slot.as_ref(),
+                Some(note.note_id.clone()),
+                false,
+            )
+            .await?;
+        let lifecycle = combine_lifecycle(note.lifecycle, ancestry.folder_lifecycle);
+        if lifecycle == Lifecycle::Purged {
+            return Ok(None);
+        }
+        if let Some(auth) = auth
+            && auth.can_view_resource(&facts).is_err()
+        {
+            return Ok(None);
+        }
+        let access = self
+            .recorded
+            .revision_access_tx(
+                tx,
+                space,
+                &self.live,
+                self.cutoff,
+                recorded_at,
+                is_head,
+                &facts,
+                note.memory_slot.as_ref(),
+                note.lifecycle,
+            )
+            .await?;
+        if auth.is_some_and(|auth| !access.visible_to(auth)) {
+            return Ok(None);
+        }
+        Ok(Some(VisibleSeedNote {
+            facts,
+            ancestry,
+            lifecycle,
+            access,
+        }))
     }
 }
 
 struct PendingSeedNote {
+    current: (SpaceSeq, LiveNoteFacts),
+    access: RevisionAccess,
     parent: Option<FolderId>,
     note_id: NoteId,
     revision_id: RevisionId,
@@ -1927,7 +2261,7 @@ struct PendingSeedNote {
 
 struct RawChangePayload {
     codec: String,
-    erased_by_purge: i32,
+    erased_by_purge: Option<i64>,
     effect_msgpack: Option<Vec<u8>>,
 }
 
@@ -1938,6 +2272,7 @@ pub(crate) struct LogRevision {
     pub(crate) space_seq: SpaceSeq,
     pub(crate) visibility_seq: SpaceSeq,
     pub(crate) note: Option<(FolderId, DocClass)>,
+    pub(crate) memory_slot: Option<MemorySlotBinding>,
     attribution: Option<LogAttribution>,
 }
 
@@ -1953,9 +2288,10 @@ impl LogRevision {
         record: crate::runtime::StoredRevisionRecord,
         with_provenance: bool,
     ) -> Self {
-        let (note, attribution) = match record.metadata.payload {
+        let (note, memory_slot, attribution) = match record.metadata.payload {
             RevisionMetadataPayload::Note(meta) => (
                 Some((meta.parent_folder_id, meta.doc_class)),
+                meta.memory_slot,
                 with_provenance.then(|| LogAttribution {
                     slug: meta.slug,
                     title: meta.title,
@@ -1963,13 +2299,14 @@ impl LogRevision {
                     updated_at: meta.logical_updated_at.unwrap_or(record.created_at),
                 }),
             ),
-            _ => (None, None),
+            _ => (None, None, None),
         };
         Self {
             revision_id: record.revision_id,
             space_seq: record.space_seq,
             visibility_seq: record.visibility_seq,
             note,
+            memory_slot,
             attribution,
         }
     }
@@ -1997,6 +2334,8 @@ struct RawChangeLogRow {
     entity_type: String,
     entity_id: String,
     op_kind: String,
+    folder_command: Option<String>,
+    folder_effects: i64,
     rev_id: String,
     lifecycle_state: String,
     doc_class: Option<String>,
@@ -2036,10 +2375,13 @@ async fn load_log_rows_with_budget(
 ) -> Result<(Vec<RawChangeLogRow>, bool), PortError> {
     use futures_util::TryStreamExt;
 
+    // Put the folder guard in the command key. With a separate ON predicate,
+    // SQLite probes the command index for every note in the log.
     let sql = if preload_revisions {
         "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                 cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                cl.lifecycle_state, cl.doc_class, cl.payload_id,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id, cl.folder_effects,
+                cc.command_kind AS folder_command,
                 cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
                 cp.effect_msgpack AS cp_msgpack,
                 r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq,
@@ -2048,6 +2390,9 @@ async fn load_log_rows_with_budget(
                 r.agent_run_id AS rev_run_id, r.restored_from_rev_id AS rev_restored,
                 r.created_at_sec AS rev_sec, r.created_at_nsec AS rev_nsec
          FROM change_log cl
+         LEFT JOIN change_commands cc
+           ON cc.space_id = cl.space_id AND cc.history_incarnation = cl.history_incarnation
+          AND cc.command_id = CASE WHEN cl.entity_type = 'folder' THEN cl.command_id END
          LEFT JOIN change_payloads cp
            ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
          LEFT JOIN revisions r
@@ -2063,10 +2408,14 @@ async fn load_log_rows_with_budget(
     } else {
         "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                 cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                cl.lifecycle_state, cl.doc_class, cl.payload_id,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id, cl.folder_effects,
+                cc.command_kind AS folder_command,
                 cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
                 cp.effect_msgpack AS cp_msgpack
          FROM change_log cl
+         LEFT JOIN change_commands cc
+           ON cc.space_id = cl.space_id AND cc.history_incarnation = cl.history_incarnation
+          AND cc.command_id = CASE WHEN cl.entity_type = 'folder' THEN cl.command_id END
          LEFT JOIN change_payloads cp
            ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
          WHERE cl.space_id = $1 AND cl.history_incarnation = $2
@@ -2098,8 +2447,7 @@ async fn load_log_rows_with_budget(
                     row.get::<Option<String>, _>("cp_codec")
                         .map(|codec| RawChangePayload {
                             codec,
-                            erased_by_purge: row.get::<Option<$int>, _>("cp_erased").unwrap_or(0)
-                                as i32,
+                            erased_by_purge: row.get::<Option<$int>, _>("cp_erased").map(i64::from),
                             effect_msgpack: row.get("cp_msgpack"),
                         });
                 let preloaded_rev = if preload_revisions {
@@ -2146,6 +2494,8 @@ async fn load_log_rows_with_budget(
                     entity_type: row.get("entity_type"),
                     entity_id: row.get("entity_id"),
                     op_kind: row.get("op_kind"),
+                    folder_command: row.get("folder_command"),
+                    folder_effects: i64::from(row.get::<$int, _>("folder_effects")),
                     rev_id: row.get("rev_id"),
                     lifecycle_state: row.get("lifecycle_state"),
                     doc_class: row.get("doc_class"),
@@ -2165,6 +2515,29 @@ async fn load_log_rows_with_budget(
         }),
     }
     Ok((rows, has_more))
+}
+
+/// Validate and decode persisted `change_log.folder_effects` bits.
+pub fn decode_folder_effects(
+    entity_type: &str,
+    bits: i64,
+) -> Result<notarium_core::ports::FolderChangeEffects, PortError> {
+    let effects = u8::try_from(bits)
+        .ok()
+        .and_then(notarium_core::ports::FolderChangeEffects::from_bits)
+        .ok_or_else(|| {
+            internal_not_committed(
+                "corrupt_folder_effects",
+                format!("invalid folder_effects bitmask {bits}"),
+            )
+        })?;
+    if entity_type != "folder" && !effects.is_empty() {
+        return Err(internal_not_committed(
+            "corrupt_folder_effects",
+            "non-folder change_log row cannot carry folder_effects",
+        ));
+    }
+    Ok(effects)
 }
 
 /// Decode the event fields shared by change pages and offline verification.
@@ -2234,14 +2607,21 @@ fn parse_change_kind(op_kind: &str) -> Result<ChangeKind, PortError> {
     }
 }
 
-fn default_effect_for_op(entity_type: &str, op_kind: &str) -> MutationEffect {
+fn default_effect_for_op(
+    entity_type: &str,
+    op_kind: &str,
+    folder_command: Option<&str>,
+) -> MutationEffect {
     match (entity_type, op_kind) {
         (_, "purge" | "move" | "rename") | ("folder", "create" | "trash" | "restore") => {
             MutationEffect::AwaitProjection {
                 reason: AwaitReason::Structural,
             }
         }
-        _ => MutationEffect::NoRelevantEffect,
+        _ => folder_command.map_or(
+            MutationEffect::NoRelevantEffect,
+            default_effect_without_payload,
+        ),
     }
 }
 
@@ -2252,6 +2632,8 @@ fn default_effect_without_payload(command_kind: &str) -> MutationEffect {
         | "move_folder"
         | "rename_folder"
         | "rename_project"
+        | "mark_project"
+        | "set_project_archived"
         | "purge_note"
         | "mint_and_purge" => MutationEffect::AwaitProjection {
             reason: AwaitReason::Structural,
@@ -2271,7 +2653,7 @@ async fn load_decoded_effect_tx(
     command_kind: Option<&str>,
 ) -> Result<MutationEffect, PortError> {
     let space_id = &scope.space_id;
-    let raw: Option<(String, i32, Option<Vec<u8>>)> = match tx {
+    let raw: Option<(String, i64, Option<Vec<u8>>)> = match tx {
         BackendConn::Sqlite(conn) => {
             let r = sqlx::query(
                 "SELECT codec, erased_by_purge, effect_msgpack FROM change_payloads
@@ -2285,7 +2667,7 @@ async fn load_decoded_effect_tx(
             r.map(|row| {
                 (
                     row.get("codec"),
-                    row.get::<i64, _>("erased_by_purge") as i32,
+                    row.get::<i64, _>("erased_by_purge"),
                     row.get("effect_msgpack"),
                 )
             })
@@ -2303,7 +2685,7 @@ async fn load_decoded_effect_tx(
             r.map(|row| {
                 (
                     row.get("codec"),
-                    row.get("erased_by_purge"),
+                    i64::from(row.get::<i32, _>("erased_by_purge")),
                     row.get("effect_msgpack"),
                 )
             })
@@ -2314,16 +2696,18 @@ async fn load_decoded_effect_tx(
         scope,
         payload_id,
         raw.as_ref()
-            .map(|(codec, erased, bytes)| (codec.as_str(), *erased, bytes.as_deref())),
+            .map(|(codec, erased, bytes)| (codec.as_str(), Some(*erased), bytes.as_deref())),
         command_range,
         command_kind,
     )
 }
 
+type RawChangePayloadRef<'a> = (&'a str, Option<i64>, Option<&'a [u8]>);
+
 fn decode_change_payload_row(
     scope: &HistoryScope,
     payload_id: &str,
-    raw: Option<(&str, i32, Option<&[u8]>)>,
+    raw: Option<RawChangePayloadRef<'_>>,
     command_range: CommandSeqRange,
     command_kind: Option<&str>,
 ) -> Result<MutationEffect, PortError> {
@@ -2334,20 +2718,29 @@ fn decode_change_payload_row(
         ));
     };
 
-    // Erased payload => mandatory `PurgeResync` with zero sequence holes in `change_log`!
-    if erased != 0 {
-        return Err(DomainError::validation(ValidationReason::PurgeResync).into());
-    }
-    let Some(bytes) = bytes_opt else {
-        return Err(DomainError::validation(ValidationReason::PurgeResync).into());
-    };
-
     if codec != EFFECT_CODEC_V1 {
         return Err(internal_not_committed(
             "unexpected_change_payload_codec",
             format!("expected {EFFECT_CODEC_V1}, got {codec}"),
         ));
     }
+
+    let bytes = match (erased, bytes_opt) {
+        (Some(0), Some(bytes)) => bytes,
+        (Some(1), None) => {
+            // Erased payload => mandatory `PurgeResync` with zero sequence holes in `change_log`!
+            return Err(DomainError::validation(ValidationReason::PurgeResync).into());
+        }
+        (erased_val, has_bytes) => {
+            return Err(internal_not_committed(
+                "corrupt_change_payload",
+                format!(
+                    "inconsistent change_payloads row '{payload_id}': erased_by_purge={erased_val:?}, has_effect_msgpack={}",
+                    has_bytes.is_some()
+                ),
+            ));
+        }
+    };
 
     let env = EffectEnvelopeV1::decode(bytes)?;
     // Restores rebind the enclosing journal to a new history without rewriting
@@ -2590,41 +2983,76 @@ async fn has_erased_change_payload_in_range_tx(
 ) -> Result<bool, PortError> {
     let after_i64 = after_seq.get() as i64;
     let through_i64 = through_seq.get() as i64;
-    let found: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT 1 FROM change_commands cc
-             INNER JOIN change_payloads cp
+    type PayloadRangeRow = (Option<String>, Option<i64>, i64);
+    let rows: Vec<PayloadRangeRow> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT DISTINCT cp.codec, cp.erased_by_purge,
+                    CASE WHEN cp.effect_msgpack IS NOT NULL THEN 1 ELSE 0 END
+             FROM change_commands cc
+             LEFT JOIN change_payloads cp
                ON cp.space_id = cc.space_id AND cp.payload_id = cc.payload_id
              WHERE cc.space_id = ? AND cc.history_incarnation = ?
                AND cc.last_seq > ? AND cc.first_seq <= ?
-               AND cp.erased_by_purge = 1
-             LIMIT 1",
+               AND cc.payload_id IS NOT NULL
+               AND (cp.payload_id IS NULL OR cp.erased_by_purge <> 0 OR cp.codec <> ? OR cp.effect_msgpack IS NULL)",
         )
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
         .bind(after_i64)
         .bind(through_i64)
-        .fetch_optional(&mut **conn)
+        .bind(EFFECT_CODEC_V1)
+        .fetch_all(&mut **conn)
         .await
         .map_err(|err| internal_not_committed("sqlite_check_erased_range", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT 1::BIGINT FROM change_commands cc
-             INNER JOIN change_payloads cp
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT DISTINCT cp.codec, cp.erased_by_purge::BIGINT,
+                    CASE WHEN cp.effect_msgpack IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END
+             FROM change_commands cc
+             LEFT JOIN change_payloads cp
                ON cp.space_id = cc.space_id AND cp.payload_id = cc.payload_id
              WHERE cc.space_id = $1 AND cc.history_incarnation = $2
                AND cc.last_seq > $3 AND cc.first_seq <= $4
-               AND cp.erased_by_purge = 1
-             LIMIT 1",
+               AND cc.payload_id IS NOT NULL
+               AND (cp.payload_id IS NULL OR cp.erased_by_purge <> 0 OR cp.codec <> $5 OR cp.effect_msgpack IS NULL)",
         )
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
         .bind(after_i64)
         .bind(through_i64)
-        .fetch_optional(&mut **conn)
+        .bind(EFFECT_CODEC_V1)
+        .fetch_all(&mut **conn)
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_check_erased_range", err))?,
     };
-    Ok(found.is_some())
+    let mut erased = false;
+    for (codec_opt, erased_flag_opt, has_msgpack) in rows {
+        let Some(codec) = codec_opt else {
+            return Err(internal_not_committed(
+                "missing_change_payload",
+                "change command references missing change_payloads row",
+            ));
+        };
+        if codec != EFFECT_CODEC_V1 {
+            return Err(internal_not_committed(
+                "corrupt_change_payload",
+                format!("unexpected change payload codec {codec}"),
+            ));
+        }
+        match (erased_flag_opt, has_msgpack != 0) {
+            (Some(1), false) => erased = true,
+            (Some(0), true) => {}
+            _ => {
+                return Err(internal_not_committed(
+                    "corrupt_change_payload",
+                    format!(
+                        "inconsistent change payload erasure state (erased_by_purge={erased_flag_opt:?}, has_msgpack={})",
+                        has_msgpack != 0
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(erased)
 }
 
 pub(crate) async fn has_post_cutoff_purge_of_prior_note_tx(
@@ -2664,25 +3092,32 @@ pub(crate) async fn has_post_cutoff_purge_of_prior_note_tx(
     }
 }
 
-async fn list_note_keys_at_or_below_cutoff_tx(
+async fn seed_note_candidates_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     cutoff: SpaceSeq,
     after_key: Option<&str>,
     limit: i64,
-) -> Result<Vec<String>, PortError> {
+) -> Result<Vec<SeedNoteKey>, PortError> {
     // The enclosing snapshot has checked the space incarnation. Head identity and
     // creation sequence survive edits, trash and purge; revisions supply the state at the cut.
-    const PAGE_SQLITE: &str = "SELECT note_id FROM note_heads
-        WHERE space_id = $1 AND note_id > $2 AND created_seq <= $3
+    const PAGE_SQLITE: &str =
+        "SELECT note_id, parent_folder_id, doc_class, head_rev_id, lifecycle_state,
+        COALESCE(memory_slot_kind='project',FALSE) AS project_memory FROM note_heads
+        WHERE space_id = $1 AND note_id > $2 AND created_seq <= $3 AND lifecycle_state<>'purged'
+          AND NOT EXISTS (SELECT 1 FROM revision_purge_fences p
+                          WHERE p.space_id=$1 AND p.note_id=note_heads.note_id)
         ORDER BY note_id LIMIT $4";
-    const PAGE_PG: &str = "SELECT note_id FROM note_heads
-        WHERE space_id = $1 AND note_id COLLATE \"C\" > $2 AND created_seq <= $3
+    const PAGE_PG: &str = "SELECT note_id, parent_folder_id, doc_class, head_rev_id, lifecycle_state,
+        COALESCE(memory_slot_kind='project',FALSE) AS project_memory FROM note_heads
+        WHERE space_id = $1 AND note_id COLLATE \"C\" > $2 AND created_seq <= $3 AND lifecycle_state<>'purged'
+          AND NOT EXISTS (SELECT 1 FROM revision_purge_fences p
+                          WHERE p.space_id=$1 AND p.note_id=note_heads.note_id)
         ORDER BY note_id COLLATE \"C\" LIMIT $4";
     let after = after_key.unwrap_or(""); // All NoteIds are nonempty.
     let cut = cutoff.get() as i64;
     match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(PAGE_SQLITE)
+        BackendConn::Sqlite(conn) => sqlx::query_as(PAGE_SQLITE)
             .bind(scope.space_id.as_str())
             .bind(after)
             .bind(cut)
@@ -2690,7 +3125,7 @@ async fn list_note_keys_at_or_below_cutoff_tx(
             .fetch_all(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_seed_note_keys", err.to_string())),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(PAGE_PG)
+        BackendConn::Postgres(conn) => sqlx::query_as(PAGE_PG)
             .bind(scope.space_id.as_str())
             .bind(after)
             .bind(cut)
@@ -2738,6 +3173,22 @@ pub(crate) async fn list_thread_keys_at_or_below_cutoff_tx(
     }
 }
 
+#[test]
+fn folder_edits_without_payload_preserve_structural_receipts() {
+    for command in ["mark_project", "set_project_archived"] {
+        assert!(matches!(
+            default_effect_for_op("folder", "edit", Some(command)),
+            MutationEffect::AwaitProjection {
+                reason: AwaitReason::Structural
+            },
+        ));
+    }
+    assert!(matches!(
+        default_effect_for_op("folder", "edit", Some("set_folder_write_lock")),
+        MutationEffect::NoRelevantEffect
+    ));
+}
+
 #[tokio::test]
 async fn change_log_projects_receipts_and_defers_revision_errors() {
     use crate::codec::RevisionMetadataEnvelope;
@@ -2756,6 +3207,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     let mut metadata =
         RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(NoteRevisionMetadata {
             folder_page: false,
+            memory_slot: None,
             note_id: note.clone(),
             parent_folder_id: folder.clone(),
             is_root_child: true,
@@ -2781,7 +3233,8 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
          SELECT ?1 AS space_id, ?2 AS history_incarnation, n AS space_seq, n AS command_first_seq,
                 n AS command_last_seq, 'note' AS entity_type, ?3 AS entity_id, 'edit' AS op_kind,
                 CASE n WHEN 1 THEN ?4 ELSE ?5 END AS rev_id, 'active' AS lifecycle_state,
-                'user-doc' AS doc_class, NULL AS payload_id
+                'user-doc' AS doc_class, NULL AS payload_id, n AS command_id,
+                0 AS folder_effects
          FROM (SELECT 1 AS n UNION ALL SELECT 2)",
     )
     .bind(after.scope.space_id.as_str())
@@ -2811,6 +3264,12 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     .unwrap();
     sqlx::query("CREATE TABLE change_payloads(space_id, payload_id, codec, erased_by_purge, effect_msgpack)")
         .execute(&mut conn).await.unwrap();
+    sqlx::query(
+        "CREATE TABLE change_commands(space_id, history_incarnation, command_id, command_kind)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
 
     let mut tx = BackendConn::Sqlite(&mut conn);
     let through = SpaceSeq::new(2).unwrap();
@@ -2858,7 +3317,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
         sqlx::query(
             "INSERT INTO change_log
              SELECT space_id, history_incarnation, ?1, ?1, ?1, entity_type, entity_id, 'move',
-                    ?2, lifecycle_state, doc_class, payload_id FROM change_log WHERE space_seq = 1",
+                    ?2, lifecycle_state, doc_class, payload_id, ?1, folder_effects FROM change_log WHERE space_seq = 1",
         )
         .bind(i64::from(seq))
         .bind(RevisionId::from_bytes([seq + 8; 16]).as_str())

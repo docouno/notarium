@@ -371,6 +371,7 @@ impl CanonicalStore {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredClaimedJobV1 {
     job: StoredContentJobV1,
     lease_owner: String,
@@ -547,12 +548,14 @@ fn claim_artifacts(
             rev_id: new_revision_id()?,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         }],
         change_payload: None,
         receipt_detail_blob: None,
         receipt_sanitized_blob: Vec::new(),
         receipt_owner_note_ids: Vec::new(),
         response_bytes,
+        receipt_only: false,
     })
 }
 
@@ -1151,12 +1154,14 @@ pub(super) async fn complete_job_impl(
                         rev_id,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: None,
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),

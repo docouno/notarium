@@ -24,8 +24,13 @@ impl ControlService {
         validate_dedup_key(&key)?;
         let caller = key.caller.as_ref().map(|id| id.as_str());
         let budget = OperationBudget::new(ctx.budget.clone());
-        let (mut rtx, auth) = self
-            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+        let (mut rtx, auth, _) = self
+            .open_revalidated_read_with_provider_scope(
+                &budget,
+                &ctx.budget.request,
+                ctx.auth(),
+                super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+            )
             .await?;
         let fast = budget
             .run(
@@ -100,11 +105,17 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let shared = budget
+        let mut mutated = false;
+        let shared = match budget
             .run(
                 async {
                     let auth = self
-                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .revalidate_with_keeper_scope(
+                            tx.inner_mut(),
+                            ctx.auth(),
+                            keeper.as_ref(),
+                            super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+                        )
                         .await?;
                     if !dedup_actor_allowed(&auth, &key.actor) {
                         return Err(DomainError::AccessDenied.into());
@@ -143,6 +154,7 @@ impl ControlService {
                             &key.actor,
                             key.request_key.as_str()
                         )?;
+                        mutated = true;
                     }
                     let effect: AgentEffect = serde_json::from_value(serde_json::Value::String(
                         row.effect,
@@ -157,13 +169,18 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
-        if shared.is_some() {
+            .await
+        {
+            Ok(shared) => shared,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if mutated {
             budget.commit_tx(tx).await?;
         } else {
-            budget
-                .run(tx.rollback(), CommitEffect::NotCommitted)
-                .await?;
+            budget.rollback_tx(tx).await;
         }
         Ok(shared)
     }
@@ -184,6 +201,11 @@ impl ControlService {
         {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
+        notarium_core::ports::mcp_journal::validate_mcp_journal_for_owner(
+            ctx.auth().principal().as_str(),
+            &record.key.operation,
+            &record.safe_result,
+        )?;
         let effect = match serde_json::to_value(record.effect)
             .map_err(|_| invalid(ValidationReason::InvalidState))?
         {
@@ -196,11 +218,17 @@ impl ControlService {
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
         let caller = record.key.caller.as_ref().map(|id| id.as_str());
+        let mut mutated = false;
         let hit = budget
             .run(
                 async {
                     let auth = self
-                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .revalidate_with_keeper_scope(
+                            tx.inner_mut(),
+                            ctx.auth(),
+                            keeper.as_ref(),
+                            super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+                        )
                         .await?;
                     if !dedup_actor_allowed(&auth, &record.key.actor) {
                         return Err(DomainError::AccessDenied.into());
@@ -275,6 +303,7 @@ impl ControlService {
                                         &record.key.actor,
                                         record.key.request_key.as_str()
                                     )?;
+                                    mutated = true;
                                 } else if existing.state == "tentative"
                                     && existing.owner_call.as_deref() != caller
                                 {
@@ -286,6 +315,7 @@ impl ControlService {
                                         &record.key.actor,
                                         record.key.request_key.as_str()
                                     )?;
+                                    mutated = true;
                                 }
                                 let effect: AgentEffect = serde_json::from_value(
                                     serde_json::Value::String(existing.effect),
@@ -306,6 +336,7 @@ impl ControlService {
                                 &record.key.actor,
                                 record.key.request_key.as_str()
                             )?;
+                            mutated = true;
                         }
                         let inserted = execute!(
                             tx.inner_mut(),
@@ -323,6 +354,7 @@ impl ControlService {
                             raw_row.owner_call.as_deref()
                         )?;
                         if inserted > 0 {
+                            mutated = true;
                             return Ok(McpDedupHit {
                                 operation: raw_row.operation,
                                 safe_result: raw_row.safe_result,
@@ -346,8 +378,19 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
-        budget.commit_tx(tx).await?;
+            .await;
+        let hit = match hit {
+            Ok(hit) => hit,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if mutated {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget.rollback_tx(tx).await;
+        }
         Ok(hit)
     }
 
@@ -368,11 +411,12 @@ impl ControlService {
         }
         let budget = OperationBudget::new(ctx.budget);
         let mut tx = self.store.write(budget.clone()).await?;
-        budget
+        let deleted = match budget
             .run(
                 async {
+                    let mut deleted = 0u64;
                     for key in &keys {
-                        execute!(
+                        deleted += execute!(
                             tx.inner_mut(),
                             "DELETE FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative' AND owner_call=$4",
                             "DELETE FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative' AND owner_call=$4";
@@ -382,12 +426,23 @@ impl ControlService {
                             owner_call.as_str()
                         )?;
                     }
-                    Ok::<_, PortError>(())
+                    Ok::<_, PortError>(deleted)
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
-        budget.commit_tx(tx).await?;
+            .await
+        {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if deleted > 0 {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget.rollback_tx(tx).await;
+        }
         Ok(())
     }
 }

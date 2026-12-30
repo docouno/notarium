@@ -3,7 +3,7 @@ use notarium_core::{
     auth::EngineAuthContext,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{FolderId, RevisionId},
+    ids::RevisionId,
     model::{HistoryScope, Lifecycle},
     patch::CarrierEditOrigin,
     ports::{
@@ -18,8 +18,8 @@ use notarium_syntax::{frontmatter, patch};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CanonicalStore, SpaceRecord,
-    catalog::memory::{authorized_slot, initial_carrier},
+    CanonicalStore,
+    catalog::memory::{authorized_slot, initial_carrier, initial_slug},
     codec::{
         MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack, internal_not_committed,
     },
@@ -32,22 +32,19 @@ use super::{
         CommandDeadline, NoteHeadRow, StoredCommittedNoteRevV1, derive_command_identity_spec,
     },
     notes::{
-        CarrierReplacement, analyze_and_prepare_carrier_async, build_carrier_replacement_intent,
-        build_create_note_intent, try_replay_completed_receipt,
+        CarrierReplacement, PreflightOrReplay, analyze_and_prepare_carrier_async,
+        build_carrier_replacement_intent, build_create_note_intent, preflight_or_replay_tx,
     },
 };
 
 const MAX_CONFLICT_RETRIES: usize = 3;
 
-/// The first two fields preserve the legacy receipt layout. Absent metadata
-/// from an old receipt means it appended to an existing note and carried no summary.
 #[derive(Serialize, Deserialize)]
-struct StoredMemoryAppend {
-    value: NoteRevision,
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredMemoryAppend {
+    pub(crate) value: NoteRevision,
     receipt: MutationReceiptToken,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     created: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     summary_updated: bool,
 }
 
@@ -82,6 +79,7 @@ pub(super) async fn append(
     let target = &input.target;
     let note = &target.note.note_id;
     let text = input.text.trim();
+    super::common::require_note_room_preconditions(&request.preconditions)?;
     if text.is_empty()
         || (input.mode == MemoryWriteMode::RequireAbsent
             && request.preconditions != Preconditions::default())
@@ -89,63 +87,68 @@ pub(super) async fn append(
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
 
-    let fingerprint = if input.mode == MemoryWriteMode::RequireExisting && input.summary.is_none() {
-        format!("note={note}\0cat={}\0text={text}", target.category).into_bytes()
-    } else {
-        encode_msgpack(&(
-            "memory-write-v1",
-            note,
-            &target.category,
-            text,
-            &input.summary,
-            input.mode,
-        ))?
-    };
+    let fingerprint = encode_msgpack(&(
+        "memory-write-v1",
+        &target.target,
+        note,
+        &target.category,
+        text,
+        &input.summary,
+        input.mode,
+    ))?;
+    let conditional = input.mode != MemoryWriteMode::CreateIfMissing
+        || request.preconditions != Preconditions::default();
+    let requires_active = input.mode == MemoryWriteMode::RequireExisting
+        || request.preconditions != Preconditions::default();
     let idempotency =
         derive_command_identity_spec(&ctx, &request.identity, "append_memory", &fingerprint)
             .with_preconditions(&request.preconditions)
             .with_confirmed_chat_step(&ctx, "append_memory")
-            .with_policy(ctx.auth(), ReplayPolicy::Memory(target.clone()));
-    if let Some(replayed) = deadline
-        .prepare(&budget, || {
-            try_replay_completed_receipt::<StoredMemoryAppend>(
-                store,
-                ctx.scope(),
-                &idempotency,
-                Some(&budget),
-            )
-        })
-        .await?
-    {
-        return Ok(replayed.into_committed(true));
-    }
-    let can_retry = input.mode == MemoryWriteMode::CreateIfMissing
-        && request.preconditions == Preconditions::default();
+            .with_policy(
+                ctx.auth(),
+                ReplayPolicy::Memory {
+                    target: target.clone(),
+                    conditional,
+                },
+            );
+    let can_retry = !conditional;
     let mut conflicts = 0;
+    let tombstone_race = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
+        tombstone_race.store(false, std::sync::atomic::Ordering::Release);
         ctx.budget.remaining = deadline.remaining(&budget)?;
-        let (space, parent, head) = read_slot(store, &ctx, target.clone()).await?;
+        let auth_pf = ctx.auth().clone();
+        let target_pf = target.clone();
+        let mode_pf = input.mode;
+        let precond_pf = request.preconditions.clone();
+        let (space, parent, head) = match deadline
+            .prepare(&budget, || {
+                preflight_or_replay_tx::<StoredMemoryAppend, _, _>(
+                    store,
+                    &ctx,
+                    &idempotency,
+                    move |tx, space| {
+                        Box::pin(async move {
+                            let (parent, head) =
+                                authorized_slot(tx, &auth_pf, &space, &target_pf, conditional)
+                                    .await?;
+                            let active = head
+                                .as_ref()
+                                .filter(|head| head.lifecycle == Lifecycle::Active);
+                            check_requested_state(active, mode_pf, &precond_pf)?;
+                            Ok((space, parent, head))
+                        })
+                    },
+                )
+            })
+            .await?
+        {
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(slot) => slot,
+        };
         let active = head
             .as_ref()
             .filter(|head| head.lifecycle == Lifecycle::Active);
-        if let Err(error) = check_requested_state(active, input.mode, &request.preconditions) {
-            // An identical command may have committed after the first lookup
-            // and advanced the head to the revision that failed this predicate.
-            if let Some(replayed) = deadline
-                .prepare(&budget, || {
-                    try_replay_completed_receipt::<StoredMemoryAppend>(
-                        store,
-                        ctx.scope(),
-                        &idempotency,
-                        Some(&budget),
-                    )
-                })
-                .await?
-            {
-                return Ok(replayed.into_committed(true));
-            }
-            return Err(error);
-        }
         let base = match active {
             Some(head) => {
                 let digest = head.content_digest.ok_or_else(|| {
@@ -165,7 +168,7 @@ pub(super) async fn append(
         };
         let carrier = prepare_carrier(base, &target.category, text, input.summary.as_deref())?;
         let slug = head.as_ref().map_or_else(
-            || format!("memory-{}", target.category),
+            || initial_slug(target, &space.root_folder_id),
             |head| head.slug.clone(),
         );
         let info = analyze_and_prepare_carrier_async(
@@ -180,7 +183,12 @@ pub(super) async fn append(
         .await?;
         let ticket = deadline
             .prepare(&budget, || {
-                store.stage_blob_for_batch(&space.scope, space.active_epoch, &info.prepared_blob)
+                store.stage_blob_for_batch(
+                    &space.scope,
+                    space.active_epoch,
+                    &info.prepared_blob,
+                    ctx.canonical_effect(),
+                )
             })
             .await?;
 
@@ -221,6 +229,7 @@ pub(super) async fn append(
                         carrier,
                         folder_page: false,
                     },
+                    Some(target.clone()),
                     folded,
                     info,
                     ticket,
@@ -233,6 +242,9 @@ pub(super) async fn append(
             target.clone(),
             prepared_revision,
             input.summary.is_some(),
+            conditional,
+            requires_active,
+            std::sync::Arc::clone(&tombstone_race),
         );
         ctx.budget.remaining = deadline.remaining(&budget)?;
         match deadline
@@ -241,32 +253,28 @@ pub(super) async fn append(
         {
             Ok((stored, replayed)) => return Ok(stored.into_committed(replayed)),
             Err(PortError::Domain(DomainError::RevisionConflict { .. }))
-                if can_retry && conflicts < MAX_CONFLICT_RETRIES =>
+                if (can_retry || tombstone_race.load(std::sync::atomic::Ordering::Acquire))
+                    && conflicts < MAX_CONFLICT_RETRIES =>
             {
                 conflicts += 1;
+            }
+            Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+                if tombstone_race.load(std::sync::atomic::Ordering::Acquire)
+                    || (can_retry
+                        && !crate::catalog::memory::can_read_memory(
+                            ctx.auth(),
+                            &ctx.scope().space_id,
+                        )) =>
+            {
+                return Err(crate::codec::unavailable_retryable(
+                    "memory_write_contention",
+                    "memory slot update contended; retry",
+                    std::time::Duration::from_millis(25),
+                ));
             }
             Err(error) => return Err(error),
         }
     }
-}
-
-async fn read_slot(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    target: ResolvedMemoryTarget,
-) -> Result<(SpaceRecord, FolderId, Option<NoteHeadRow>), PortError> {
-    let auth = ctx.auth().clone();
-    let scope = ctx.scope().clone();
-    store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                let (parent, head) = authorized_slot(tx, &auth, &space, &target).await?;
-                Ok((space, parent, head))
-            })
-        })
-        .await
 }
 
 fn check_requested_state(
@@ -333,12 +341,16 @@ fn prepare_carrier(
     Ok(patch::apply(&carrier, &plan)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_intent(
     mut intent: PreparedWriteIntent,
     auth: EngineAuthContext,
     target: ResolvedMemoryTarget,
     prepared_revision: Option<RevisionId>,
     summary_updated: bool,
+    conditional: bool,
+    requires_active: bool,
+    tombstone_race: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> PreparedWriteIntent {
     let scope: HistoryScope = intent.scope.clone();
     let write_note = intent.execute;
@@ -346,21 +358,35 @@ fn bind_intent(
         Box::pin(async move {
             let space = load_space_record(tx, &scope.space_id).await?;
             space.scope.check(&scope)?;
-            let (_, head) = authorized_slot(tx, &auth, &space, &target).await?;
-            let restarting = head
-                .as_ref()
-                .is_some_and(|head| head.lifecycle == Lifecycle::Trashed);
-            let actual = head.map(|head| head.head_rev_id);
-            if actual != prepared_revision {
-                return Err(actual.map_or_else(|| DomainError::ResourceNotFound.into(), conflict));
-            }
+            let (_, head) = authorized_slot(tx, &auth, &space, &target, conditional).await?;
+            let created = if let Some(expected) = &prepared_revision {
+                let head = head.ok_or(DomainError::ResourceNotFound)?;
+                if requires_active && head.lifecycle != Lifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if head.head_rev_id != *expected {
+                    if head.lifecycle == Lifecycle::Trashed {
+                        tombstone_race.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return Err(conflict(head.head_rev_id));
+                }
+                head.lifecycle == Lifecycle::Trashed
+            } else {
+                if let Some(head) = head {
+                    if head.lifecycle == Lifecycle::Trashed {
+                        tombstone_race.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return Err(conflict(head.head_rev_id));
+                }
+                true
+            };
             let mut artifacts = write_note(tx, item).await?;
             let stored: StoredCommittedNoteRevV1 =
                 decode_msgpack_bounded(&artifacts.response_bytes, MAX_MSGPACK_DECODE_BYTES)?;
             let stored = StoredMemoryAppend {
                 value: stored.value,
                 receipt: stored.receipt,
-                created: prepared_revision.is_none() || restarting,
+                created,
                 summary_updated,
             };
             let bytes = CanonicalStore::encode_command_outcome(&stored)?;
@@ -379,8 +405,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_receipt_replays_without_new_metadata() {
-        let legacy = StoredCommittedNoteRevV1 {
+    fn replay_preserves_the_committed_slot_and_summary() {
+        let append = StoredMemoryAppend {
+            created: true,
+            summary_updated: true,
             value: NoteRevision {
                 note: NoteId::from_bytes([1; 16]),
                 revision: RevisionId::from_bytes([2; 16]),
@@ -394,7 +422,7 @@ mod tests {
             )
             .unwrap(),
         };
-        let bytes = CanonicalStore::encode_command_outcome(&legacy).unwrap();
+        let bytes = CanonicalStore::encode_command_outcome(&append).unwrap();
         let decoded: StoredMemoryAppend =
             decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES).unwrap();
         assert_eq!(
@@ -403,9 +431,9 @@ mod tests {
         );
         let replayed = decoded.into_committed(true);
         assert!(replayed.replayed);
-        assert_eq!(replayed.value.revision, legacy.value);
-        assert_eq!(replayed.receipt, legacy.receipt);
+        assert_eq!(replayed.value.revision, append.value);
+        assert_eq!(replayed.receipt, append.receipt);
         assert_eq!(replayed.value.outcome, MemoryAppendOutcome::Skipped);
-        assert!(!replayed.value.summary_updated);
+        assert!(replayed.value.summary_updated);
     }
 }

@@ -19,22 +19,34 @@ pub struct CatalogNote {
     pub reference: NoteRef,
     pub lifecycle: Lifecycle,
     pub facts: ResourceFacts,
+    pub fixed_memory: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrashedFolderAncestry {
     pub reference: FolderRef,
     pub project: Option<FolderId>,
     pub ancestors: Vec<FolderId>,
+    /// Closest visible ancestor whose entire path to the Space root is active.
+    pub nearest_active_ancestor: Option<FolderId>,
     pub write_locked: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct CatalogFolder {
+    pub project: Option<FolderId>,
     pub reference: FolderRef,
     pub space: Space,
     pub lifecycle: Lifecycle,
     pub ancestor_folders: Vec<FolderId>,
     pub write_locked: bool,
+}
+
+/// When checking write authority, a settled receipt can refer to a folder
+/// that has since been trashed. Its current subtree is still protected.
+#[derive(Clone, Debug)]
+pub enum FolderWriteCheck {
+    Live(RevisionId),
+    Replay,
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +63,7 @@ pub struct EnsureCatalogSpace {
     pub space: CreateSpace,
 }
 
-/// Metadata-only summary of an ability note (`.abilities/*.md` of `DocClass::Skill`)
+/// Metadata-only summary of an ability note (`DocClass::Skill`)
 /// or built-in system ability, used for discovery, activation, and schedule pinning.
 #[derive(Clone, Debug)]
 pub struct AbilitySummary {
@@ -252,7 +264,7 @@ pub trait ScheduleAbilityLease: Send {
 }
 
 /// Implementations check exact identity/placement and return only admitted metadata
-/// from canonical Space, folder, and `.abilities/*.md` catalog state.
+/// from canonical Space, folder and ability catalog state.
 /// Outcome of [`ControlCatalogPort::pin_schedule_abilities_checked`].
 pub enum ScheduleAbilityPin {
     /// All requested abilities were verified, active, healthy, and unshadowed;
@@ -304,8 +316,8 @@ pub trait ControlCatalogPort: Send + Sync {
             Ok(out)
         })
     }
-    /// Verify a batch of candidate project references across admitted Spaces in
-    /// a single read transaction, returning only active visible projects.
+    /// Return only active, visible projects from one consistent snapshot
+    /// across all admitted Spaces. Preserve input order and duplicates.
     fn existing_projects(
         &self,
         ctx: AccountContext,
@@ -376,22 +388,24 @@ pub trait ControlCatalogPort: Send + Sync {
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>>;
     fn project(&self, ctx: SpaceContext, project: FolderRef) -> PortFuture<'_, ProjectInfo>;
+    /// Resolve the Space root only if explicitly marked and currently visible.
+    fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo>;
     /// Look up the active project handle in one admitted Space. A current
     /// exact slug takes precedence over an authorized historical alias.
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo>;
-    /// List active `.abilities/*.md` (`DocClass::Skill`) notes at the Space root
-    /// and (when `project` is `Some`) at `<project>/.abilities/` in one Space.
+    /// List permitted Space abilities and those of the selected project.
+    /// A root project owns `.project-abilities/` alongside the Space's `.abilities/`.
     fn list_space_abilities(
         &self,
         ctx: SpaceContext,
         project: Option<FolderId>,
     ) -> PortFuture<'_, Vec<AbilitySummary>>;
-    /// Scan `.abilities/*.md` folders strictly inside the given projects of one
-    /// Space in a single read transaction without re-scanning the Space root
-    /// `.abilities/` folder.
+    /// Scan only the selected projects' catalogs in one Space, excluding
+    /// the Space-level catalog even when the root project is selected.
     fn list_project_abilities(
         &self,
         ctx: SpaceContext,
@@ -461,6 +475,39 @@ pub trait ControlCatalogPort: Send + Sync {
             let mut out = Vec::with_capacity(identities.len());
             for identity in identities {
                 out.push(self.ability_summary(ctx.clone(), identity).await?);
+            }
+            Ok(out)
+        })
+    }
+    /// Locate all readable note-backed abilities matching a bare `NoteId`
+    /// across the caller's `Skill`-readable Spaces in a single lookup.
+    fn locate_ability_summaries(
+        &self,
+        ctx: AccountContext,
+        note: NoteId,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for (space_id, grant) in ctx.auth().spaces() {
+                if !grant
+                    .read_classes
+                    .contains(&crate::classes::DocClass::Skill)
+                {
+                    continue;
+                }
+                let identity = AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: space_id.clone(),
+                        note_id: note.clone(),
+                    },
+                };
+                match self.ability_summary(ctx.clone(), identity).await {
+                    Ok(summary) => out.push(summary),
+                    Err(PortError::Domain(
+                        crate::DomainError::ResourceNotFound | crate::DomainError::AccessDenied,
+                    )) => {}
+                    Err(err) => return Err(err),
+                }
             }
             Ok(out)
         })
@@ -552,8 +599,9 @@ pub trait ControlCatalogPort: Send + Sync {
         ctx: AccountContext,
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>>;
-    /// Locate a single note across the caller's authorized Spaces in one read.
-    fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote>;
+    /// Locate all active, caller-viewable notes matching `note` across the
+    /// caller's authorized Spaces in one read, ordered by `space_id`.
+    fn locate_notes(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, Vec<CatalogNote>>;
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder>;
     /// Batch-check live visibility for a set of folders across one or more Spaces.
     /// Hidden/purged/unauthorized folders are omitted from the returned set.
@@ -574,15 +622,16 @@ pub trait ControlCatalogPort: Send + Sync {
     ) -> PortFuture<'_, TrashedFolderAncestry> {
         Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
     }
-    /// Authorize a no-op folder mutation (`move_folder`, `rename_folder`,
-    /// `rename_project` with unchanged target) against the folder's live
-    /// ancestry, subtree write locks/classes/abilities, and expected revision.
+    /// Check current ancestry, nested projects, locks, classes, and abilities
+    /// in one read. Live operations also require an active folder at the
+    /// expected revision. Replay only authorizes a previously settled result.
+    /// The physical root subtree always requires a Space-wide grant.
     fn authorize_folder_subtree_write(
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        expected: RevisionId,
-    ) -> PortFuture<'_, ()>;
+        check: FolderWriteCheck,
+    ) -> PortFuture<'_, bool>;
     fn ensure_space(
         &self,
         budget: CallBudget,
@@ -595,12 +644,6 @@ pub trait ControlCatalogPort: Send + Sync {
         scope: HistoryScope,
         lifecycle: SpaceLifecycle,
     ) -> PortFuture<'_, CatalogSpace>;
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: MemoryTarget,
-        category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget>;
     fn inspect_memory_target(
         &self,
         ctx: AccountContext,

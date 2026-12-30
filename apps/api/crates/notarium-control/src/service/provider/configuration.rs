@@ -24,6 +24,7 @@ impl ProviderService {
         request: AccountMutation<NewProviderCredential>,
     ) -> Result<ControlCommit<ProviderCredentialInfo>, PortError> {
         let mut input = request.input;
+        CredentialId::parse(input.id.as_str())?;
         name(&input.name)?;
         injection(&mut input.injection)?;
         secret(input.secret.expose())?;
@@ -49,32 +50,48 @@ impl ProviderService {
                 input.secret,
             )
             .await?;
+        let expected_id = input.id.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate(ctx, command, move |tx, owner, now| {
-            Box::pin(async move {
-                sealed.witness.verify(tx).await?;
-                let row = CredentialsRow {
-                    id: input.id.to_string(),
-                    owner_id: owner.user_id.clone(),
-                    name: input.name,
-                    kind: "provider-header-v1".into(),
-                    secret: sealed.encrypted,
-                    injection: json(&input.injection)?,
-                    disabled_at: None,
-                    rpm: input.limits.requests_per_minute.map(i64::from),
-                    tpm: input.limits.tokens_per_minute.map(|n| n as i64),
-                    consent_epoch: 1,
-                    runtime_epoch: 1,
-                    revision: 0,
-                    created_at: now,
-                    updated_at: now,
-                };
-                let record = TargetRecord::from(row.clone());
-                record.validate()?;
-                record.insert_or_conflict(tx).await?;
-                Ok((credential_info(&row)?, vec![]))
-            })
-        })
+        self.mutate(
+            ctx,
+            command,
+            super::super::authority::ManagerScope::Full,
+            move |_, _, replayed: Option<&ProviderCredentialInfo>| {
+                Box::pin(async move {
+                    if let Some(saved) = replayed
+                        && saved.id != expected_id
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    Ok(())
+                })
+            },
+            move |tx, owner, now| {
+                Box::pin(async move {
+                    sealed.witness.verify(tx).await?;
+                    let row = CredentialsRow {
+                        id: input.id.to_string(),
+                        owner_id: owner.user_id.clone(),
+                        name: input.name,
+                        kind: "provider-header-v1".into(),
+                        secret: sealed.encrypted,
+                        injection: json(&input.injection)?,
+                        disabled_at: None,
+                        rpm: input.limits.requests_per_minute.map(i64::from),
+                        tpm: input.limits.tokens_per_minute.map(|n| n as i64),
+                        consent_epoch: 1,
+                        runtime_epoch: 1,
+                        revision: 0,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    let record = TargetRecord::from(row.clone());
+                    record.validate()?;
+                    record.insert_or_conflict(tx).await?;
+                    Ok((credential_info(&row)?, vec![]))
+                })
+            },
+        )
         .await
     }
     pub async fn update_credential(
@@ -83,6 +100,7 @@ impl ProviderService {
         request: AccountMutation<UpdateProviderCredential>,
     ) -> Result<ControlCommit<ProviderCredentialInfo>, PortError> {
         let mut input = request.input;
+        CredentialId::parse(input.id.as_str())?;
         name(&input.name)?;
         injection(&mut input.injection)?;
         limits(input.limits)?;
@@ -120,8 +138,18 @@ impl ProviderService {
         } else {
             None
         };
+        let expected_id = input.id.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate(ctx,command,move |tx,owner,now| Box::pin(async move {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderCredentialInfo>| {
+            Box::pin(async move {
+                if let Some(saved) = replayed
+                    && saved.id != expected_id
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                Ok(())
+            })
+        },move |tx,owner,now| Box::pin(async move {
             // Preserve users -> provider_resources -> credentials lock order before locking credentials.
             let referencing=rows!(tx,ProviderResourcesRow,fetch_all,"SELECT * FROM provider_resources WHERE credential_id=$1 ORDER BY id","SELECT * FROM v1_control.provider_resources WHERE credential_id=$1 ORDER BY id FOR SHARE";input.id.as_str())?;
             let mut row=credential(tx,input.id.as_str()).await?;
@@ -149,12 +177,13 @@ impl ProviderService {
         request: AccountMutation<DeleteProviderCredential>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
+        CredentialId::parse(input.credential.as_str())?;
         let command = Command::new(
             request.identity,
             "delete-provider-credential",
             (&input.credential, input.expected),
         )?;
-        self.mutate(ctx,command,move |tx,owner,_| Box::pin(async move {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,|_, _, _| Box::pin(async { Ok(()) }),move |tx,owner,_| Box::pin(async move {
             let row=credential(tx,input.credential.as_str()).await?;owned(&owner.user_id,&row.owner_id)?;revision(row.revision,input.expected)?;
             let referenced=rows!(tx,(i64,),fetch_one,"SELECT count(*) FROM provider_resources WHERE credential_id=$1","SELECT count(*) FROM v1_control.provider_resources WHERE credential_id=$1";input.credential.as_str())?.0;
             if referenced!=0 {return Err(invalid(ValidationReason::InvalidState));}
@@ -174,6 +203,10 @@ impl ProviderService {
         ),
         PortError,
     > {
+        ProviderResourceId::parse(spec.id.as_str())?;
+        if let Some(cred) = &spec.credential {
+            CredentialId::parse(cred.as_str())?;
+        }
         name(&spec.name)?;
         limits(spec.limits)?;
         if !(1..=120_000).contains(&spec.timeout_ms) || spec.headers.len() > 16 {
@@ -265,23 +298,39 @@ impl ProviderService {
             "create-provider-resource",
             (resource_info(&row)?, fingerprints),
         )?;
+        let expected_id = ProviderResourceId::parse(&row.id)?;
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate(ctx, command, move |tx, owner, _| {
-            Box::pin(async move {
-                if let Some(id) = &row.credential_id {
-                    let c = credential(tx, id).await?;
-                    owned(&owner.user_id, &c.owner_id)?;
-                    check_injection(&row, &c)?;
-                }
-                for witness in witnesses {
-                    witness.verify(tx).await?;
-                }
-                TargetRecord::from(row.clone())
-                    .insert_or_conflict(tx)
-                    .await?;
-                Ok((resource_info(&row)?, vec![]))
-            })
-        })
+        self.mutate(
+            ctx,
+            command,
+            super::super::authority::ManagerScope::Full,
+            move |_, _, replayed: Option<&ProviderResourceInfo>| {
+                Box::pin(async move {
+                    if let Some(saved) = replayed
+                        && saved.id != expected_id
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    Ok(())
+                })
+            },
+            move |tx, owner, _| {
+                Box::pin(async move {
+                    if let Some(id) = &row.credential_id {
+                        let c = credential(tx, id).await?;
+                        owned(&owner.user_id, &c.owner_id)?;
+                        check_injection(&row, &c)?;
+                    }
+                    for witness in witnesses {
+                        witness.verify(tx).await?;
+                    }
+                    TargetRecord::from(row.clone())
+                        .insert_or_conflict(tx)
+                        .await?;
+                    Ok((resource_info(&row)?, vec![]))
+                })
+            },
+        )
         .await
     }
     pub async fn update_resource(
@@ -303,8 +352,18 @@ impl ProviderService {
                 fingerprints,
             ),
         )?;
+        let expected_id = resource_id.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        let committed = self.mutate(ctx,command,move |tx,owner,now|Box::pin(async move {
+        let committed = self.mutate(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderResourceInfo>| {
+            Box::pin(async move {
+                if let Some(saved) = replayed
+                    && saved.id != expected_id
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                Ok(())
+            })
+        },move |tx,owner,now|Box::pin(async move {
             let old=resource(tx,&row.id).await?;owned(&owner.user_id,&old.owner_id)?;revision(old.revision,input.expected)?;
             if let Some(id)=&row.credential_id {let c=credential(tx,id).await?;owned(&owner.user_id,&c.owner_id)?;check_injection(&row,&c)?;}
             for witness in witnesses {witness.verify(tx).await?;}
@@ -326,13 +385,14 @@ impl ProviderService {
         request: AccountMutation<DeleteProviderResource>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
+        ProviderResourceId::parse(input.resource.as_str())?;
         let resource_id = input.resource.clone();
         let command = Command::new(
             request.identity,
             "delete-provider-resource",
             (&input.resource, input.expected),
         )?;
-        let committed = self.mutate(ctx,command,move |tx,owner,_|Box::pin(async move {
+        let committed = self.mutate(ctx,command,super::super::authority::ManagerScope::Full,|_, _, _| Box::pin(async { Ok(()) }),move |tx,owner,_|Box::pin(async move {
             let row=resource(tx,input.resource.as_str()).await?;owned(&owner.user_id,&row.owner_id)?;revision(row.revision,input.expected)?;
             execute!(tx,"DELETE FROM provider_preferences WHERE resource_id=$1","DELETE FROM v1_control.provider_preferences WHERE resource_id=$1";input.resource.as_str())?;
             execute!(tx,"DELETE FROM provider_attachments WHERE resource_id=$1","DELETE FROM v1_control.provider_attachments WHERE resource_id=$1";input.resource.as_str())?;
@@ -348,13 +408,26 @@ impl ProviderService {
         request: AccountMutation<PutProviderModel>,
     ) -> Result<ControlCommit<ProviderModelInfo>, PortError> {
         let input = request.input;
+        ProviderResourceId::parse(input.resource.as_str())?;
+        ModelProfileId::parse(input.model.id.as_str())?;
         model_spec(&input.model)?;
+        let expected_resource = input.resource.clone();
+        let expected_model = input.model.id.clone();
         let command = Command::new(
             request.identity,
             "put-provider-model",
             (&input.resource, input.expected, &input.model, input.default),
         )?;
-        self.mutate(ctx,command,move |tx,owner,_|Box::pin(async move {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderModelInfo>| {
+            Box::pin(async move {
+                if let Some(saved) = replayed
+                    && (saved.resource != expected_resource || saved.model.id != expected_model)
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                Ok(())
+            })
+        },move |tx,owner,_|Box::pin(async move {
             let mut resource=resource(tx,input.resource.as_str()).await?;owned(&owner.user_id,&resource.owner_id)?;revision(resource.revision,input.expected)?;
             let old=rows!(tx,ProviderModelsRow,fetch_optional,"SELECT * FROM provider_models WHERE resource_id=$1 AND model_id=$2","SELECT * FROM v1_control.provider_models WHERE resource_id=$1 AND model_id=$2";input.resource.as_str(),input.model.id.as_str())?;
             let (kind,dimension)=match input.model.kind {ProviderModelKind::Completion=>("completion",None),ProviderModelKind::Embedding{dimension}=>("embedding",Some(i64::from(dimension)))};
@@ -375,12 +448,14 @@ impl ProviderService {
         request: AccountMutation<DeleteProviderModel>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
+        ProviderResourceId::parse(input.resource.as_str())?;
+        ModelProfileId::parse(input.model.as_str())?;
         let command = Command::new(
             request.identity,
             "delete-provider-model",
             (&input.resource, &input.model, input.expected),
         )?;
-        self.mutate(ctx,command,move |tx,owner,_|Box::pin(async move {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,|_, _, _| Box::pin(async { Ok(()) }),move |tx,owner,_|Box::pin(async move {
             let resource=resource(tx,input.resource.as_str()).await?;owned(&owner.user_id,&resource.owner_id)?;revision(resource.revision,input.expected)?;
             model(tx,input.resource.as_str(),input.model.as_str()).await?;
             execute!(tx,"DELETE FROM provider_preferences WHERE resource_id=$1 AND model_id=$2","DELETE FROM v1_control.provider_preferences WHERE resource_id=$1 AND model_id=$2";input.resource.as_str(),input.model.as_str())?;

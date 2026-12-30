@@ -119,7 +119,7 @@ fn grouping_distinguishes_null_bad_empty_and_absent() {
 }
 
 #[test]
-fn source_filter_keeps_legacy_shaped_relative_paths_and_nearest_project() {
+fn source_filter_resolves_relative_paths_and_nearest_project() {
     let root = FolderId::from_bytes([1; 16]);
     let project = FolderId::from_bytes([2; 16]);
     let path = FolderId::from_bytes([3; 16]);
@@ -134,6 +134,11 @@ fn source_filter_keeps_legacy_shaped_relative_paths_and_nearest_project() {
     assert_eq!(
         resolve_source_folder(&source, &root, None, |_| None),
         Err(DomainError::ResourceNotFound),
+    );
+    source.folder = Some(SourceFolder::Path(path.as_str().to_owned()));
+    assert_eq!(
+        resolve_source_folder(&source, &root, None, |_| None),
+        Err(DomainError::ResourceNotFound)
     );
     source.folder = Some(SourceFolder::Path("Architecture".into()));
     assert_eq!(
@@ -325,6 +330,7 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
         };
         index
             .add_note(IndexNote {
+                partition: crate::index::NotePartition::UnassignedOrdinary,
                 dense,
                 id: &id(ordinal(dense)),
                 header: NoteSortHeader::new(
@@ -346,13 +352,19 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
         scope: scope.clone(),
         seq: cut,
     };
-    let path = layout.space_fast_index(generation, &scope.space_id, cut);
+    let path = layout.space_fast_index_with_nonce(
+        generation,
+        &scope.space_id,
+        cut,
+        "00000000000000000000000000000003",
+    );
     let (handle, _) = index.publish(&path, identity).unwrap();
     let pool = MmapPool::new(NonZeroUsize::new(1).unwrap());
     let mut delta = L0Delta::default();
     let l0_updated = ts(4_023);
     delta
         .replace_note(IndexNote {
+            partition: crate::index::NotePartition::UnassignedOrdinary,
             dense: 2,
             id: &id(ordinal(2)),
             header: NoteSortHeader::new(l0_updated, ts(2), 1, DocClass::UserDoc, Lifecycle::Active),
@@ -412,6 +424,7 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
         })
         .collect();
     let replacement = ProjectedNote {
+        memory_slot: None,
         space_id: scope.space_id.clone(),
         dense_id: 0,
         note_id: id(ordinal(0)),

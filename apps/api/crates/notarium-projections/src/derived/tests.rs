@@ -128,6 +128,7 @@ fn note(scope: &HistoryScope, title: &str, version: u8) -> ProjectedNote {
         title_fold: title.to_lowercase(),
         preview: format!("preview {title}"),
         doc_class: DocClass::UserDoc,
+        memory_slot: None,
         lifecycle: Lifecycle::Active,
         byte_size: 20,
         content_digest: Some(ContentDigest::from_bytes([version; 32])),
@@ -287,21 +288,41 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
 }
 
 async fn test_preview_card_byte_budget(store: &DerivedStore) {
-    use notarium_core::document::MAX_NOTE_TITLE_BYTES;
+    use notarium_core::{
+        document::MAX_NOTE_TITLE_BYTES,
+        model::FolderRef,
+        ports::{MemorySlotBinding, MemoryTarget},
+    };
 
     let history = scope(0x97, 0x98);
     let mut row = note(&history, "short", 1);
+    let binding = MemorySlotBinding {
+        target: MemoryTarget::Project {
+            folder: FolderRef {
+                space_id: history.space_id.clone(),
+                folder_id: root_folder(),
+            },
+        },
+        category: "decisions".into(),
+    };
+    row.doc_class = DocClass::AgentMemory;
+    row.memory_slot = Some(binding.clone());
+    let mut project = folder(&history, None);
+    project.is_project = true;
+    project.project_slug = Some("home".into());
+    project.project_folder_id = Some(root_folder());
     // One physical row expands to repeated result slots. Charge every
-    // UTF-8 byte in each slot, including the path and preview.
+    // UTF-8 byte and the encoded binding in each slot.
     row.title = "ж".repeat(MAX_NOTE_TITLE_BYTES / 2);
     row.title_fold.clone_from(&row.title);
-    let one = row.title.len() + "note.md".len() + row.preview.len();
+    let one =
+        row.title.len() + "note.md".len() + row.preview.len() + encode(&binding).unwrap().len();
     store
         .apply(&SpaceApply {
             expected: None,
             watermark: water(&history, seq(1)),
             mutations: vec![
-                DerivedMutation::UpsertFolder(folder(&history, None)),
+                DerivedMutation::UpsertFolder(project),
                 DerivedMutation::UpsertNote(Box::new(row)),
             ],
         })
@@ -323,6 +344,10 @@ async fn test_preview_card_byte_budget(store: &DerivedStore) {
     assert_eq!(rows[0].as_ref().unwrap().preview, "preview short");
     assert!(rows[1].is_none());
     assert_eq!(rows[2].as_ref().unwrap().path, "note.md");
+    assert_eq!(
+        rows[2].as_ref().unwrap().memory_slot.as_ref(),
+        Some(&binding)
+    );
     let mut remaining = one * 200 - 1;
     assert!(matches!(
         store
@@ -377,7 +402,13 @@ async fn test_list_card_byte_budget(store: &DerivedStore) {
 
     let mut remaining = MAX_BATCH_METADATA_BYTES;
     let rows = store
-        .hydrate_list_rows(&history, seq(1), &[1, 91, 1], &mut remaining)
+        .hydrate_card_rows(
+            &history,
+            seq(1),
+            &[1, 91, 1],
+            &mut remaining,
+            super::CardFields::List,
+        )
         .await
         .unwrap();
     let kinds: Vec<_> = rows
@@ -387,7 +418,7 @@ async fn test_list_card_byte_budget(store: &DerivedStore) {
     assert_eq!(kinds, [Some("table"), None, Some("table")]);
     assert!(matches!(
         store
-            .hydrate_list_rows(&history, seq(1), &[1; 200], &mut remaining)
+            .hydrate_card_rows(&history, seq(1), &[1; 200], &mut remaining, super::CardFields::List)
             .await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::BudgetExceeded
@@ -463,6 +494,63 @@ async fn test_notes_page_byte_budget(store: &DerivedStore) {
         }
         after = ids.last().copied();
     }
+}
+
+async fn test_link_source_batch(store: &DerivedStore) {
+    let history = scope(0x99, 0x9a);
+    assert!(store.watermarks(&history.space_id).await.unwrap().is_none());
+    let mut watermark = water(&history, seq(1));
+    watermark.next_dense_id = 5;
+    let mut mutations = vec![DerivedMutation::UpsertFolder(folder(&history, None))];
+    for id in 1u8..=4 {
+        let mut row = note(&history, "source", 1);
+        row.dense_id = u32::from(id);
+        row.note_id = NoteId::from_bytes([id; 16]);
+        row.slug = format!("source-{id}");
+        row.slug_fold.clone_from(&row.slug);
+        match id {
+            2 => row.lifecycle = Lifecycle::Trashed,
+            3 => {
+                row.doc_class = DocClass::EncryptedNote;
+                row.title.clear();
+                row.title_fold.clear();
+                row.preview.clear();
+            }
+            _ => (),
+        }
+        mutations.push(DerivedMutation::UpsertNote(Box::new(row)));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark,
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let space = &history.space_id;
+    // A moved path can be referenced by active, hidden and missing sources.
+    let links: Vec<_> = (0..200)
+        .map(|i| ProjectedLink {
+            space_id: space.clone(),
+            src_dense_id: 1 + i / 40,
+            link_ord: i % 40,
+            src_folder_id: root_folder(),
+            raw_target: "/move/target".to_owned(),
+            target_kind_tag: 0,
+            dir_norm_prefix: "move".to_owned(),
+            leaf_norm_key: "target".to_owned(),
+            uses_relative_prefix: false,
+            resolved_dense_id: None,
+            resolved_tier: None,
+        })
+        .collect();
+    let (active, work) =
+        crate::measurement::measure(store.active_link_sources(space, &links)).await;
+    assert_eq!(active.unwrap(), [1, 4].into());
+    assert_eq!(work.aggregate.selects, 1);
+    assert_eq!(work.aggregate.rows, 2);
 }
 
 async fn test_replay_link_page_byte_budget(store: &DerivedStore) {
@@ -600,7 +688,7 @@ async fn test_long_lookup_keys(store: &DerivedStore) {
         .unwrap();
     assert_eq!(parent.dense_folder_id, 1);
     let descendants = store
-        .active_descendants(&history, seq(1), &parent.folder_id, &path)
+        .active_descendants(&history, seq(1), &parent.folder_id, &path, None)
         .await
         .unwrap();
     assert_eq!(
@@ -794,7 +882,7 @@ async fn test_storage(store: &DerivedStore) {
         format_version: 1,
         platform_abi: "test".to_owned(),
         publication_id: "test".to_owned(),
-        file_nonce: String::new(),
+        file_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
         size_bytes: 23,
         digest: ContentDigest::from_bytes([42; 32]),
         graph_seq: SpaceSeq::ZERO,
@@ -1178,6 +1266,7 @@ async fn sqlite_projection_state_and_short_reads() {
     test_list_card_byte_budget(&store).await;
     test_preview_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
+    test_link_source_batch(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
@@ -1264,6 +1353,7 @@ async fn postgres_projection_state_and_short_reads() {
     test_list_card_byte_budget(&store).await;
     test_preview_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
+    test_link_source_batch(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;

@@ -101,8 +101,10 @@ impl SearchEngine {
         delivery: QueryDelivery<'_>,
     ) -> Result<SearchResult, PortError> {
         let clock = Clock::new(&ctx.budget)?;
+        // The ranking and retry state is large. Keep it out of the
+        // deadline select and the caller's nested recall future.
         clock
-            .within(self.query_at_cut(ctx, request, delivery, &clock))
+            .within(Box::pin(self.query_at_cut(ctx, request, delivery, &clock)))
             .await
     }
 
@@ -133,6 +135,7 @@ impl SearchEngine {
         let recall = delivery.recall;
         let browse = request.text.trim().is_empty();
         let filtered = request.folder.is_some()
+            || request.exclude_space_service
             || (!request.classes.is_empty() && request.classes != DocClass::all())
             || !matches!(&request.filter.predicate, Predicate::All(items) if items.is_empty());
         let empty_query =
@@ -182,9 +185,9 @@ impl SearchEngine {
             // Authorize target folder BEFORE Space-schema filter validation
             // so inaccessible folders fail ResourceNotFound without revealing schema.
             if let Some(folder) = &request.folder {
-                let _ = snapshot.folder_descendants(folder).await?;
+                let _ = snapshot.enclosing_project(folder).await?;
             }
-            let _ = snapshot.filter_notes(&request.filter).await?;
+            snapshot.validate_filter(&request.filter).await?;
             return Ok(SearchResult {
                 hits: Vec::new(),
                 chat_hits: Vec::new(),
@@ -202,7 +205,7 @@ impl SearchEngine {
         let initial_snapshot = self.projection(&ctx, structural_causal, clock).await?;
         let pinned = self.pin_space(ctx.scope().clone())?;
         let handle = &pinned.handle;
-        let aligned = self
+        let mut aligned = self
             .align(
                 &ctx,
                 &request.causal,
@@ -239,20 +242,45 @@ impl SearchEngine {
         let top_k = usize::from(request.top_k.get());
         let ordinary_limit = search_candidate_limit(top_k);
         let floor = top_k.min(MAX_FALLBACK_FLOOR);
+        let pinned_project = ctx
+            .auth()
+            .spaces()
+            .get(&ctx.scope().space_id)
+            .is_some_and(|grant| grant.project_root.is_some());
+        let recipient = delivery.recipient.filter(|r| r.filters_notes());
+        let placement = notarium_core::ports::NotePlacementFilter {
+            folder: request.folder.as_ref(),
+            exclude_space_service: filter.exclude_space_service,
+        };
+        // The live projection fence checks folder and service membership
+        // without an additional metadata query for a Space-wide reader, and
+        // for a project-pinned or placement-only recipient when the projection
+        // cut matches the live canonical head with no overlay (hydrate_notes
+        // and finish_hits recheck on any concurrent move).
+        let lagging_or_overlay = aligned.base_cut.projected_seq != aligned.cut.canonical_seq
+            || !aligned.overlay.is_empty();
+        let preflight = recipient
+            .is_some_and(|r| r.requires_steady_state_preflight() || lagging_or_overlay)
+            || (pinned_project && aligned.base_cut.projected_seq != aligned.cut.canonical_seq);
         let mut admission = hydrate::NoteAdmission {
+            placement,
             context: &ctx,
             clock,
             cut: &aligned.base_cut,
             overlay: &aligned.overlay,
-            recipient: delivery.recipient.filter(|r| r.filters_notes()),
+            recipient,
+            pinned_project,
+            preflight,
             checked: Default::default(),
+            lost_admission: false,
         };
-        // A recipient may reject an entire ranked prefix. Start at the ordinary
+        let scoped = admission.scoped();
+        // Placement or a recipient may reject an entire ranked prefix. Start at the ordinary
         // candidate limit (plus one overflow witness when widening is possible)
         // and only widen to `RECIPIENT_LIMIT` if recipient filtering actually
         // rejected hits and left fewer than `top_k + 1` admitted candidates.
         const RECIPIENT_LIMIT: usize = search_candidate_limit(PageLimit::MAX as usize);
-        let max_probe_k = if admission.recipient.is_some() {
+        let max_probe_k = if scoped {
             let probe_limit = RECIPIENT_LIMIT + 1;
             filter.nodes.as_ref().map_or(probe_limit, |nodes| {
                 // The base mask bounds distinct indexed notes. Receipts may
@@ -279,9 +307,8 @@ impl SearchEngine {
             .await?,
         );
 
-        let can_widen = admission.recipient.is_some()
-            && ordinary_limit < RECIPIENT_LIMIT
-            && max_probe_k > ordinary_limit + 1;
+        let can_widen =
+            scoped && ordinary_limit < RECIPIENT_LIMIT && max_probe_k > ordinary_limit + 1;
         let initial_cap = if can_widen {
             ordinary_limit
         } else {
@@ -292,10 +319,10 @@ impl SearchEngine {
         } else {
             max_probe_k
         };
-        let initial_fallback = if admission.recipient.is_some() {
-            initial_k
+        let (fallback_trigger, fallback_limit) = if scoped {
+            (initial_k, initial_k)
         } else {
-            floor
+            (floor, initial_k)
         };
         let lexical = lexical_candidates(
             clock,
@@ -305,7 +332,8 @@ impl SearchEngine {
             excluded.clone(),
             request.text.clone(),
             initial_k,
-            initial_fallback,
+            fallback_trigger,
+            fallback_limit,
             filtered,
             overlay_hits.clone(),
         );
@@ -329,245 +357,349 @@ impl SearchEngine {
                 .and_then(|recipient| recipient.query_source_project()),
         });
         let (mut notes, mut vectors) = tokio::try_join!(lexical, vectors)?;
-        let strict_overflow = notes.strict_len > initial_cap;
-        let weak_overflow = !strict_overflow && notes.hits.len() > initial_cap;
-        notes.hits.truncate(initial_cap);
-        notes.strict_len = notes.strict_len.min(initial_cap);
-        let pass1_vector_overflow =
-            initial_k > initial_cap && ranking::trim_vector_window(&mut vectors.hits, initial_cap);
-        let floor_filled = if admission.recipient.is_some()
-            && (notes.hits.len() > notes.strict_len || weak_overflow)
-        {
-            admission.fill_fallback(self, &mut notes, floor).await?
-        } else {
-            false
-        };
-        let pass1_overflow =
-            strict_overflow || pass1_vector_overflow || (weak_overflow && !floor_filled);
         let graph_depth = recall.map_or(0, |recall| recall.graph_depth);
-        let hydrate_limit = if recall.is_some() {
-            top_k
-                .saturating_mul(4)
-                .clamp(32, usize::from(PageLimit::MAX))
-        } else {
-            top_k
-        };
-        let pass1_vectors = if can_widen && pass1_overflow {
-            vectors.hits.clone()
-        } else {
-            Vec::new()
-        };
-        let mut candidates = ranking::fuse(notes.hits, vectors.hits, browse);
-        let mut selected = if graph_depth == 0 {
-            Some(
+        let mut graph_budget = ranking::GraphBudget::new(scoped, graph_depth);
+        // Keep the original ranking inputs until live delivery succeeds. A
+        // live deletion or move can invalidate top-k or the overflow witness
+        // even for unscoped Space-wide queries.
+        let mut retry = Some((notes.clone(), vectors.hits.clone()));
+        loop {
+            let preflight_was_enabled = admission.preflight;
+            let (pass1_overflow, pass1_vector_overflow) = trim_and_fill_window(
+                self,
+                &mut admission,
+                &mut notes,
+                &mut vectors.hits,
+                initial_k,
+                initial_cap,
+                floor,
+            )
+            .await?;
+            let hydrate_limit = if recall.is_some() {
+                top_k
+                    .saturating_mul(4)
+                    .clamp(32, usize::from(PageLimit::MAX))
+            } else {
+                top_k
+            };
+            let pass1_vectors = if can_widen && pass1_overflow {
+                vectors.hits.clone()
+            } else {
+                Vec::new()
+            };
+            let mut candidates = ranking::fuse(notes.hits, vectors.hits, browse);
+            let mut selected = if graph_depth == 0 {
+                Some(
+                    admission
+                        .select(
+                            self,
+                            std::mem::take(&mut candidates).into_iter(),
+                            |candidate| &candidate.note,
+                            hydrate_limit + 1,
+                            can_widen,
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let mut window_truncated = if can_widen { false } else { pass1_overflow };
+            let mut embedder = vectors.embedder.clone();
+            let mut degraded = vectors.degraded;
+
+            let need_widen = if !can_widen || !pass1_overflow {
+                false
+            } else if let Some(direct) = &selected {
+                direct.len() <= top_k
+            } else {
                 admission
                     .select(
                         self,
-                        std::mem::take(&mut candidates).into_iter(),
+                        candidates.iter(),
                         |candidate| &candidate.note,
-                        hydrate_limit + 1,
-                        can_widen,
+                        top_k + 1,
+                        true,
                     )
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let mut window_truncated = if can_widen { false } else { pass1_overflow };
-        let mut embedder = vectors.embedder;
-        let mut degraded = vectors.degraded;
+                    .await?
+                    .len()
+                    <= top_k
+            };
 
-        let need_widen = if !can_widen || !pass1_overflow {
-            false
-        } else if let Some(direct) = &selected {
-            direct.len() <= top_k
-        } else {
-            admission
-                .select(
+            if need_widen {
+                let wide_lexical = lexical_candidates(
+                    clock,
+                    snapshot.clone(),
+                    state.clone(),
+                    filter.clone(),
+                    excluded.clone(),
+                    request.text.clone(),
+                    max_probe_k,
+                    max_probe_k,
+                    max_probe_k,
+                    filtered,
+                    overlay_hits.clone(),
+                );
+                let wide_vectors = async {
+                    if let Some(prepared) = vectors.prepared.as_ref() {
+                        self.widen_prepared_vectors(
+                            prepared,
+                            clock,
+                            snapshot.clone(),
+                            filter.clone(),
+                            excluded.clone(),
+                            max_probe_k,
+                        )
+                        .await
+                    } else {
+                        Ok(VectorCandidates {
+                            hits: Vec::new(),
+                            embedder: embedder.clone(),
+                            degraded,
+                            search_failed: false,
+                            prepared: None,
+                        })
+                    }
+                };
+                let (mut notes, wide_vec) = tokio::try_join!(wide_lexical, wide_vectors)?;
+                if wide_vec.embedder.is_some() {
+                    embedder = wide_vec.embedder;
+                }
+                if wide_vec.degraded.is_some() {
+                    degraded = wide_vec.degraded;
+                }
+                // Fall back to pass-1 vector hits ONLY when widened vector search
+                // actually failed (never merely because `EmbeddingsPending` is set),
+                // and preserve `pass1_vector_overflow` on `window_truncated`.
+                let (mut effective_vectors, vector_probe_k) = if wide_vec.search_failed {
+                    (pass1_vectors, 0)
+                } else {
+                    (wide_vec.hits, max_probe_k)
+                };
+                let (wide_overflow, _) = trim_and_fill_window(
                     self,
-                    candidates.iter(),
-                    |candidate| &candidate.note,
-                    top_k + 1,
-                    true,
+                    &mut admission,
+                    &mut notes,
+                    &mut effective_vectors,
+                    vector_probe_k,
+                    RECIPIENT_LIMIT,
+                    floor,
+                )
+                .await?;
+                window_truncated =
+                    wide_overflow || (wide_vec.search_failed && pass1_vector_overflow);
+                candidates = ranking::fuse(notes.hits, effective_vectors, browse);
+                selected = None;
+            }
+
+            let graph_truncated = if graph_depth != 0 {
+                ranking::expand(
+                    &mut candidates,
+                    snapshot.as_ref(),
+                    self,
+                    &mut admission,
+                    &filter,
+                    &request.filter.predicate,
+                    &mut graph_budget,
                 )
                 .await?
-                .len()
-                <= top_k
-        };
-
-        if need_widen {
-            let wide_lexical = lexical_candidates(
-                clock,
-                snapshot.clone(),
-                state.clone(),
-                filter.clone(),
-                excluded.clone(),
-                request.text.clone(),
-                max_probe_k,
-                max_probe_k,
-                filtered,
-                overlay_hits,
-            );
-            let wide_vectors = async {
-                if let Some(prepared) = vectors.prepared.as_ref() {
-                    self.widen_prepared_vectors(
-                        prepared,
-                        clock,
-                        snapshot.clone(),
-                        filter.clone(),
-                        excluded.clone(),
-                        max_probe_k,
-                    )
-                    .await
-                } else {
-                    Ok(VectorCandidates {
-                        hits: Vec::new(),
-                        embedder: embedder.clone(),
-                        degraded,
-                        search_failed: false,
-                        prepared: None,
-                    })
-                }
-            };
-            let (mut notes, mut wide_vec) = tokio::try_join!(wide_lexical, wide_vectors)?;
-            let strict_overflow = notes.strict_len > RECIPIENT_LIMIT;
-            let weak_overflow = !strict_overflow && notes.hits.len() > RECIPIENT_LIMIT;
-            notes.hits.truncate(RECIPIENT_LIMIT);
-            notes.strict_len = notes.strict_len.min(RECIPIENT_LIMIT);
-            let wide_vector_overflow = max_probe_k > RECIPIENT_LIMIT
-                && ranking::trim_vector_window(&mut wide_vec.hits, RECIPIENT_LIMIT);
-            let floor_filled = if notes.hits.len() > notes.strict_len || weak_overflow {
-                admission.fill_fallback(self, &mut notes, floor).await?
             } else {
                 false
             };
-            if wide_vec.embedder.is_some() {
-                embedder = wide_vec.embedder;
-            }
-            if wide_vec.degraded.is_some() {
-                degraded = wide_vec.degraded;
-            }
-            // Fall back to pass-1 vector hits ONLY when widened vector search
-            // actually failed (never merely because `EmbeddingsPending` is set),
-            // and preserve `pass1_vector_overflow` on `window_truncated`.
-            let (effective_vectors, effective_vector_overflow) = if wide_vec.search_failed {
-                (pass1_vectors, pass1_vector_overflow)
-            } else {
-                (wide_vec.hits, wide_vector_overflow)
+            let selected = match selected {
+                Some(selected) => selected,
+                None => {
+                    admission
+                        .select(
+                            self,
+                            candidates.into_iter(),
+                            |candidate| &candidate.note,
+                            hydrate_limit + 1,
+                            false,
+                        )
+                        .await?
+                }
             };
-            window_truncated =
-                strict_overflow || effective_vector_overflow || (weak_overflow && !floor_filled);
-            candidates = ranking::fuse(notes.hits, effective_vectors, browse);
-            selected = None;
-        }
-
-        let graph_truncated = if graph_depth != 0 {
-            let mut graph_budget =
-                ranking::GraphBudget::new(admission.recipient.is_some(), graph_depth);
-            ranking::expand(
-                &mut candidates,
-                snapshot.as_ref(),
-                self,
-                &mut admission,
-                &filter,
-                &request.filter.predicate,
-                &mut graph_budget,
-            )
-            .await?
-        } else {
-            false
-        };
-        let selected = match selected {
-            Some(selected) => selected,
-            None => {
-                admission
-                    .select(
-                        self,
-                        candidates.into_iter(),
-                        |candidate| &candidate.note,
-                        hydrate_limit + 1,
-                        false,
-                    )
-                    .await?
-            }
-        };
-
-        let (hits, notes_truncated) = self
-            .hydrate_notes(hydrate::Hydration {
-                admission,
-                text: &request.text,
-                selected,
-                embedder,
-                top_k: hydrate_limit,
-                recall_max_notes: usize::from(request.top_k.get()),
-                delivery,
-            })
-            .await?;
-        let (mut chat_hits, chat_truncated, chat_overflow_witness) = if let Some(state) = state
-            .filter(|_| {
-                recall.is_none()
-                    && request.include_chats
-                    && !browse
-                    && !matches!(filter.chat_access, EligibleChatAccess::None)
-            }) {
-            if hits.is_empty() {
-                ctx.budget = clock.remaining()?;
-                self.search_chats(&ctx, clock, &request, snapshot, state, filter)
-                    .await?
-            } else {
-                // Reserve a short tail for final live-visibility verification so
-                // a chat deadline preserves already-hydrated note hits.
-                let mut chat_budget = clock.remaining()?;
-                let reserve = Duration::from_millis(25).min(chat_budget.remaining / 5);
-                if chat_budget.remaining <= reserve {
-                    (Vec::new(), true, None)
-                } else {
-                    chat_budget.remaining -= reserve;
-                    let chat_clock = Clock::new(&chat_budget)?;
-                    ctx.budget = chat_clock.remaining()?;
-                    match chat_clock
-                        .within(self.search_chats(
+            let note_overflow_candidate =
+                selected
+                    .get(hydrate_limit)
+                    .map(|item| hydrate::OverflowNote {
+                        note: item.note.clone(),
+                        cut: aligned.base_cut.projected_seq,
+                        overlay: aligned
+                            .overlay
+                            .get(&item.note)
+                            .and_then(Option::as_ref)
+                            .map(|row| row.document.revision().clone()),
+                    });
+            let (hits, lost, early_overflow) = self
+                .hydrate_notes(hydrate::Hydration {
+                    admission,
+                    can_retry: retry.is_some(),
+                    text: &request.text,
+                    selected,
+                    embedder,
+                    top_k: hydrate_limit,
+                    recall_max_notes: usize::from(request.top_k.get()),
+                    delivery,
+                })
+                .await?;
+            // Prefer an early budget/recall overflow witness so `finish_hits`
+            // validates it live before reporting truncation.
+            let note_overflow = early_overflow.or(note_overflow_candidate);
+            let (mut chat_hits, chat_truncated, chat_overflow_witness, chat_lost) =
+                if let Some(state) = state.clone().filter(|_| {
+                    recall.is_none()
+                        && request.include_chats
+                        && !browse
+                        && !matches!(filter.chat_access, EligibleChatAccess::None)
+                }) {
+                    if hits.is_empty() {
+                        ctx.budget = clock.remaining()?;
+                        self.search_chats(
                             &ctx,
-                            &chat_clock,
+                            clock,
                             &request,
-                            snapshot,
+                            snapshot.clone(),
                             state,
-                            filter,
-                        ))
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(PortError::DeadlineExceeded(_)) => (Vec::new(), true, None),
-                        Err(error) => return Err(error),
+                            filter.clone(),
+                        )
+                        .await?
+                    } else {
+                        // Reserve a short tail for final live-visibility verification so
+                        // a chat deadline preserves already-hydrated note hits.
+                        let mut chat_budget = clock.remaining()?;
+                        let reserve = Duration::from_millis(25).min(chat_budget.remaining / 5);
+                        if chat_budget.remaining <= reserve {
+                            (Vec::new(), true, None, false)
+                        } else {
+                            chat_budget.remaining -= reserve;
+                            let chat_clock = Clock::new(&chat_budget)?;
+                            ctx.budget = chat_clock.remaining()?;
+                            match chat_clock
+                                .within(self.search_chats(
+                                    &ctx,
+                                    &chat_clock,
+                                    &request,
+                                    snapshot.clone(),
+                                    state,
+                                    filter.clone(),
+                                ))
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(PortError::DeadlineExceeded(_)) => {
+                                    (Vec::new(), true, None, false)
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                } else {
+                    (Vec::new(), false, None, false)
+                };
+            let delivery_ctx = ctx.with_staged_taint();
+            let (hits, packing_truncated, delivery_lost) = self
+                .finish_hits(
+                    &delivery_ctx,
+                    clock,
+                    hits,
+                    top_k,
+                    delivery,
+                    &filter.classes,
+                    note_overflow,
+                    &mut chat_hits,
+                    chat_overflow_witness,
+                    placement,
+                    &aligned.cut,
+                )
+                .await?;
+            let note_retry = lost
+                || delivery_lost.notes
+                || (scoped && !preflight_was_enabled && delivery_lost.head_advanced);
+            if note_retry || chat_lost || delivery_lost.chats {
+                // Never re-embed the query or reset the deadline or graph limits.
+                (notes, vectors.hits) = retry
+                    .take()
+                    .ok_or_else(|| invalid(ValidationReason::CursorStale))?;
+                // Refresh the placement of the same receipt revisions. Release
+                // old overlay bodies before re-reading to bound peak memory,
+                // keeping the mask over older indexed versions (including
+                // erased rows) and carrying the remaining hydration byte budget.
+                if !aligned.overlay.is_empty() {
+                    let mut targets = Vec::new();
+                    for (id, slot) in &mut aligned.overlay {
+                        if let Some(row) = slot.take() {
+                            targets.push((id.clone(), row.document.revision().clone()));
+                        }
+                    }
+                    if !targets.is_empty() {
+                        let fresh = self
+                            .load_overlay(
+                                &ctx,
+                                clock,
+                                aligned.base_cut.projected_seq,
+                                targets,
+                                &mut aligned.overlay_budget_remaining,
+                            )
+                            .await?;
+                        aligned.overlay.extend(fresh);
                     }
                 }
+                admission = hydrate::NoteAdmission {
+                    placement,
+                    context: &ctx,
+                    clock,
+                    cut: &aligned.base_cut,
+                    overlay: &aligned.overlay,
+                    recipient,
+                    pinned_project,
+                    // A live mutation or lagging projection already rejected a
+                    // candidate; always run canonical preflight on retry.
+                    preflight: true,
+                    checked: Default::default(),
+                    lost_admission: false,
+                };
+                continue;
             }
-        } else {
-            (Vec::new(), false, None)
-        };
-        let (hits, packing_truncated) = self
-            .finish_hits(
-                &ctx,
-                clock,
+            // A hard note purge invalidates the cut even when zero candidates survive
+            // or hydration was bypassed (e.g. preflight drop or overlay-only hits).
+            // Pure chat redaction does not invalidate note hits already live-verified
+            // before/after chat live-scrubbing unless hydration or retry crossed it.
+            self.ensure_cut_not_purged(&aligned.base_cut)?;
+            if retry.is_none() {
+                self.ensure_cut_not_erased(&aligned.base_cut)?;
+            }
+            ctx.commit_staged_taint(&delivery_ctx);
+            return Ok(SearchResult {
                 hits,
-                top_k,
-                delivery,
-                &mut chat_hits,
-                chat_overflow_witness,
-                aligned.cut.canonical_seq,
-            )
-            .await?;
-        Ok(SearchResult {
-            hits,
-            chat_hits,
-            cut: aligned.cut,
-            degraded,
-            truncated: window_truncated
-                || graph_truncated
-                || notes_truncated
-                || chat_truncated
-                || packing_truncated,
-        })
+                chat_hits,
+                cut: aligned.cut,
+                degraded,
+                truncated: window_truncated
+                    || graph_truncated
+                    || chat_truncated
+                    || packing_truncated,
+            });
+        }
+    }
+
+    fn ensure_cut_not_purged(&self, cut: &SnapshotCut) -> Result<(), PortError> {
+        let fence = self.services.deps.canonical.live_visibility_fence();
+        if fence
+            .retired_floor(&cut.scope)
+            .is_some_and(|floor| cut.projected_seq < floor)
+        {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
+        Ok(())
+    }
+
+    fn ensure_cut_not_erased(&self, cut: &SnapshotCut) -> Result<(), PortError> {
+        let fence = self.services.deps.canonical.live_visibility_fence();
+        if cut.projected_seq < fence.required_erasure_seq(&cut.scope) {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
+        Ok(())
     }
 
     async fn vector_candidates(
@@ -1067,8 +1199,9 @@ pub(super) enum EligibleChatAccess {
 struct Eligible {
     cut: SnapshotCut,
     classes: BTreeSet<DocClass>,
-    project_root: Option<FolderId>,
     grant_root: Option<FolderId>,
+    includes_pins: bool,
+    exclude_space_service: bool,
     folders: Option<BTreeSet<FolderId>>,
     ordinals: Option<Arc<Bitmap>>,
     chat_folders: Option<Arc<Bitmap>>,
@@ -1115,30 +1248,35 @@ impl Eligible {
             && ctx
                 .auth()
                 .has_readonly_abilities_in_space(&cut.scope.space_id);
-        let note_root = root.filter(|_| !includes_pins);
-        let scope_folders = [query.folder.as_ref(), note_root];
+        // StructuralSnapshot already confines folder_descendants/folder_subtree_set
+        // to the caller's project_root when an explicit subfolder is requested.
+        let scope_folder = query
+            .folder
+            .as_ref()
+            .or_else(|| root.filter(|_| !includes_pins));
         // 1. Validate pure caller-side filter syntax BEFORE probing target folder
         //    existence so malformed filters cannot act as a folder existence oracle.
         query
             .filter
             .validate_declared(&std::collections::BTreeMap::new())?;
-        // 2. Authorize target/project folders BEFORE Space-schema filter validation.
-        let mut folders: Option<BTreeSet<FolderId>> = None;
-        for folder in scope_folders.into_iter().flatten() {
-            let descendants: BTreeSet<_> = snapshot
-                .folder_descendants(folder)
-                .await?
-                .into_iter()
-                .collect();
-            if let Some(folders) = &mut folders {
-                folders.retain(|id| descendants.contains(id));
-            } else {
-                folders = Some(descendants);
-            }
-        }
+        // 2. Authorize target/project folder BEFORE Space-schema filter validation.
+        let folders: Option<BTreeSet<FolderId>> = match scope_folder {
+            Some(folder) => Some(
+                snapshot
+                    .folder_descendants(folder)
+                    .await?
+                    .into_iter()
+                    .collect(),
+            ),
+            None => None,
+        };
         // 3. Space-schema filter validation & exact note-set evaluation.
+        // An explicit project subtree also bounds a Keeper with individually
+        // pinned Space skills, including receipt rows not yet in the snapshot.
+        let exclude_space_service = query.exclude_space_service
+            || (includes_pins && root.is_some() && query.folder.is_some());
         let mut nodes = snapshot
-            .filter_note_set(&query.filter)
+            .filter_note_set(&query.filter, exclude_space_service)
             .await?
             .map(|set| dense_node_set_to_bitmap(set, cut.generation))
             .transpose()?;
@@ -1168,7 +1306,7 @@ impl Eligible {
             }
             None => ordinals.clone(),
         };
-        for folder in scope_folders.into_iter().flatten() {
+        if let Some(folder) = scope_folder {
             let mask = dense_node_set_to_bitmap(
                 snapshot.folder_subtree_set(folder).await?,
                 cut.generation,
@@ -1182,8 +1320,9 @@ impl Eligible {
         Ok(Self {
             cut,
             classes,
-            project_root: note_root.cloned(),
             grant_root: root.cloned(),
+            includes_pins,
+            exclude_space_service,
             folders,
             ordinals,
             chat_folders,
@@ -1224,18 +1363,17 @@ impl Eligible {
         })
     }
 
-    /// Resolve provider scope only for a remote target, within the vector deadline.
-    /// Broad searches that include pinned reads outside the Keeper's root return
-    /// `None` so project-only remote embedders fail closed, and folder-narrowed
-    /// Keeper searches never borrow a different project's consent.
+    /// A folder filter on a Space-wide grant can include nested projects.
+    /// Only an exact project grant can use that project's remote consent.
+    /// A Keeper that also reads Space skills must narrow to its project.
     async fn query_project(
         &self,
         snapshot: &dyn StructuralSnapshot,
         folder: Option<&FolderId>,
     ) -> Result<Option<FolderRef>, EmbeddingError> {
-        let project = match (&self.project_root, folder) {
-            (Some(root), _) => Some(root.clone()),
-            (None, Some(folder)) => {
+        let project = match (&self.grant_root, self.includes_pins, folder) {
+            (Some(root), false, _) => Some(root.clone()),
+            (Some(bound), true, Some(folder)) => {
                 let enclosing = snapshot.enclosing_project(folder).await.map_err(|error| {
                     if matches!(error, PortError::DeadlineExceeded(_)) {
                         EmbeddingError::BudgetExceeded
@@ -1243,12 +1381,9 @@ impl Eligible {
                         EmbeddingError::ProviderUnavailable
                     }
                 })?;
-                match (&self.grant_root, enclosing) {
-                    (Some(bound), Some(found)) if found != *bound => None,
-                    (_, found) => found,
-                }
+                enclosing.filter(|project| project == bound)
             }
-            (None, None) => None,
+            _ => None,
         };
         Ok(project.map(|folder_id| FolderRef {
             space_id: self.cut.scope.space_id.clone(),
@@ -1275,6 +1410,7 @@ impl Eligible {
         row: &crate::ports::SearchOverlayNote,
     ) -> bool {
         self.classes.contains(&row.document.class())
+            && !(self.exclude_space_service && row.space_service)
             && self
                 .folders
                 .as_ref()
@@ -1359,6 +1495,30 @@ pub(super) async fn lexical_work_with_retry<T: Send + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn trim_and_fill_window(
+    engine: &SearchEngine,
+    admission: &mut hydrate::NoteAdmission<'_>,
+    notes: &mut RankedLexical,
+    vector_hits: &mut Vec<VectorHit>,
+    probe_k: usize,
+    cap: usize,
+    floor: usize,
+) -> Result<(bool, bool), PortError> {
+    let strict_overflow = notes.strict_len > cap;
+    let weak_overflow = !strict_overflow && notes.hits.len() > cap;
+    notes.hits.truncate(cap);
+    notes.strict_len = notes.strict_len.min(cap);
+    let vector_overflow = probe_k > cap && ranking::trim_vector_window(vector_hits, cap);
+    let floor_filled = if notes.hits.len() > notes.strict_len || weak_overflow {
+        admission.fill_fallback(engine, notes, floor).await?
+    } else {
+        false
+    };
+    let overflow = strict_overflow || vector_overflow || (weak_overflow && !floor_filled);
+    Ok((overflow, vector_overflow))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn lexical_candidates(
     clock: &Clock,
     snapshot: Arc<dyn StructuralSnapshot>,
@@ -1367,16 +1527,24 @@ async fn lexical_candidates(
     excluded: Arc<BTreeSet<NoteId>>,
     text: String,
     candidate_k: usize,
-    fallback_window: usize,
+    fallback_trigger: usize,
+    fallback_limit: usize,
     filtered: bool,
     overlay: Arc<OverlayHits>,
 ) -> Result<RankedLexical, PortError> {
     let Some(state) = state else {
+        let merge_floor = if overlay.strict_len() < fallback_trigger {
+            fallback_limit
+                .min(candidate_k)
+                .max(fallback_trigger.min(candidate_k))
+        } else {
+            0
+        };
         return Ok(overlay.merge(
             Vec::new(),
             Vec::new(),
             candidate_k,
-            fallback_window,
+            merge_floor,
             text.trim().is_empty(),
         ));
     };
@@ -1396,7 +1564,8 @@ async fn lexical_candidates(
             &text,
             &notes_filter,
             candidate_k,
-            fallback_window,
+            fallback_trigger,
+            fallback_limit,
             filtered,
             &overlay,
         )

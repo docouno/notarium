@@ -4,6 +4,13 @@ use crate::store::statements::read_rows;
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL: &str = "SELECT s.* FROM context_set_attachments a INDEXED BY context_attachment_target CROSS JOIN context_sets s WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.set_id=a.set_id AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL: &str = "SELECT s.* FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::service) struct SavedContextSetMeta {
+    owner: PrincipalId,
+    pub(in crate::service) revision: ControlRevision,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -590,12 +597,6 @@ impl ControlService {
                 .await
         }
         .await;
-        #[derive(Clone, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct SavedContextSetMeta {
-            owner: PrincipalId,
-            revision: ControlRevision,
-        }
         let mut tx = self.store.write(budget.clone()).await?;
         let (revision, current_ctx, saved_meta, replayed) = budget.run(async {
             let owner = self.context_manager(tx.inner_mut(), &ctx).await?;
@@ -649,8 +650,8 @@ impl ControlService {
             command.save(tx.inner_mut(), revision, &SavedResult { value: meta.clone(), events: vec![] }, self.clock.now_ms()?).await?;
             Ok((revision, ctx.clone(), meta, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
         let value = if !replayed {
+            budget.commit_tx(tx).await?;
             ContextSetInfo {
                 id: request.input.id,
                 owner: saved_meta.owner,
@@ -661,6 +662,10 @@ impl ControlService {
                 revision: saved_meta.revision,
             }
         } else {
+            // Pure replay wrote nothing in this transaction; release the write
+            // lock without committing an empty transaction and keep subsequent
+            // visibility filtering under `CommitEffect::NotCommitted`.
+            budget.rollback_tx(tx).await;
             budget
                 .run(
                     async {
@@ -686,12 +691,15 @@ impl ControlService {
                             revision: saved_meta.revision,
                         })
                     },
-                    CommitEffect::Unknown,
+                    CommitEffect::NotCommitted,
                 )
-                .await
-                .map_err(post_commit_context_set_read_error)?
+                .await?
         };
-        Ok(ControlCommit { revision, value })
+        Ok(ControlCommit {
+            revision,
+            value,
+            replayed,
+        })
     }
     pub async fn delete_context_set(
         &self,
@@ -733,9 +741,9 @@ impl ControlService {
             BTreeMap::new()
         };
         let mut tx = self.store.write(budget.clone()).await?;
-        let revision = budget.run(async {
+        let (revision, replayed) = budget.run(async {
             let owner = self.context_manager(tx.inner_mut(), &ctx).await?;
-            if let Some((revision, _)) = command.replay::<()>(tx.inner_mut()).await? { return Ok(revision); }
+            if let Some((revision, _)) = command.replay::<()>(tx.inner_mut()).await? { return Ok((revision, true)); }
             let home = observed_home
                 .as_ref()
                 .map(|(_, home)| home.clone())
@@ -757,59 +765,17 @@ impl ControlService {
             execute!(tx.inner_mut(),"DELETE FROM context_sets WHERE set_id=$1","DELETE FROM v1_control.context_sets WHERE set_id=$1";request.input.id.as_str())?;
             let revision = self.bump_context_spaces(tx.inner_mut(), &owner, &spaces).await?;
             command.save(tx.inner_mut(), revision, &SavedResult { value: (), events: vec![] }, self.clock.now_ms()?).await?;
-            Ok(revision)
+            Ok((revision, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: (),
+            replayed,
         })
-    }
-}
-
-fn post_commit_context_set_read_error(error: PortError) -> PortError {
-    let diagnostic = ContentDigest::from_bytes(
-        *blake3::hash(format!("context-set-post-commit-read:{}", error.code()).as_bytes())
-            .as_bytes(),
-    );
-    let make = || {
-        notarium_core::error::OperationalFailure::new(
-            diagnostic,
-            CommitEffect::Unknown,
-            notarium_core::error::RetryAdvice::RetrySameCommand,
-            true,
-        )
-        .expect("same-command retry has durable identity")
-    };
-    match error {
-        PortError::Cancelled(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::Cancelled(f)
-        }
-        PortError::DeadlineExceeded(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::DeadlineExceeded(f)
-        }
-        PortError::Unavailable(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::Unavailable(f)
-        }
-        PortError::Internal(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::Internal(f)
-        }
-        PortError::Cancelled(_) => PortError::Cancelled(make()),
-        PortError::DeadlineExceeded(_) => PortError::DeadlineExceeded(make()),
-        PortError::Unavailable(_) => PortError::Unavailable(make()),
-        PortError::Internal(_) => PortError::Internal(make()),
-        PortError::Domain(_) => PortError::Unavailable(make()),
     }
 }

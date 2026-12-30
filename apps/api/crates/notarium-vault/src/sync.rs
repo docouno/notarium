@@ -32,7 +32,8 @@ use tokio::{
 
 use crate::{
     filesystem::{
-        EntryFingerprint, GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path,
+        EntryFingerprint, GitBusy, ValidatedRoots, VaultDir, random_digest, sync_dir,
+        validate_relative_path,
     },
     journal::{
         Action, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES, PublishPurpose,
@@ -55,13 +56,73 @@ const POLL: Duration = Duration::from_millis(250);
 const MAX_FEED_DEFER: Duration = Duration::from_secs(1);
 const SELECTION: &str = "vault-selection.json";
 
+const PENDING_SELECTION_PREFIX: &str = "vault-selection-pending-";
+const PENDING_SELECTION_SUFFIX: &str = ".json";
+
+fn pending_selection_name(space_id: &notarium_core::ids::SpaceId) -> String {
+    format!(
+        "{PENDING_SELECTION_PREFIX}{}{PENDING_SELECTION_SUFFIX}",
+        crate::paths::digest(space_id.as_str().as_bytes()).to_hex()
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSelection {
+    generation: ContentDigest,
+    selection: SavedVault,
+}
+
+fn remove_pending_selection(roots: &ValidatedRoots, space_id: &notarium_core::ids::SpaceId) {
+    let name = pending_selection_name(space_id);
+    if roots.private_dir().remove_file(&name).is_ok() {
+        let _ = sync_dir(roots.private_dir());
+    }
+}
+
 /// Readable by the host after validating the private root, before reopening
 /// the selected vault. Opening it still revalidates both root capabilities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedVault {
     pub scope: HistoryScope,
     pub root: PathBuf,
     pub root_identity: ContentDigest,
+    pub selection_generation: u64,
+}
+
+impl SavedVault {
+    fn same_target(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.root == other.root
+            && self.root_identity == other.root_identity
+    }
+}
+
+fn max_selection_generation_locked(
+    roots: &ValidatedRoots,
+    existing_saved: Option<&SavedVault>,
+) -> Result<u64, VaultError> {
+    let mut max_gen = existing_saved.map_or(0, |saved| saved.selection_generation);
+    for entry in roots.private_dir().entries().map_err(VaultError::Journal)? {
+        let entry = entry.map_err(VaultError::Journal)?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(PENDING_SELECTION_PREFIX) || !name.ends_with(PENDING_SELECTION_SUFFIX)
+        {
+            continue;
+        }
+        match read_record::<PendingSelection>(roots.private_dir(), name, MAX_ENTRY_BYTES) {
+            Ok(pending) => {
+                max_gen = max_gen.max(pending.selection.selection_generation);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(VaultError::Journal(error)),
+        }
+    }
+    Ok(max_gen)
 }
 
 pub fn saved_vault(roots: &ValidatedRoots) -> Result<Option<SavedVault>, VaultError> {
@@ -71,6 +132,79 @@ pub fn saved_vault(roots: &ValidatedRoots) -> Result<Option<SavedVault>, VaultEr
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Reconciles any interrupted bind or rebind intent recorded in the private
+/// data root against the authoritative SQL binding before the host needs to
+/// open a vault directory. Works even when `roots` was opened without a vault
+/// (e.g. after a first-bind crash or when the previously selected directory
+/// has been deleted).
+pub async fn reconcile_saved_vault(
+    roots: &ValidatedRoots,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+) -> Result<Option<SavedVault>, VaultError> {
+    let _worker_lock = roots.acquire_worker_lock()?;
+    let (_, saved) = reconcile_pending_selection_locked(roots, store, ctx).await?;
+    Ok(saved)
+}
+
+async fn reconcile_pending_selection_locked(
+    roots: &ValidatedRoots,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+) -> Result<(Option<VaultBinding>, Option<SavedVault>), VaultError> {
+    let started = std::time::Instant::now();
+    let mut existing_saved = saved_vault(roots)?;
+    let existing = store.vault_binding_consistent(ctx).await?;
+    let space_id = &ctx.scope().space_id;
+    let pending_name = pending_selection_name(space_id);
+    // Reconcile any interrupted bind/rebind intent for this Space against the
+    // active SQL binding behind the writer barrier so a crash, dropped response,
+    // or cancelled bind after commit heals saved selection automatically without
+    // interfering with pending intents of other Spaces.
+    match read_record::<PendingSelection>(roots.private_dir(), &pending_name, MAX_ENTRY_BYTES) {
+        Ok(pending) => {
+            if pending.selection.scope.space_id != *space_id {
+                return Err(VaultError::Journal(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pending vault selection space mismatch",
+                )));
+            }
+            if ctx.budget.cancellation.is_cancelled() || started.elapsed() >= ctx.budget.remaining {
+                return Err(VaultError::Stopped);
+            }
+            let committed = existing.as_ref().is_some_and(|binding| {
+                binding.generation == pending.generation
+                    && binding.scope == pending.selection.scope
+                    && binding.root_identity == pending.selection.root_identity
+            });
+            if committed
+                && existing_saved.as_ref().is_none_or(|saved| {
+                    pending.selection.selection_generation > saved.selection_generation
+                })
+            {
+                roots.verify_current()?;
+                if ctx.budget.cancellation.is_cancelled()
+                    || started.elapsed() >= ctx.budget.remaining
+                {
+                    return Err(VaultError::Stopped);
+                }
+                write_record(
+                    roots.private_dir(),
+                    SELECTION,
+                    &pending.selection,
+                    MAX_ENTRY_BYTES,
+                )
+                .map_err(VaultError::Journal)?;
+                existing_saved = Some(pending.selection);
+            }
+            remove_pending_selection(roots, space_id);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(VaultError::Journal(error)),
+    }
+    Ok((existing, existing_saved))
 }
 
 pub struct VaultConfig {
@@ -139,6 +273,7 @@ pub struct VaultWork {
     pub parsed_carriers: u64,
     pub pending_intents_examined: u64,
     pub folder_attempts: u64,
+    pub folder_alias_scans: u64,
     pub write_batches: u64,
     /// Handoff rows loaded by the regular worker poll.
     pub polled_handoffs: u64,
@@ -365,7 +500,8 @@ struct Worker<'a> {
     deferred_disk: HashMap<NoteId, PathBuf>,
     handoffs: HandoffTracker,
     has_prior_bindings: bool,
-    resolved_folders: HashMap<(Option<FolderId>, String), FolderId>,
+    resolved_folders:
+        HashMap<(Option<FolderId>, String, notarium_core::classes::DocClass), FolderId>,
     confirmed_edits: HashMap<NoteId, (RevisionId, SpaceSeq)>,
     deferred_feed_since: Option<Instant>,
     #[cfg(feature = "test-support")]
@@ -376,7 +512,7 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     async fn open(
-        roots: &'a ValidatedRoots,
+        roots: &'a Arc<ValidatedRoots>,
         store: CanonicalStore,
         config: VaultConfig,
         stopping: Cancellation,
@@ -387,7 +523,88 @@ impl<'a> Worker<'a> {
         let watcher = VaultWatch::open(vault.path_for_watcher())?;
         roots.verify_current()?;
         let root_identity = file_identity(&vault.root_identity());
-        let existing = store.vault_binding(&config.context).await?;
+        let target_selection = SavedVault {
+            scope: config.context.scope().clone(),
+            root: vault.path_for_watcher().to_owned(),
+            root_identity,
+            selection_generation: u64::MAX,
+        };
+        let selection_bytes = serde_json::to_vec(&target_selection).map_err(|error| {
+            VaultError::Journal(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+        if selection_bytes.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(VaultError::Journal(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vault selection entry exceeds its read limit",
+            )));
+        }
+        let (existing, existing_saved) =
+            reconcile_pending_selection_locked(roots, &store, &config.context).await?;
+        let max_seen = max_selection_generation_locked(roots, existing_saved.as_ref())?;
+        let selection = match &existing_saved {
+            Some(saved)
+                if saved.same_target(&target_selection)
+                    && saved.selection_generation >= max_seen =>
+            {
+                saved.clone()
+            }
+            _ => {
+                let next_gen = max_seen.checked_add(1).ok_or_else(|| {
+                    VaultError::Journal(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vault selection generation overflow",
+                    ))
+                })?;
+                SavedVault {
+                    selection_generation: next_gen,
+                    ..target_selection
+                }
+            }
+        };
+        let reuse_generation = match &existing {
+            Some(binding)
+                if binding.root_identity == root_identity
+                    && &binding.scope == config.context.scope() =>
+            {
+                Some(binding.generation)
+            }
+            Some(_) if !config.replace_binding => return Err(VaultError::BindingChanged),
+            _ => None,
+        };
+        let replaced_binding = existing.as_ref().filter(|_| reuse_generation.is_none());
+        // Clean unfinished private-root temporary files under the worker lock
+        // before mutating SQL bindings so a stray directory or permission error
+        // cannot split SQL state from `vault-selection.json`.
+        crate::journal::clear_unfinished_writes(roots.private_dir())
+            .map_err(VaultError::Journal)?;
+        let prior_displacements = Journal::load_and_clean_prior_displacements(
+            roots.private_dir(),
+            config.context.scope(),
+            reuse_generation,
+            replaced_binding,
+        )
+        .map_err(VaultError::Journal)?;
+        let target_generation = match reuse_generation {
+            Some(generation) => generation,
+            None => random_digest()?,
+        };
+        let notes_gen = Journal::prepare_generation_dir(
+            roots.private_dir(),
+            &config.context.scope().space_id,
+            &target_generation,
+        )
+        .map_err(VaultError::Journal)?;
+        let materials_gen = match ReservedMaterials::prepare_generation_dir(
+            roots.private_dir(),
+            &config.context.scope().space_id,
+            &target_generation,
+        ) {
+            Ok(dir) => dir,
+            Err(error) => {
+                notes_gen.cleanup_empty(roots.private_dir());
+                return Err(VaultError::Journal(error));
+            }
+        };
         let binding = match existing {
             Some(ref binding)
                 if binding.root_identity == root_identity
@@ -395,16 +612,101 @@ impl<'a> Worker<'a> {
             {
                 binding.clone()
             }
-            Some(_) if !config.replace_binding => return Err(VaultError::BindingChanged),
             previous => {
-                store
+                let pending_name = pending_selection_name(&config.context.scope().space_id);
+                let wrote_pending = if existing_saved.as_ref() != Some(&selection) {
+                    let pending = PendingSelection {
+                        generation: target_generation,
+                        selection: selection.clone(),
+                    };
+                    if let Err(error) = write_record(
+                        roots.private_dir(),
+                        &pending_name,
+                        &pending,
+                        MAX_ENTRY_BYTES,
+                    ) {
+                        notes_gen.cleanup_empty(roots.private_dir());
+                        materials_gen.cleanup_empty(roots.private_dir());
+                        return Err(VaultError::Journal(error));
+                    }
+                    true
+                } else {
+                    false
+                };
+                if let Err(error) = roots.verify_current() {
+                    if wrote_pending {
+                        remove_pending_selection(roots, &config.context.scope().space_id);
+                    }
+                    notes_gen.cleanup_empty(roots.private_dir());
+                    materials_gen.cleanup_empty(roots.private_dir());
+                    return Err(error.into());
+                }
+                let roots_check = Arc::clone(roots);
+                let notes_check = notes_gen.clone();
+                let materials_check = materials_gen.clone();
+                let before_commit: Box<dyn Fn() -> Result<(), PortError> + Send + Sync> =
+                    Box::new(move || {
+                        let check = || -> io::Result<()> {
+                            roots_check.verify_current()?;
+                            notes_check.verify(roots_check.private_dir())?;
+                            materials_check.verify(roots_check.private_dir())?;
+                            Ok(())
+                        };
+                        check().map_err(|err| {
+                            PortError::Unavailable(
+                                notarium_core::error::OperationalFailure::new(
+                                    notarium_core::ids::ContentDigest::from_bytes(
+                                        *blake3::hash(err.to_string().as_bytes()).as_bytes(),
+                                    ),
+                                    notarium_core::error::CommitEffect::NotCommitted,
+                                    notarium_core::error::RetryAdvice::Never,
+                                    false,
+                                )
+                                .expect("non-idempotent Never failure is always valid"),
+                            )
+                        })
+                    });
+                match store
                     .bind_vault(
                         config.context.clone(),
                         root_identity,
-                        random_digest()?,
+                        target_generation,
                         previous.map(|binding| binding.generation),
+                        Some(before_commit),
                     )
-                    .await?
+                    .await
+                {
+                    Ok(binding) => binding,
+                    Err(err)
+                        if matches!(
+                            err,
+                            PortError::Unavailable(ref f)
+                                | PortError::Internal(ref f)
+                                | PortError::DeadlineExceeded(ref f)
+                                | PortError::Cancelled(ref f)
+                                if f.effect() == notarium_core::error::CommitEffect::Unknown
+                        ) =>
+                    {
+                        if let Ok(Some(committed)) =
+                            store.vault_binding_consistent(&config.context).await
+                            && committed.generation == target_generation
+                            && committed.root_identity == root_identity
+                            && &committed.scope == config.context.scope()
+                        {
+                            committed
+                        } else {
+                            return Err(err.into());
+                        }
+                    }
+                    Err(err) => {
+                        if wrote_pending {
+                            remove_pending_selection(roots, &config.context.scope().space_id);
+                        }
+                        notes_gen.cleanup_empty(roots.private_dir());
+                        materials_gen.cleanup_empty(roots.private_dir());
+                        return Err(err.into());
+                    }
+                }
             }
         };
         let journal = Journal::open(roots.private_dir(), &binding).map_err(VaultError::Journal)?;
@@ -419,14 +721,11 @@ impl<'a> Worker<'a> {
         let has_prior_bindings = store
             .has_prior_vault_bindings(&config.context, &binding)
             .await?;
-        let selection = SavedVault {
-            scope: binding.scope.clone(),
-            root: vault.path_for_watcher().to_owned(),
-            root_identity,
-        };
-        if saved_vault(roots)?.as_ref() != Some(&selection) {
+        if existing_saved.as_ref() != Some(&selection) {
+            roots.verify_current()?;
             write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)
                 .map_err(VaultError::Journal)?;
+            remove_pending_selection(roots, &config.context.scope().space_id);
         }
         let reserved =
             ReservedMaterials::open(roots.private_dir(), &binding).map_err(
@@ -451,9 +750,6 @@ impl<'a> Worker<'a> {
             reserved
         };
         let known = HashMap::new();
-        let prior_displacements = journal
-            .prior_displacements(roots.private_dir())
-            .map_err(VaultError::Journal)?;
         Ok(Self {
             roots,
             vault,
@@ -706,13 +1002,13 @@ impl<'a> Worker<'a> {
             // A blocked arrival can be removed or moved before its parent
             // name becomes available. Do not retain historical paths.
             for (end, _) in portable.key.match_indices('/') {
-                let key = format!("{}.md", &portable.key[..end]);
-                if let Some(waiting) = self.waiting_for_path.get_mut(&key)
+                let key = &portable.key[..end];
+                if let Some(waiting) = self.waiting_for_path.get_mut(key)
                     && waiting.arrivals.remove(path)
                     && waiting.arrivals.is_empty()
                     && waiting.publication.is_empty()
                 {
-                    self.waiting_for_path.remove(&key);
+                    self.waiting_for_path.remove(key);
                 }
             }
         }
@@ -1041,6 +1337,7 @@ impl<'a> Worker<'a> {
         self.retry_paths.clear();
         self.confirmed_edits.clear();
         self.waiting_for_path.clear();
+        self.resolved_folders.clear();
         self.deferred_feed_since = None;
         let loss = self.watcher.loss();
         // The worker may already have drained pairs while waiting for Git.
@@ -1120,7 +1417,8 @@ impl<'a> Worker<'a> {
             *dirty = unsettled;
             return Ok(false);
         }
-        if !unsettled.is_empty() {
+        if !unsettled.is_empty() || !self.retry_paths.is_empty() {
+            self.resolved_folders.clear();
             self.process_dirty(unsettled).await?;
             if self.watcher.loss() != loss || self.git_busy() {
                 return Ok(false);
@@ -1210,6 +1508,7 @@ impl<'a> Worker<'a> {
         tail.paths.extend(self.retry_paths.drain());
         self.include_move_claims(&mut tail.paths);
         let tail_paths = self.expand_reconcile_paths(tail.paths).await?;
+        self.resolved_folders.clear();
         self.reconcile_disk(tail_paths, tail.renames, true).await?;
         Ok(true)
     }
@@ -1232,6 +1531,10 @@ fn retry_reconciliation(error: &PortError) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::{
+        filesystem::{FileStamp, tests::target_near_path_max},
+        publication,
+    };
     use std::fs;
 
     use notarium_canonical::{
@@ -1255,7 +1558,7 @@ mod tests {
     struct TestEnv {
         _temp: tempfile::TempDir,
         root: PathBuf,
-        roots: ValidatedRoots,
+        roots: Arc<ValidatedRoots>,
         scope: HistoryScope,
         store: CanonicalStore,
         runtime: CanonicalRuntime,
@@ -1307,7 +1610,7 @@ mod tests {
             let root = base.join("markdown");
             fs::create_dir(&root).unwrap();
             let data = DataRoot::new(base.join("private"));
-            let roots = ValidatedRoots::open(&data, Some(&root)).unwrap();
+            let roots = Arc::new(ValidatedRoots::open(&data, Some(&root)).unwrap());
             let mut config =
                 CanonicalConfig::local_default(InstallationId::from_bytes([40; 16]), data);
             if let SqlBackendConfig::Sqlite {
@@ -1448,6 +1751,7 @@ mod tests {
         let desired = crate::journal::DesiredFile {
             note: note.clone(),
             revision: current.note.revision.clone(),
+            ancestors: current.ancestors.clone(),
             carrier_digest: current.carrier_digest,
             disk_digest: crate::paths::digest(bytes2.as_bytes()),
             conversion_path: None,
@@ -1627,6 +1931,7 @@ mod tests {
             note: old_note.clone(),
             revision: RevisionId::from_bytes([72; 16]),
             path: vault_path(Path::new("ghost.md")).unwrap(),
+            ancestors: vec![],
             file: worker
                 .known
                 .values()
@@ -1971,6 +2276,7 @@ mod tests {
         let make_desired = |tag: u8| crate::journal::DesiredFile {
             note: NoteId::from_bytes([tag; 16]),
             revision: RevisionId::from_bytes([tag + 1; 16]),
+            ancestors: vec![],
             carrier_digest: ContentDigest::from_bytes([tag; 32]),
             disk_digest: ContentDigest::from_bytes([tag + 1; 32]),
             conversion_path: None,
@@ -2126,6 +2432,7 @@ mod tests {
                     desired: crate::journal::DesiredFile {
                         note: alpha_id.clone(),
                         revision: RevisionId::from_bytes([114; 16]),
+                        ancestors: vec![],
                         carrier_digest: ContentDigest::from_bytes([114; 32]),
                         disk_digest: ContentDigest::from_bytes([115; 32]),
                         conversion_path: None,
@@ -2247,6 +2554,7 @@ mod tests {
                 crate::journal::DesiredFile {
                     note: alpha_id.clone(),
                     revision: RevisionId::from_bytes([116; 16]),
+                    ancestors: vec![],
                     carrier_digest: crate::paths::digest(body),
                     disk_digest: crate::paths::digest(body),
                     conversion_path: None,
@@ -2733,6 +3041,7 @@ mod tests {
                     desired: crate::journal::DesiredFile {
                         note: a_id.clone(),
                         revision: RevisionId::from_bytes([142; 16]),
+                        ancestors: vec![],
                         carrier_digest: ContentDigest::from_bytes([142; 32]),
                         disk_digest: ContentDigest::from_bytes([143; 32]),
                         conversion_path: None,
@@ -2755,6 +3064,7 @@ mod tests {
                 crate::journal::DesiredFile {
                     note: b_id.clone(),
                     revision: RevisionId::from_bytes([144; 16]),
+                    ancestors: vec![],
                     carrier_digest: crate::paths::digest(body),
                     disk_digest: crate::paths::digest(body),
                     conversion_path: None,
@@ -2850,6 +3160,7 @@ mod tests {
                     desired: crate::journal::DesiredFile {
                         note: note.clone(),
                         revision: RevisionId::from_bytes([151; 16]),
+                        ancestors: vec![],
                         carrier_digest: ContentDigest::from_bytes([151; 32]),
                         disk_digest: ContentDigest::from_bytes([152; 32]),
                         conversion_path: None,
@@ -3069,22 +3380,27 @@ mod tests {
         );
         fs::remove_file(&alias).unwrap();
 
-        // Replacing a folder "note.md/" with a regular file "note.md" while "Note.md" is bound
-        // in `known` under the same lookup key must still scan previous paths under "note.md/".
-        fs::create_dir(env.root.join("note.md")).unwrap();
-        fs::write(env.root.join("note.md/child.md"), "# Child\n").unwrap();
+        // Replacing a folder "folder.md/" with a regular file "folder.md" while
+        // a different case spelling "Folder.md" is cached in `known` under the
+        // same lookup key must still scan previous paths under "folder.md/".
+        fs::create_dir(env.root.join("folder.md")).unwrap();
+        fs::write(env.root.join("folder.md/child.md"), "# Child\n").unwrap();
         let mut dirty = Dirty::default();
         assert!(worker.reconcile_all(&mut dirty).await.unwrap());
-        assert!(worker.known.contains_key("note.md/child.md"));
+        assert!(worker.known.contains_key("folder.md/child.md"));
 
-        fs::remove_dir_all(env.root.join("note.md")).unwrap();
-        fs::write(env.root.join("note.md"), "# Now A File\n").unwrap();
+        let mut alt_case = worker.known["note.md"].clone();
+        alt_case.path = vault_path(Path::new("Folder.md")).unwrap();
+        worker.known.insert("folder.md".into(), alt_case);
+
+        fs::remove_dir_all(env.root.join("folder.md")).unwrap();
+        fs::write(env.root.join("folder.md"), "# Now A File\n").unwrap();
         let expanded = worker
-            .expand(HashSet::from([PathBuf::from("note.md")]))
+            .expand(HashSet::from([PathBuf::from("folder.md")]))
             .await
             .unwrap();
         assert!(
-            expanded.contains(Path::new("note.md/child.md")),
+            expanded.contains(Path::new("folder.md/child.md")),
             "expand must not treat a different case spelling as a known_file fast-path: {expanded:?}"
         );
 
@@ -3118,6 +3434,7 @@ mod tests {
         let desired = crate::journal::DesiredFile {
             note: note.clone(),
             revision: current.note.revision.clone(),
+            ancestors: current.ancestors.clone(),
             carrier_digest: current.carrier_digest,
             disk_digest: crate::paths::digest(bytes2.as_bytes()),
             conversion_path: None,
@@ -3414,6 +3731,106 @@ mod tests {
             .join(worker.binding.generation.to_hex())
     }
 
+    async fn sync_until_watching(worker: &mut Worker<'_>) {
+        let mut dirty = Dirty::default();
+        for _ in 0..4 {
+            if !worker.sync_step(&mut dirty, true).await.unwrap() {
+                assert_eq!(worker.status.borrow().phase, SyncPhase::Watching);
+                return;
+            }
+        }
+        panic!("vault reconciliation did not settle");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_withdrawal_slot_is_local_to_its_active_owner() {
+        use crate::journal::CaptureOwner;
+
+        let env = TestEnv::open().await;
+        let note = env.create("owned", 167, "# Owned\n").await;
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let source = Path::new("owned.md");
+        let file = worker.read_disk(source).unwrap().unwrap();
+        let target = crate::filesystem::tests::oversized_slot_target();
+        let old = worker.known["owned.md"].clone();
+        let active_path = vault_path(&target).unwrap();
+        let active_ancestors = (0..active_path.relative.matches('/').count())
+            .map(|i| {
+                let mut bytes = [0u8; 16];
+                bytes[0] = 0xC0;
+                bytes[12..16].copy_from_slice(&(i as u32).to_be_bytes());
+                FolderId::from_bytes(bytes)
+            })
+            .collect();
+        let active = VaultObservation {
+            path: active_path,
+            ancestors: active_ancestors,
+            ..old.clone()
+        };
+        worker
+            .confirm_observation(Some(old), active.clone(), None)
+            .await
+            .unwrap();
+        let intent = Intent {
+            scope: env.scope.clone(),
+            generation: worker.binding.generation,
+            id: random_digest().unwrap(),
+            target: target.clone(),
+            action: Action::Withdraw {
+                expected: file.stamp,
+                owner: CaptureOwner::Note(note),
+            },
+            disposing: false,
+        };
+        let record = journal_dir(&env, &worker).join(format!("{}.intent", intent.id.to_hex()));
+        fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+        let root = worker.vault.open_dir(Path::new("")).unwrap();
+        drop(worker);
+
+        // Create enough nested directories of `target` to exceed `PATH_MAX` so
+        // `/proc/self/fd` returns `ENAMETOOLONG` during exact probes without
+        // renaming into a 32 KiB path that AppArmor-confined kernels reject.
+        let mut parent = root.try_clone().unwrap();
+        let mut prefix_len = env.root.as_os_str().as_encoded_bytes().len();
+        for name in target.parent().unwrap() {
+            parent.create_dir(name).unwrap();
+            parent = parent.open_dir(name).unwrap();
+            prefix_len += 1 + name.as_encoded_bytes().len();
+            if prefix_len >= libc::PATH_MAX as usize {
+                break;
+            }
+        }
+        assert!(prefix_len >= libc::PATH_MAX as usize);
+        root.remove_file(source).unwrap();
+        let healthy = env.create("healthy", 168, "# Healthy\n").await;
+        let mut worker = env.open_worker().await;
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        sync_until_watching(&mut worker).await;
+        assert_eq!(worker.known["healthy.md"].note, healthy);
+        assert!(env.root.join("healthy.md").is_file());
+        assert_eq!(worker.known[&active.path.key], active);
+        assert_eq!(
+            worker.journal.conflicts()[&active.path.relative].reason,
+            ConflictReason::UnsafePath
+        );
+        let error = worker.vault.entry_kind_exact(&target).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+        // An inconclusive probe must retain the witness. Exercise the
+        // confirmed-present branch separately.
+        assert!(record.is_file());
+        assert!(worker.cancel_withdrawal_at_present_target(&intent).unwrap());
+        assert!(!record.exists());
+        assert!(worker.journal.intent(intent.id).is_none());
+        assert_eq!(
+            worker.journal.conflicts()[&active.path.relative].reason,
+            ConflictReason::UnsafePath
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_publish_recovers_after_a_partial_stage_is_resolved() {
         for complete in [false, true] {
@@ -3440,6 +3857,7 @@ mod tests {
             crate::journal::DesiredFile {
                 note,
                 revision: current.note.revision,
+                ancestors: current.ancestors,
                 carrier_digest: current.carrier_digest,
                 disk_digest: crate::paths::digest(bytes.as_bytes()),
                 conversion_path: None,
@@ -3806,6 +4224,7 @@ mod tests {
             DesiredFile {
                 note: note.clone(),
                 revision: RevisionId::from_bytes([0x99; 16]),
+                ancestors: current.ancestors.clone(),
                 carrier_digest: current.carrier_digest,
                 disk_digest: disk_stamp.digest,
                 conversion_path: None,
@@ -3859,6 +4278,7 @@ mod tests {
             DesiredFile {
                 note: note.clone(),
                 revision: current.note.revision.clone(),
+                ancestors: current.ancestors.clone(),
                 carrier_digest: current.carrier_digest,
                 disk_digest: disk_stamp.digest,
                 conversion_path: None,
@@ -4138,6 +4558,7 @@ mod tests {
             DesiredFile {
                 note: note_a.clone(),
                 revision: RevisionId::from_bytes([0x88; 16]),
+                ancestors: current_a.ancestors.clone(),
                 carrier_digest: current_a.carrier_digest,
                 disk_digest: ContentDigest::from_bytes([0x89; 32]),
                 conversion_path: None,
@@ -4360,6 +4781,7 @@ mod tests {
             DesiredFile {
                 note: successor,
                 revision: minted.value.new_note.revision,
+                ancestors: vec![],
                 carrier_digest: notarium_syntax::content_digest(&cipher),
                 disk_digest: crate::paths::digest(fake_enc.as_bytes()),
                 conversion_path: Some(target.to_owned()),
@@ -4535,6 +4957,7 @@ mod tests {
             DesiredFile {
                 note: successor.clone(),
                 revision: minted.value.new_note.revision,
+                ancestors: vec![],
                 carrier_digest: notarium_syntax::content_digest(&cipher),
                 disk_digest: confirmed_stamp.digest,
                 conversion_path: Some(conv_target.to_owned()),
@@ -4603,6 +5026,7 @@ mod tests {
             DesiredFile {
                 note,
                 revision: note_head.note.revision,
+                ancestors: note_head.ancestors,
                 carrier_digest: note_head.carrier_digest,
                 disk_digest: note_obs.stamp.digest,
                 conversion_path: None,
@@ -4657,6 +5081,7 @@ mod tests {
             DesiredFile {
                 note: note.clone(),
                 revision: head.note.revision,
+                ancestors: head.ancestors,
                 carrier_digest: head.carrier_digest,
                 disk_digest: stamp.digest,
                 conversion_path: Some(old_path.to_owned()),
@@ -5033,6 +5458,7 @@ mod tests {
             DesiredFile {
                 note: other,
                 revision: other_head.note.revision,
+                ancestors: other_head.ancestors,
                 carrier_digest: other_head.carrier_digest,
                 disk_digest: ContentDigest::from_bytes([0xd1; 32]),
                 conversion_path: None,
@@ -5123,6 +5549,7 @@ mod tests {
             DesiredFile {
                 note,
                 revision: head.note.revision,
+                ancestors: head.ancestors,
                 carrier_digest: head.carrier_digest,
                 disk_digest: stamp.digest,
                 conversion_path: None,
@@ -5162,6 +5589,2119 @@ mod tests {
             Some(ConflictReason::ClaimedPurgedIdentity),
             "confirm_installation + complete_withdrawal must preserve ClaimedPurgedIdentity while unresolved purge work exists on another path"
         );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    fn unsafe_withdrawal_path(worker: &Worker<'_>) -> PathBuf {
+        let root = worker.vault.path_for_watcher();
+        let path = target_near_path_max(root, "archive");
+        fs::create_dir_all(root.join(path.parent().unwrap())).unwrap();
+        let error = worker.vault.validate_publication_path(&path).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+        path
+    }
+
+    fn assert_retained_publication(worker: &Worker<'_>, intent: &Intent, path: &Path) {
+        assert!(worker.journal.blocks_input(path));
+        let journal = Journal::open(worker.roots.private_dir(), &worker.binding).unwrap();
+        assert_eq!(
+            journal.conflicts()[path.to_str().unwrap()].reason,
+            ConflictReason::UnsafePath
+        );
+        assert_eq!(journal.intents().count(), 1);
+        assert_eq!(journal.intent(intent.id).unwrap().action, intent.action);
+    }
+
+    // Reconstruct a publication installed before the vault path grew too long.
+    fn record_installation(
+        worker: &mut Worker<'_>,
+        observation: &VaultObservation,
+        purpose: PublishPurpose,
+        expected: Option<FileStamp>,
+        retire: Option<(PathBuf, FileStamp)>,
+    ) -> Intent {
+        let target = PathBuf::from(&observation.path.relative);
+        let installed = worker.read_disk(&target).unwrap().unwrap().stamp;
+        let desired = crate::journal::DesiredFile {
+            note: observation.note.clone(),
+            revision: observation.revision.clone(),
+            ancestors: observation.ancestors.clone(),
+            carrier_digest: observation.carrier_digest,
+            disk_digest: installed.digest,
+            conversion_path: (purpose == PublishPurpose::Conversion).then(|| target.clone()),
+        };
+        worker
+            .journal
+            .plan_intent(
+                target,
+                Action::Publish(Box::new(crate::journal::PublishAction {
+                    desired,
+                    purpose,
+                    expected,
+                    staged: Some(installed),
+                    retire,
+                    abandoned: false,
+                })),
+            )
+            .unwrap()
+    }
+
+    fn conversion_request(scope: &HistoryScope, old: &VaultObservation) -> Mutation<MintAndPurge> {
+        const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+        Mutation {
+            identity: test_identity(scope, 62),
+            preconditions: Preconditions::default(),
+            input: MintAndPurge {
+                old_note: old.note.clone(),
+                expected_revision: old.revision.clone(),
+                new_note: NoteId::from_bytes([62; 16]),
+                new_slug: None,
+                encrypted_carrier: format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n"),
+            },
+        }
+    }
+
+    async fn delete_for_recovery(env: &TestEnv, note: NoteId, disposition: DeleteDisposition) {
+        env.store
+            .delete_note(
+                test_context(&env.scope),
+                Mutation {
+                    identity: test_identity(&env.scope, 63),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote { note, disposition },
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn record_confirmed_move(
+        env: &TestEnv,
+        worker: &mut Worker<'_>,
+        old: &Path,
+    ) -> (VaultObservation, FileStamp, Intent) {
+        let note = env.create("short", 61, "# Original\n").await;
+        worker.materialize(&note).await.unwrap();
+        fs::copy(env.root.join("short.md"), env.root.join(old)).unwrap();
+        let stamp = worker.read_disk(old).unwrap().unwrap().stamp;
+        let observation = worker.known["short.md"].clone();
+        let intent = record_installation(
+            worker,
+            &observation,
+            PublishPurpose::Note,
+            None,
+            Some((old.to_owned(), stamp.clone())),
+        );
+        (observation, stamp, intent)
+    }
+
+    fn assert_retained_move(
+        worker: &Worker<'_>,
+        intent: &Intent,
+        old: &Path,
+        stamp: &FileStamp,
+        target: Option<&VaultObservation>,
+    ) {
+        assert_retained_publication(worker, intent, old);
+        assert_eq!(worker.journal.intent(intent.id), Some(intent));
+        assert!(worker.vault.matches_stamp(old, Some(stamp)).unwrap());
+        let installed = worker
+            .vault
+            .read(&intent.target, publication::MAX_NOTE_BYTES)
+            .unwrap()
+            .map(|file| crate::paths::file_stamp(&file.stamp));
+        assert_eq!(
+            installed.as_ref(),
+            target.map(|observation| &observation.file)
+        );
+        assert!(worker.journal.captures().is_empty());
+        assert!(
+            worker
+                .collect_conflicts()
+                .iter()
+                .all(|issue| issue.reason != ConflictReason::CaptureUnverified)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_move_keeps_its_retirement_witness_when_the_old_slot_is_too_long() {
+        for deleted in [false, true] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = unsafe_withdrawal_path(&worker);
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            assert_retained_move(&worker, &intent, &old, &stamp, Some(&observation));
+            assert_eq!(
+                worker.displaced_owners(&stamp).await.unwrap(),
+                Some(BTreeSet::from([observation.note.clone()]))
+            );
+
+            if deleted {
+                fs::remove_file(env.root.join(&intent.target)).unwrap();
+                assert!(
+                    !publication::is_empty_preparation(worker.vault, &worker.journal, &intent)
+                        .unwrap()
+                );
+            }
+            delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Purge).await;
+            let handoffs =
+                HandoffTracker::load(&env.store, &worker.config.context, &worker.binding)
+                    .await
+                    .unwrap();
+            assert_eq!(handoffs.len(), 1);
+            assert!(handoffs[0].new_note.is_none());
+            assert_eq!(handoffs[0].observation, observation);
+            worker.handoffs.index = disk::index_handoffs(&handoffs);
+            let target = (!deleted).then_some(&observation);
+            for _ in 0..2 {
+                worker.recover_publications(&handoffs).await.unwrap();
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+                worker.apply_handoffs(&handoffs, None).await.unwrap();
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+                assert!(worker.has_unresolved_purge_work(&handoffs[0]));
+                assert_eq!(worker.displaced_owners(&stamp).await.unwrap(), None);
+            }
+            if !deleted {
+                worker.inventory_incomplete = false;
+                worker
+                    .reconcile_disk(HashSet::from([intent.target.clone()]), Vec::new(), false)
+                    .await
+                    .unwrap();
+                assert!(worker.inventory_incomplete);
+                assert_ne!(
+                    worker.journal.conflicts().get("short.md").map(|c| c.reason),
+                    Some(ConflictReason::ClaimedPurgedIdentity)
+                );
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+            }
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_a_confirmed_destination_waits_for_the_original_retirement() {
+        for blocked in [false, true] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = if blocked {
+                unsafe_withdrawal_path(&worker)
+            } else {
+                PathBuf::from("old.md")
+            };
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            if blocked {
+                assert!(worker.recover_confirmed(&intent).await.unwrap());
+            }
+            drop(worker);
+
+            let moved = PathBuf::from("moved.md");
+            fs::rename(env.root.join(&intent.target), env.root.join(&moved)).unwrap();
+            let mut worker = env.open_worker().await;
+            worker
+                .reconcile_disk(
+                    HashSet::from([intent.target.clone(), moved.clone()]),
+                    Vec::new(),
+                    false,
+                )
+                .await
+                .unwrap();
+            let key = &observation.path.key;
+            assert!(worker.waiting_for_path[key].arrivals.contains(&moved));
+            assert!(!worker.retry_paths.contains(&moved));
+            let ctx = test_context(&env.scope);
+            assert_eq!(
+                env.store
+                    .vault_observation_for(&ctx, &worker.binding, &observation.note)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&observation)
+            );
+            assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+            assert!(worker.vault.matches_stamp(&old, Some(&stamp)).unwrap());
+            let live = worker.read_disk(&moved).unwrap().unwrap().stamp;
+            assert!(crate::paths::same_file(&observation.file, &live));
+            assert!(!worker.journal.has_capture_identity(live.identity));
+
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            if blocked {
+                assert_retained_move(&worker, &intent, &old, &stamp, None);
+                assert!(!worker.retry_paths.contains(&moved));
+            } else {
+                assert!(worker.journal.intent(intent.id).is_none());
+                assert!(!env.root.join(&old).exists());
+                assert!(!worker.waiting_for_path.contains_key(key));
+                assert!(worker.retry_paths.contains(&moved));
+            }
+            assert!(worker.journal.captures().is_empty());
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_revision_preserves_a_confirmed_move_back_in_its_slot() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = unsafe_withdrawal_path(&worker);
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+        assert!(worker.recover_confirmed(&intent).await.unwrap());
+        drop(worker);
+
+        // Keep the installed inode in its slot and put identical bytes at
+        // the destination while the watcher is offline.
+        let slot = publication::slot(&intent).unwrap();
+        let target = env.root.join(&intent.target);
+        fs::rename(&target, env.root.join(&slot)).unwrap();
+        fs::copy(env.root.join(&old), &target).unwrap();
+        env.edit(&observation.note, 62, "# Updated\n").await;
+        let mut worker = env.open_worker().await;
+        assert_eq!(
+            publication::stage_status(worker.vault, &intent).unwrap(),
+            publication::StageStatus::Unapplied
+        );
+        worker.materialize(&observation.note).await.unwrap();
+        assert_retained_publication(&worker, &intent, &old);
+        assert!(worker.vault.matches_stamp(&old, Some(&stamp)).unwrap());
+        assert_eq!(
+            worker.journal.conflicts()["short.md"]
+                .preserved_path
+                .as_ref(),
+            Some(&slot)
+        );
+        let saved = worker.read_disk(&slot).unwrap().unwrap().stamp;
+        assert!(crate::paths::same_file(&observation.file, &saved));
+        assert_eq!(
+            fs::read(target).unwrap(),
+            fs::read(env.root.join(slot)).unwrap()
+        );
+        assert!(worker.journal.captures().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_rename_keeps_a_confirmed_move_when_its_destination_disappears() {
+        for back_in_slot in [false, true] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = unsafe_withdrawal_path(&worker);
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            let target = env.root.join(&intent.target);
+            let slot = env.root.join(publication::slot(&intent).unwrap());
+            if back_in_slot {
+                fs::rename(target, &slot).unwrap();
+            } else {
+                fs::remove_file(target).unwrap();
+            }
+            env.store
+                .rename_note(
+                    test_context(&env.scope),
+                    Mutation {
+                        identity: test_identity(&env.scope, 62),
+                        preconditions: Preconditions::default(),
+                        input: RenameNote {
+                            plan: None,
+                            note: observation.note.clone(),
+                            slug: "renamed".into(),
+                            title: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            worker.materialize(&observation.note).await.unwrap();
+            assert_retained_move(&worker, &intent, &old, &stamp, None);
+            assert_eq!(slot.exists(), back_in_slot);
+            assert_eq!(
+                worker.displaced_owners(&stamp).await.unwrap(),
+                Some(BTreeSet::from([observation.note]))
+            );
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identical_atomic_save_keeps_the_move_confirmation_through_trash_and_purge() {
+        for disposition in [DeleteDisposition::Trash, DeleteDisposition::Purge] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = unsafe_withdrawal_path(&worker);
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            drop(worker);
+
+            // Save offline so no pending watcher event can defer materialization.
+            let target = env.root.join(&intent.target);
+            let temp = env.root.join("save.tmp");
+            fs::copy(&target, &temp).unwrap();
+            fs::rename(temp, target).unwrap();
+            let mut worker = env.open_worker().await;
+            let saved = worker.read_disk(&intent.target).unwrap().unwrap().stamp;
+            assert_ne!(file_identity(&saved.identity), observation.file.identity);
+            assert_eq!(saved.digest, observation.file.digest);
+            worker.materialize(&observation.note).await.unwrap();
+            assert!(!worker.deferred.contains(&observation.note));
+            let ctx = test_context(&env.scope);
+            assert_eq!(
+                env.store
+                    .vault_observation_for(&ctx, &worker.binding, &observation.note)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&observation)
+            );
+
+            let purge = matches!(disposition, DeleteDisposition::Purge);
+            delete_for_recovery(&env, observation.note.clone(), disposition).await;
+            let handoffs = HandoffTracker::load(&env.store, &ctx, &worker.binding)
+                .await
+                .unwrap();
+            if purge {
+                assert_eq!(handoffs[0].observation, observation);
+            } else {
+                assert!(handoffs.is_empty());
+                worker.materialize(&observation.note).await.unwrap();
+                assert_eq!(worker.known["short.md"], observation);
+            }
+            worker.recover_publications(&handoffs).await.unwrap();
+            worker.apply_handoffs(&handoffs, None).await.unwrap();
+            assert_retained_publication(&worker, &intent, &old);
+            assert!(worker.vault.matches_stamp(&old, Some(&stamp)).unwrap());
+            assert!(
+                worker
+                    .vault
+                    .matches_stamp(&intent.target, Some(&saved))
+                    .unwrap()
+            );
+            assert_eq!(
+                worker.displaced_owners(&stamp).await.unwrap(),
+                (!purge).then(|| BTreeSet::from([observation.note]))
+            );
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trash_keeps_the_installed_move_and_binding_when_the_old_slot_is_too_long() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = unsafe_withdrawal_path(&worker);
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+        assert!(worker.recover_confirmed(&intent).await.unwrap());
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Trash).await;
+        let ctx = test_context(&env.scope);
+        for target in [Some(&observation), None] {
+            if target.is_none() {
+                fs::remove_file(env.root.join(&intent.target)).unwrap();
+            }
+            worker.materialize(&observation.note).await.unwrap();
+            assert_retained_move(&worker, &intent, &old, &stamp, target);
+            for _ in 0..2 {
+                worker.recover_publications(&[]).await.unwrap();
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+            }
+            assert_eq!(
+                env.store
+                    .vault_observation_for(&ctx, &worker.binding, &observation.note)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&observation)
+            );
+        }
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trash_before_replay_retires_a_confirmed_move_only_after_its_slot_clears() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = Path::new("old.md");
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, old).await;
+        let slot = env.root.join(publication::slot(&intent).unwrap());
+        fs::rename(env.root.join(&intent.target), &slot).unwrap();
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Trash).await;
+
+        worker.materialize(&observation.note).await.unwrap();
+        assert!(slot.exists());
+        assert!(worker.vault.matches_stamp(old, Some(&stamp)).unwrap());
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        assert_eq!(worker.known["short.md"], observation);
+
+        fs::remove_file(slot).unwrap();
+        worker.materialize(&observation.note).await.unwrap();
+        assert!(!env.root.join(old).exists());
+        assert!(!worker.known.contains_key("short.md"));
+        assert!(worker.journal.intents().next().is_none());
+        assert!(worker.journal.captures().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    async fn record_confirmed_replacement(
+        env: &TestEnv,
+        worker: &mut Worker<'_>,
+    ) -> (VaultObservation, Intent, PathBuf) {
+        let note = env.create("short", 61, "# Original\n").await;
+        worker.materialize(&note).await.unwrap();
+        let target = Path::new("short.md");
+        let previous = worker.known["short.md"].clone();
+        let original = worker.read_disk(target).unwrap().unwrap().stamp;
+        env.edit(&note, 62, "# Updated\n").await;
+        let head = env
+            .store
+            .read_vault_note(&worker.config.context, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        let (intent, placement) = worker
+            .place(
+                target.to_owned(),
+                Some(original),
+                crate::journal::DesiredFile {
+                    note,
+                    revision: head.note.revision.clone(),
+                    ancestors: head.ancestors.clone(),
+                    carrier_digest: head.carrier_digest,
+                    disk_digest: crate::paths::digest(bytes.as_bytes()),
+                    conversion_path: None,
+                },
+                PublishPurpose::Note,
+                None,
+                bytes.as_bytes(),
+            )
+            .unwrap()
+            .unwrap();
+        let publication::Placement::Applied {
+            stamp,
+            captured: Some(captured),
+        } = placement
+        else {
+            panic!("expected an in-place replacement");
+        };
+        let observation = VaultObservation {
+            revision: head.note.revision,
+            carrier_digest: head.carrier_digest,
+            file: crate::paths::file_stamp(&stamp),
+            ..previous.clone()
+        };
+        worker
+            .confirm_observation(Some(previous), observation.clone(), None)
+            .await
+            .unwrap();
+
+        (observation, intent, env.root.join(captured.path))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_source_keeps_a_confirmed_replacement_back_in_its_slot() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (observation, intent, slot) = record_confirmed_replacement(&env, &mut worker).await;
+        fs::rename(&slot, env.root.join("displaced")).unwrap();
+        fs::rename(env.root.join(&intent.target), &slot).unwrap();
+        assert_eq!(
+            publication::stage_status(worker.vault, &intent).unwrap(),
+            publication::StageStatus::Unapplied
+        );
+        for purge in [false, true] {
+            if purge {
+                delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Purge).await;
+            }
+            assert!(
+                !worker
+                    .release_changed_source(&observation.note, &intent.target, None)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+            let stage = publication::slot(&intent).unwrap();
+            let saved = worker.read_disk(&stage).unwrap().unwrap().stamp;
+            assert!(crate::paths::same_file(&observation.file, &saved));
+            assert!(worker.journal.captures().is_empty());
+        }
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_cleans_the_displaced_slot_of_a_deleted_confirmed_replacement() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (observation, intent, slot) = record_confirmed_replacement(&env, &mut worker).await;
+        fs::remove_file(env.root.join(&intent.target)).unwrap();
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Purge).await;
+        let handoffs = HandoffTracker::load(&env.store, &worker.config.context, &worker.binding)
+            .await
+            .unwrap();
+        assert_eq!(handoffs[0].observation, observation);
+        assert!(worker.has_unresolved_purge_work(&handoffs[0]));
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert!(!slot.exists());
+        assert!(worker.journal.intent(intent.id).is_none());
+        assert!(worker.journal.captures().is_empty());
+        assert!(!worker.has_unresolved_purge_work(&handoffs[0]));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trash_keeps_the_replacement_confirmation_until_the_displaced_file_returns() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (observation, intent, slot) = record_confirmed_replacement(&env, &mut worker).await;
+        fs::remove_file(env.root.join(&intent.target)).unwrap();
+        let displaced = env.root.join("displaced");
+        fs::rename(&slot, &displaced).unwrap();
+        fs::write(&slot, "# Other file\n").unwrap();
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Trash).await;
+        worker.materialize(&observation.note).await.unwrap();
+        assert_eq!(worker.known["short.md"], observation);
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        assert_eq!(fs::read_to_string(&slot).unwrap(), "# Other file\n");
+
+        fs::rename(displaced, &slot).unwrap();
+        worker.materialize(&observation.note).await.unwrap();
+        assert!(!slot.exists());
+        assert!(worker.journal.intent(intent.id).is_none());
+        assert!(worker.journal.captures().is_empty());
+        assert!(!worker.known.contains_key("short.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_handoff_confirms_a_deleted_move_and_retires_its_accessible_source() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = Path::new("old.md");
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, old).await;
+        let slot = publication::slot(&intent).unwrap();
+        fs::rename(env.root.join(&intent.target), env.root.join(&slot)).unwrap();
+        delete_for_recovery(&env, observation.note, DeleteDisposition::Purge).await;
+        let handoffs = HandoffTracker::load(&env.store, &worker.config.context, &worker.binding)
+            .await
+            .unwrap();
+
+        // A confirmed destination can reappear in its own slot. It must not
+        // be discarded as an unapplied stage together with the source proof.
+        assert_eq!(
+            publication::stage_status(worker.vault, &intent).unwrap(),
+            publication::StageStatus::Unapplied
+        );
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert!(env.root.join(&slot).exists());
+        assert!(worker.vault.matches_stamp(old, Some(&stamp)).unwrap());
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        assert!(worker.journal.captures().is_empty());
+        fs::remove_file(env.root.join(slot)).unwrap();
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert!(!env.root.join(old).exists());
+        assert!(!worker.journal.blocks_input(old));
+        assert!(worker.journal.intents().next().is_none());
+        assert!(worker.journal.captures().is_empty());
+        assert!(!worker.has_unresolved_purge_work(&handoffs[0]));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conversion_replay_stays_pending_when_the_retirement_slot_is_too_long() {
+        let env = TestEnv::open().await;
+        let note = env.create("short", 61, "# Original\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = unsafe_withdrawal_path(&worker);
+        let target = Path::new("short.md");
+        fs::copy(env.root.join(target), env.root.join(&old)).unwrap();
+        let stamp = worker.read_disk(&old).unwrap().unwrap().stamp;
+        let request = conversion_request(&env.scope, &worker.known["short.md"]);
+        worker.convert(request.clone()).await.unwrap();
+
+        let observation = worker.known["short.md"].clone();
+        assert_eq!(observation.note, request.input.new_note);
+        // Model a conversion journal entry with both a capture and a retirement.
+        fs::write(env.root.join("displaced"), "# Displaced\n").unwrap();
+        let displaced = worker.read_disk(Path::new("displaced")).unwrap().unwrap();
+        let intent = record_installation(
+            &mut worker,
+            &observation,
+            PublishPurpose::Conversion,
+            Some(displaced.stamp),
+            Some((old.clone(), stamp)),
+        );
+        let slot = env.root.join(publication::slot(&intent).unwrap());
+        fs::rename(env.root.join("displaced"), &slot).unwrap();
+
+        assert!(worker.recover_confirmed(&intent).await.unwrap());
+        assert!(!slot.exists());
+        assert_retained_publication(&worker, &intent, &old);
+        assert!(worker.has_pending_cleanup(&note, &request.input.new_note));
+        assert_eq!(
+            worker.convert(request).await.unwrap().publication,
+            ConversionPublication::Pending
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    async fn replace_bound_file_near_path_max(
+        env: &TestEnv,
+        worker: &mut Worker<'_>,
+    ) -> (VaultObservation, FileStamp) {
+        let note = env.create("short", 61, "# Original\n").await;
+        worker.materialize(&note).await.unwrap();
+        let target = unsafe_withdrawal_path(worker);
+        let source = env.root.join("short.md");
+        fs::rename(&source, env.root.join(&target)).unwrap();
+        let previous = worker.known["short.md"].clone();
+        let old_path = vault_path(&target).unwrap();
+        let old_ancestors = (0..old_path.relative.matches('/').count())
+            .map(|i| {
+                let mut bytes = [0u8; 16];
+                bytes[0] = 0xD0;
+                bytes[12..16].copy_from_slice(&(i as u32).to_be_bytes());
+                FolderId::from_bytes(bytes)
+            })
+            .collect();
+        let old = VaultObservation {
+            path: old_path,
+            ancestors: old_ancestors,
+            ..previous.clone()
+        };
+        worker
+            .confirm_observation(Some(previous), old.clone(), None)
+            .await
+            .unwrap();
+        let original = worker.read_disk(&target).unwrap().unwrap().stamp;
+        fs::copy(env.root.join(&target), &source).unwrap();
+        fs::rename(source, env.root.join(&target)).unwrap();
+        (old, original)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trashed_installation_keeps_the_sql_observation_when_withdrawal_is_unsafe() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (old, original) = replace_bound_file_near_path_max(&env, &mut worker).await;
+        let target = Path::new(&old.path.relative);
+        let intent = record_installation(
+            &mut worker,
+            &old,
+            PublishPurpose::Note,
+            Some(original),
+            None,
+        );
+        delete_for_recovery(&env, old.note.clone(), DeleteDisposition::Trash).await;
+        let ctx = test_context(&env.scope);
+
+        let Some(publication::Placement::Applied { stamp, .. }) =
+            publication::recover_published(worker.vault, &intent).unwrap()
+        else {
+            panic!("expected an installed replacement");
+        };
+        assert!(!crate::paths::same_file(&old.file, &stamp));
+        worker.recover_publications(&[]).await.unwrap();
+        assert_retained_publication(&worker, &intent, target);
+        // A spelling collision can replace the diagnostic before disk admission.
+        worker
+            .conflict(target, ConflictReason::NameCollision, None)
+            .unwrap();
+        assert!(
+            !worker
+                .release_changed_source(&old.note, target, Some(&stamp))
+                .await
+                .unwrap()
+        );
+        worker.materialize(&old.note).await.unwrap();
+        assert_retained_publication(&worker, &intent, target);
+        assert_eq!(
+            env.store
+                .vault_observation_for(&ctx, &worker.binding, &old.note)
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purged_conversion_keeps_the_replacement_witness_when_withdrawal_is_unsafe() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (old, _) = replace_bound_file_near_path_max(&env, &mut worker).await;
+        let target = Path::new(&old.path.relative);
+        let replacement = worker.read_disk(target).unwrap().unwrap().stamp;
+        let ctx = test_context(&env.scope);
+        let request = conversion_request(&env.scope, &old);
+        let minted = env
+            .store
+            .mint_and_purge(ctx.clone(), request.clone())
+            .await
+            .unwrap();
+        let successor = minted.value.new_note;
+        let cipher = &request.input.encrypted_carrier;
+        let bytes =
+            crate::carrier::materialize(cipher, DocClass::EncryptedNote, &successor.note).unwrap();
+        let intent = publication::plan(
+            &mut worker.journal,
+            target.to_owned(),
+            Some(replacement.clone()),
+            crate::journal::DesiredFile {
+                note: successor.note.clone(),
+                revision: successor.revision,
+                ancestors: old.ancestors.clone(),
+                carrier_digest: notarium_syntax::content_digest(cipher),
+                disk_digest: crate::paths::digest(bytes.as_bytes()),
+                conversion_path: Some(PathBuf::from("short.md")),
+            },
+            PublishPurpose::Conversion,
+            None,
+        )
+        .unwrap();
+        delete_for_recovery(&env, successor.note, DeleteDisposition::Purge).await;
+        let handoffs = HandoffTracker::load(&env.store, &ctx, &worker.binding)
+            .await
+            .unwrap();
+        let handoff = &handoffs[0];
+        assert!(handoff.new_note.is_none());
+        assert_eq!(handoff.observation, old);
+        assert!(!crate::paths::same_file(
+            &handoff.observation.file,
+            &replacement
+        ));
+
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert_retained_publication(&worker, &intent, target);
+        assert!(worker.has_unresolved_purge_work(handoff));
+        assert_eq!(worker.displaced_owners(&replacement).await.unwrap(), None);
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_folder_case_rename_scans_siblings_once_and_rechecks_later_arrivals() {
+        let env = TestEnv::open().await;
+        fs::create_dir_all(env.root.join("team/alpha")).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(env.root.join(format!("team/alpha/{name}.md")), "# Note\n").unwrap();
+        }
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let before = worker.known.clone();
+        drop(worker);
+
+        fs::rename(env.root.join("team/alpha"), env.root.join("team/Alpha")).unwrap();
+        let mut worker = env.open_worker().await;
+        let arrivals = HashSet::from([
+            PathBuf::from("team/Alpha/a.md"),
+            PathBuf::from("team/Alpha/b.md"),
+        ]);
+        worker
+            .reconcile_disk(arrivals, Vec::new(), false)
+            .await
+            .unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert_eq!(worker.work.folder_alias_scans, 1);
+        for name in ["a", "b"] {
+            let key = format!("team/alpha/{name}.md");
+            let after = &worker.known[&key];
+            assert_eq!(after.note, before[&key].note);
+            assert_eq!(after.path.relative, format!("team/Alpha/{name}.md"));
+        }
+        drop(worker);
+
+        // The last binding still uses the old spelling, but the canonical
+        // folder already has the new name. A new sibling must still block it.
+        let alias = env.root.join("team/ALPHA");
+        if !alias.exists() {
+            fs::create_dir(alias).unwrap();
+            let mut worker = env.open_worker().await;
+            let last = "team/Alpha/c.md";
+            worker
+                .reconcile_disk(HashSet::from([PathBuf::from(last)]), Vec::new(), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                worker.journal.conflicts()[last].reason,
+                ConflictReason::NameCollision
+            );
+            assert_eq!(worker.known["team/alpha/c.md"], before["team/alpha/c.md"]);
+        }
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_sibling_folder_case_renames_share_one_scan_and_detect_aliases() {
+        let env = TestEnv::open().await;
+        let team = env.root.join("team");
+        let folders = [
+            ("alpha", "Alpha", "a.md"),
+            ("beta", "Beta", "b.md"),
+            ("gamma", "Gamma", "c.md"),
+            ("delta", "Delta", "d.md"),
+        ];
+        for (old, _, file) in folders {
+            fs::create_dir_all(team.join(old)).unwrap();
+            fs::write(team.join(old).join(file), "# Note\n").unwrap();
+        }
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let before = worker.known.clone();
+        drop(worker);
+
+        let mut arrivals = HashSet::new();
+        for (old, new, file) in folders {
+            fs::rename(team.join(old), team.join(new)).unwrap();
+            arrivals.insert(PathBuf::from("team").join(new).join(file));
+        }
+        // Only case-sensitive volumes can hold both spellings at once.
+        let collision = !team.join("delta").exists();
+        if collision {
+            fs::create_dir(team.join("delta")).unwrap();
+        }
+
+        let mut worker = env.open_worker().await;
+        worker
+            .reconcile_disk(arrivals, Vec::new(), false)
+            .await
+            .unwrap();
+        assert_eq!(worker.work.folder_alias_scans, 1);
+        assert_eq!(worker.journal.conflicts().len(), usize::from(collision));
+        for (old, new, file) in folders {
+            let key = format!("team/{old}/{file}");
+            let target = format!("team/{new}/{file}");
+            let after = &worker.known[&key];
+            if old == "delta" && collision {
+                assert_eq!(
+                    worker.journal.conflicts()[&target].reason,
+                    ConflictReason::NameCollision
+                );
+                assert_eq!(after, &before[&key]);
+            } else {
+                assert_eq!(after.note, before[&key].note);
+                assert_eq!(after.path.relative, target);
+            }
+        }
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unpublishable_import_and_move_leave_canonical_folders_unchanged() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let source = PathBuf::from("team/doc.md");
+        fs::create_dir(env.root.join("team")).unwrap();
+        fs::write(env.root.join(&source), "# Original\n").unwrap();
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let old = worker.known["team/doc.md"].clone();
+        let team = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(worker);
+
+        let import = target_near_path_max(&env.root, "incoming");
+        let moved = target_near_path_max(&env.root, "Team/new");
+        fs::rename(env.root.join("team"), env.root.join("Team")).unwrap();
+        for path in [&import, &moved] {
+            fs::create_dir_all(env.root.join(path.parent().unwrap())).unwrap();
+        }
+        fs::write(env.root.join(&import), "# Import\n").unwrap();
+        fs::rename(env.root.join("Team/doc.md"), env.root.join(&moved)).unwrap();
+
+        let mut worker = env.open_worker().await;
+        for path in [&import, &moved] {
+            assert!(worker.read_disk(path).unwrap().is_some());
+            let err = worker.vault.validate_publication_path(path).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+        }
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([import.clone(), source.clone(), moved.clone()]),
+                renames: vec![(source, moved.clone())],
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        for path in [&import, &moved] {
+            assert_eq!(
+                worker.journal.conflicts()[path.to_str().unwrap()].reason,
+                ConflictReason::UnsafePath
+            );
+        }
+        assert_eq!(worker.work.folder_attempts, 0);
+        for path in ["incoming", "team/new"] {
+            assert!(
+                env.store
+                    .resolve_folder_path(ctx.clone(), None, path.into())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let unchanged = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.path, "team");
+        assert_eq!(unchanged.revision, team.revision);
+        assert_eq!(
+            env.store
+                .vault_observation_for(&ctx, &worker.binding, &old.note)
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn move_observed_and_filter_handoffs_avoid_orphan_folders() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+
+        // (a) Moving a write-locked note into a brand-new directory must record
+        //     CanonicalDiverged without creating an orphan canonical folder.
+        let locked_dir = FolderId::from_bytes([0xF1; 16]);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: locked_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "locked-src".into(),
+                display_name: "locked-src".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let locked_note = NoteId::from_bytes([0xF2; 16]);
+        env.store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 240),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: locked_note.clone(),
+                        parent: Some(locked_dir.clone()),
+                        class: DocClass::UserDoc,
+                        slug: "locked-doc".into(),
+                        carrier: "# Locked\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        drop(worker);
+        env.store
+            .set_folder_write_lock(ctx.clone(), locked_dir.clone(), true)
+            .await
+            .unwrap();
+
+        fs::create_dir_all(env.root.join("locked-orphan-dest")).unwrap();
+        fs::rename(
+            env.root.join("locked-src/locked-doc.md"),
+            env.root.join("locked-orphan-dest/locked-doc.md"),
+        )
+        .unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([
+                    PathBuf::from("locked-src/locked-doc.md"),
+                    PathBuf::from("locked-orphan-dest/locked-doc.md"),
+                ]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("locked-orphan-dest/locked-doc.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::CanonicalDiverged)
+        );
+        assert!(
+            env.store
+                .resolve_folder_path(ctx.clone(), None, "locked-orphan-dest".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "locked source move must not create an orphan destination folder in canonical"
+        );
+
+        // (b) Moving a note whose canonical revision already advanced into a new directory
+        //     must record CanonicalDiverged without creating an orphan canonical folder.
+        let stale_note = env.create("stale-src", 241, "# Stale v1\n").await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        let obs = env
+            .store
+            .vault_observation_for(&ctx, &worker.binding, &stale_note)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(worker);
+        env.store
+            .accept_external_observation(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 242),
+                    preconditions: Preconditions {
+                        revision: Some(obs.revision.clone()),
+                        ..Default::default()
+                    },
+                    input: ExternalObservation {
+                        note: stale_note.clone(),
+                        base_revision: obs.revision,
+                        observed_digest: notarium_syntax::content_digest("# Stale v2\n"),
+                        disk_identity: ContentDigest::from_bytes([242; 32]),
+                        content: ObservedContent::Carrier("# Stale v2\n".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        fs::create_dir_all(env.root.join("stale-orphan-dest")).unwrap();
+        fs::rename(
+            env.root.join("stale-src.md"),
+            env.root.join("stale-orphan-dest/stale-src.md"),
+        )
+        .unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([
+                    PathBuf::from("stale-src.md"),
+                    PathBuf::from("stale-orphan-dest/stale-src.md"),
+                ]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("stale-orphan-dest/stale-src.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::CanonicalDiverged)
+        );
+        assert!(
+            env.store
+                .resolve_folder_path(ctx.clone(), None, "stale-orphan-dest".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "stale-revision move must not create an orphan destination folder in canonical"
+        );
+
+        // (c) An unbound valid carrier carrying a permanently purge-fenced `notarium-id`
+        //     in a new directory must be quarantined in filter_handoffs BEFORE `destination()`
+        //     creates an orphan canonical folder.
+        drop(worker);
+        let purged_note = env.create("to-purge", 243, "# Purged\n").await;
+        env.store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 244),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: purged_note.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        fs::create_dir_all(env.root.join("purged-orphan-dest")).unwrap();
+        let forged =
+            crate::carrier::materialize("# Forged carrier\n", DocClass::UserDoc, &purged_note)
+                .unwrap();
+        fs::write(env.root.join("purged-orphan-dest/forged.md"), forged).unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("purged-orphan-dest/forged.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("purged-orphan-dest/forged.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity)
+        );
+        assert!(
+            env.store
+                .resolve_folder_path(ctx.clone(), None, "purged-orphan-dest".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "permanently purge-fenced valid carrier must not create an orphan folder"
+        );
+
+        // (d) Markdown filenames whose stem fails `PortableFilename::note_slug`
+        //     (`draft .md`, `draft..md`, ` .md`) must record `ConflictReason::UnsafePath`
+        //     without creating orphan canonical folders on import or committing premature
+        //     folder spelling renames on move.
+        drop(worker);
+        for (dir, file) in [
+            ("unsafe-stem-space", "draft .md"),
+            ("unsafe-stem-dot", "draft..md"),
+            ("unsafe-stem-blank", " .md"),
+        ] {
+            let rel = PathBuf::from(dir).join(file);
+            fs::create_dir_all(env.root.join(dir)).unwrap();
+            fs::write(env.root.join(&rel), "# Bad stem\n").unwrap();
+        }
+        let mut worker = env.open_worker().await;
+        for (dir, file) in [
+            ("unsafe-stem-space", "draft .md"),
+            ("unsafe-stem-dot", "draft..md"),
+            ("unsafe-stem-blank", " .md"),
+        ] {
+            let rel = PathBuf::from(dir).join(file);
+            worker
+                .process_dirty(Dirty {
+                    paths: HashSet::from([rel.clone()]),
+                    ..Dirty::default()
+                })
+                .await
+                .unwrap();
+            let rel_str = rel.to_string_lossy().to_string();
+            assert_eq!(
+                worker
+                    .journal
+                    .conflicts()
+                    .get(&rel_str)
+                    .map(|issue| issue.reason),
+                Some(ConflictReason::UnsafePath),
+                "import of {rel_str} must record UnsafePath"
+            );
+            assert!(
+                env.store
+                    .resolve_folder_path(ctx.clone(), None, dir.into())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "invalid note stem import {rel_str} must not create orphan folder {dir}"
+            );
+        }
+
+        // Move with ancestor case change (`team -> Team`) to an invalid note stem must
+        // reject with `UnsafePath` without renaming `team` or creating an orphan folder.
+        drop(worker);
+        let team_folder_id = FolderId::from_bytes([0xAB; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: team_folder_id.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "team".into(),
+                display_name: "team".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let moved_note = NoteId::from_bytes([245; 16]);
+        env.store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 245),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: moved_note.clone(),
+                        parent: Some(team_folder_id.clone()),
+                        class: DocClass::UserDoc,
+                        slug: "doc".into(),
+                        carrier: "# Team doc\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        assert!(env.root.join("team/doc.md").is_file());
+        drop(worker);
+        fs::rename(env.root.join("team"), env.root.join("Team")).unwrap();
+        fs::rename(
+            env.root.join("Team/doc.md"),
+            env.root.join("Team/draft .md"),
+        )
+        .unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([
+                    PathBuf::from("team/doc.md"),
+                    PathBuf::from("Team/draft .md"),
+                ]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("Team/draft .md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnsafePath)
+        );
+        let team_after = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .expect("team folder must still exist");
+        assert_eq!(
+            team_after.path, "team",
+            "rejected invalid-stem move must not commit premature folder spelling rename"
+        );
+        let moved_head = env
+            .store
+            .vault_note_head(&ctx, &moved_note)
+            .await
+            .unwrap()
+            .expect("note must remain active");
+        assert_eq!(moved_head.slug, "doc");
+
+        // A direct watcher event can reach a file below the inventory depth cap.
+        drop(worker);
+        let mut deep = PathBuf::from("Team");
+        for _ in 0..notarium_core::model::MAX_FOLDER_DEPTH {
+            deep.push("d");
+        }
+        fs::create_dir_all(env.root.join(&deep)).unwrap();
+        deep.push("doc.md");
+        fs::rename(env.root.join("Team/draft .md"), env.root.join(&deep)).unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("team/doc.md"), deep.clone()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get(deep.to_str().unwrap())
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnsafePath)
+        );
+        let team = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(team.path, "team");
+        assert_eq!(team.revision, team_after.revision);
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconfirmed_move_recovers_after_destination_deleted_while_source_intact() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 171, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = worker.known["alpha.md"].clone();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 172),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed note head");
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let unconfirmed = VaultObservation {
+            note: note.clone(),
+            revision: head.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&head.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &unconfirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp)),
+        );
+        // Simulate user removing the unconfirmed duplicate while keeping alpha.md intact.
+        fs::remove_file(env.root.join("beta.md")).unwrap();
+
+        worker.recover_publications(&[]).await.unwrap();
+        worker.materialize(&note).await.unwrap();
+        assert!(
+            worker.journal.conflicts().is_empty(),
+            "unexpected conflicts: {:?}",
+            worker.journal.conflicts()
+        );
+        assert!(env.root.join("beta.md").is_file());
+        assert!(!env.root.join("alpha.md").exists());
+        let observed = env
+            .store
+            .vault_observation_for(&ctx, &worker.binding, &note)
+            .await
+            .unwrap()
+            .expect("confirmed moved observation");
+        assert_eq!(observed.path.relative, "beta.md");
+        assert_eq!(observed.note, old.note);
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_move_retires_source_without_republishing_deleted_destination() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 173, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = worker.known["alpha.md"].clone();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 174),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed note head");
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let confirmed = VaultObservation {
+            note: note.clone(),
+            revision: head.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&head.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &confirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp.clone())),
+        );
+        // Confirm SQL at beta.md before the user deletes beta.md while alpha.md still sits on disk.
+        worker
+            .confirm_observation(Some(old.clone()), confirmed, None)
+            .await
+            .unwrap();
+        fs::remove_file(env.root.join("beta.md")).unwrap();
+
+        let placed = worker
+            .place_note(
+                PathBuf::from("beta.md"),
+                &head,
+                Vec::new(),
+                bytes,
+                Some(old),
+                None,
+                Some((PathBuf::from("alpha.md"), old_stamp)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !placed,
+            "recovering a confirmed move must not republish a user-deleted destination"
+        );
+        assert!(!env.root.join("beta.md").exists());
+        assert!(!env.root.join("alpha.md").exists());
+        assert!(
+            worker
+                .journal
+                .intents_at(Path::new("beta.md"))
+                .next()
+                .is_none()
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn superseded_confirmed_move_defers_new_revision_instead_of_dropping_it() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 175, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = worker.known["alpha.md"].clone();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 176),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let r2 = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed r2 head");
+        let r2_bytes = crate::carrier::materialize(&r2.carrier, r2.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &r2_bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let confirmed = VaultObservation {
+            note: note.clone(),
+            revision: r2.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&r2.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &confirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp.clone())),
+        );
+        worker
+            .confirm_observation(Some(old.clone()), confirmed, None)
+            .await
+            .unwrap();
+        // Produce a newer canonical revision R3 while the R2 intent is still in the journal.
+        env.edit(&note, 177, "# Beta R3\n").await;
+        let r3 = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("edited r3 head");
+        let r3_bytes = crate::carrier::materialize(&r3.carrier, r3.class, &note).unwrap();
+
+        let placed = worker
+            .place_note(
+                PathBuf::from("beta.md"),
+                &r3,
+                Vec::new(),
+                r3_bytes,
+                Some(old),
+                None,
+                Some((PathBuf::from("alpha.md"), old_stamp)),
+            )
+            .await
+            .unwrap();
+        assert!(!placed);
+        assert!(
+            worker.deferred.contains(&note),
+            "superseded confirmed move recovery must defer R3 for follow-up materialization"
+        );
+        assert!(!env.root.join("alpha.md").exists());
+        worker.resume_deferred().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(env.root.join("beta.md")).unwrap(),
+            crate::carrier::materialize(&r3.carrier, r3.class, &note).unwrap()
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_publications_clears_empty_staged_move_on_diverged_source() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 178, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 179),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed head");
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let unconfirmed = VaultObservation {
+            note: note.clone(),
+            revision: head.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&head.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &unconfirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp)),
+        );
+        // Local edit on alpha.md causes materialize_inner to diverge, while unconfirmed beta.md is deleted.
+        fs::write(env.root.join("alpha.md"), "# Local Diverged Edit\n").unwrap();
+        fs::remove_file(env.root.join("beta.md")).unwrap();
+
+        worker.recover_publications(&[]).await.unwrap();
+        assert!(
+            worker
+                .journal
+                .intents_at(Path::new("beta.md"))
+                .next()
+                .is_none(),
+            "recover_publications must clear an empty unconfirmed staged move even when source diverged"
+        );
+        assert!(worker.journal.conflicts().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_canonical_folder_rename_releases_waiting_for_path() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let blocking_dir = FolderId::from_bytes([0xF5; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Local file `manual.md` hits PathConflict against empty canonical folder
+        // `manual.md` and parks in `waiting_for_path["manual.md"]`.
+        worker.watcher.take();
+        fs::write(env.root.join("manual.md"), "# Manual\n").unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.process_dirty(created).await.unwrap();
+        assert!(
+            worker
+                .waiting_for_path
+                .get("manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("manual.md"))),
+            "blocked manual.md import must park in waiting_for_path"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("manual.md")
+                .map(|c| c.reason),
+            Some(ConflictReason::NameCollision)
+        );
+
+        // Renaming the empty canonical folder `manual.md` -> `guide` emits a
+        // folder change with `physical_path_changed` and zero child notes.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 250),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: blocking_dir,
+                        name: "guide".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(worker.read_changes().await.unwrap());
+        assert!(
+            worker.retry_paths.contains(Path::new("manual.md")),
+            "physical_path_changed on empty folder must wake parked waiting_for_path arrivals"
+        );
+
+        // Processing with NO new disk watcher events imports `manual.md` and
+        // clears the stale NameCollision diagnostic.
+        worker.process_dirty(Dirty::default()).await.unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert!(worker.known.contains_key("manual.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seed_wakes_waiting_for_path_after_concurrent_empty_folder_rename() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let blocking_dir = FolderId::from_bytes([0xF6; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Simulate `reconcile_disk` parking `manual.md` in `waiting_for_path`
+        // against empty canonical folder `manual.md`.
+        worker.watcher.take();
+        fs::write(env.root.join("manual.md"), "# Seed Race Manual\n").unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.process_dirty(created).await.unwrap();
+        assert!(
+            worker
+                .waiting_for_path
+                .get("manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("manual.md"))),
+            "blocked manual.md import must park in waiting_for_path before seed()"
+        );
+
+        // Concurrent empty-folder rename happens BEFORE `seed()` snapshots
+        // `vault_head()`, so `seed()` advances the cursor directly to `cutoff`
+        // and `read_changes()` sees `cursor == head` with zero pages.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 251),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: blocking_dir,
+                        name: "guide".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(worker.seed().await.unwrap());
+        assert!(
+            worker.retry_paths.contains(Path::new("manual.md")),
+            "seed() advancing cursor past an empty-folder rename must wake waiting_for_path"
+        );
+
+        // Next dirty pass with NO new FS events imports `manual.md` cleanly.
+        worker.process_dirty(Dirty::default()).await.unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert!(worker.known.contains_key("manual.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seed_clears_resolved_folders_after_parent_folder_rename() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let parent_dir = FolderId::from_bytes([0xF7; 16]);
+        let blocking_child = FolderId::from_bytes([0xF8; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: parent_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "a".into(),
+                display_name: "a".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_child,
+                parent: Some(parent_dir.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+
+        // Local file `a/manual.md` caches folder `a` in `resolved_folders`, hits
+        // `PathConflict` against empty canonical folder `a/manual.md`, and parks
+        // in `waiting_for_path`.
+        worker.watcher.take();
+        fs::create_dir_all(env.root.join("a")).unwrap();
+        fs::write(env.root.join("a/manual.md"), "# Nested Manual\n").unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.process_dirty(created).await.unwrap();
+        assert!(
+            worker.resolved_folders.values().any(|id| id == &parent_dir),
+            "reconcile/process_dirty must have cached parent folder `a` in resolved_folders"
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("a/manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("a/manual.md"))),
+            "blocked a/manual.md import must park in waiting_for_path"
+        );
+
+        // Concurrent writer renames parent canonical folder `a` -> `b` before
+        // `seed()` snapshots `vault_head()`, freeing path `a/manual.md` while
+        // invalidating the cached folder ID for `a`.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 252),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: parent_dir,
+                        name: "b".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(worker.seed().await.unwrap());
+        assert!(
+            worker.resolved_folders.is_empty(),
+            "seed() waking waiting_for_path must clear stale resolved_folders cache"
+        );
+        assert!(
+            worker.retry_paths.contains(Path::new("a/manual.md")),
+            "seed() must wake parked nested a/manual.md arrival"
+        );
+
+        // Immediate retry (matching `reconcile_all` tail with NO sync_step cache
+        // reset and NO new FS events) must import `a/manual.md` without stale
+        // parent-folder CursorStale -> NameCollision.
+        worker.process_dirty(Dirty::default()).await.unwrap();
+        assert!(
+            worker.journal.conflicts().is_empty(),
+            "unexpected conflicts after parent rename wakeup: {:?}",
+            worker.journal.conflicts()
+        );
+        assert!(worker.known.contains_key("a/manual.md"));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_reconcile_pass2_clears_resolved_folders_after_parent_folder_rename() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        let parent_dir = FolderId::from_bytes([0xF9; 16]);
+        let blocking_child = FolderId::from_bytes([0xFA; 16]);
+        let note_id = NoteId::from_bytes([0xFB; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: parent_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "a".into(),
+                display_name: "a".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: blocking_child,
+                parent: Some(parent_dir.clone()),
+                slug: "manual.md".into(),
+                display_name: "manual.md".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        env.store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 253),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::CreateNote {
+                        note: note_id.clone(),
+                        parent: None,
+                        slug: "old".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Published Note\n\nBody.\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut worker = env.open_worker().await;
+        let mut dirty = Dirty::default();
+        assert!(worker.reconcile_all(&mut dirty).await.unwrap());
+        assert!(env.root.join("old.md").exists());
+
+        // Move published `old.md` locally to `a/manual.md` while empty canonical
+        // folder `a/manual.md` blocks the move during reconcile pass 1.
+        worker.watcher.take();
+        fs::create_dir_all(env.root.join("a")).unwrap();
+        fs::rename(env.root.join("old.md"), env.root.join("a/manual.md")).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.watcher.take();
+        let pass1_disk = worker.enumerate_disk(Path::new(""), true).unwrap();
+        let mut pass1_paths: HashSet<PathBuf> = pass1_disk.keys().cloned().collect();
+        pass1_paths.insert(PathBuf::from("old.md"));
+        worker.unresolved_moves = disk::MoveIndex::default();
+        worker
+            .reconcile_disk(
+                pass1_paths,
+                vec![(PathBuf::from("old.md"), PathBuf::from("a/manual.md"))],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            worker.unresolved_moves.get(&note_id).is_some(),
+            "pass 1 must retain unresolved move claim for old.md -> a/manual.md"
+        );
+        assert!(
+            worker.resolved_folders.values().any(|id| id == &parent_dir),
+            "pass 1 must cache parent folder `a` in resolved_folders"
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("a/manual.md")
+                .is_some_and(|w| w.arrivals.contains(Path::new("a/manual.md"))),
+            "pass 1 must park blocked move target a/manual.md in waiting_for_path"
+        );
+
+        // Concurrent writer renames canonical `a` -> `b` before pass 2, and a
+        // local save event arrives on `a/manual.md` before `finish_reconcile_pass2`.
+        env.store
+            .rename_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 254),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameFolder {
+                        folder: parent_dir,
+                        name: "b".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker.watcher.take();
+        fs::write(env.root.join("a/manual.md"), "# Published Note\n\nBody.\n").unwrap();
+        // Wait until the watcher observes the local save event on `a/manual.md`,
+        // then feed it through `finish_reconcile_pass2` so `include_move_claims`
+        // releases the parked move waiter and retries the move with cleared
+        // `resolved_folders`.
+        let save_dirty = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        assert!(
+            save_dirty
+                .paths
+                .iter()
+                .any(|p| p == Path::new("a/manual.md")),
+            "watcher must observe save event on a/manual.md"
+        );
+        worker.retry_paths.extend(save_dirty.paths);
+        let mut pass2_dirty = Dirty::default();
+        assert!(
+            worker
+                .finish_reconcile_pass2(&pass1_disk, &[], &mut pass2_dirty)
+                .await
+                .unwrap()
+        );
+        assert!(
+            worker.journal.conflicts().is_empty(),
+            "finish_reconcile_pass2 must not fail with CanonicalDiverged on stale resolved_folders: {:?}",
+            worker.journal.conflicts()
+        );
+        let moved = worker
+            .known
+            .get("a/manual.md")
+            .expect("a/manual.md must be committed as known after pass 2");
+        assert_eq!(moved.note, note_id);
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

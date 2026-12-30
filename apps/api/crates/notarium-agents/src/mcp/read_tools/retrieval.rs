@@ -5,6 +5,7 @@ use super::{
 };
 use notarium_core::{
     DomainError,
+    auth::EngineAuthContext,
     classes::{ClassifiedMetadata, DocClass},
     error::{PortError, ValidationReason},
     ids::{EpisodeId, NoteId, RequestId},
@@ -53,12 +54,17 @@ struct Recipient<'a, 'registry> {
 
 impl SearchRecipient for Recipient<'_, '_> {
     fn filters_notes(&self) -> bool {
+        // The live project may have changed since the ranked snapshot.
+        self.project.is_some() || !matches!(self.call.target, EgressTarget::ExternalMcp)
+    }
+
+    fn requires_steady_state_preflight(&self) -> bool {
         !matches!(self.call.target, EgressTarget::ExternalMcp)
     }
 
     fn admit<'a>(&'a self, card: &'a ClassifiedMetadata) -> PortFuture<'a, bool> {
         Box::pin(async move {
-            if !matches_target(card, self.classes, self.project) {
+            if !matches_target(card, self.classes, self.project, self.scope.auth()) {
                 return Ok(false);
             }
             match corpus::admit_search_card(self.call, self.scope, card).await {
@@ -94,10 +100,11 @@ fn matches_target(
     card: &ClassifiedMetadata,
     classes: &BTreeSet<DocClass>,
     project: Option<&FolderRef>,
+    auth: &EngineAuthContext,
 ) -> bool {
     classes.contains(&card.class())
         && classes.contains(&card.current_class())
-        && project.is_none_or(|project| card.in_project(project))
+        && project.is_none_or(|project| card.in_project_subtree(project, auth))
 }
 
 fn title_only_framing_tokens(note: &NoteId) -> u32 {
@@ -168,20 +175,76 @@ pub(super) async fn retrieve(
     let mut own_degradation = BTreeSet::new();
     let mut foreign_degradation = BTreeSet::new();
     let mut any_vector_ran = false;
-    let mut observed_foreign_space: Option<notarium_core::ids::SpaceId> = None;
-    let mut observed_foreign_skill_space = false;
-    let err_checkpoint = call.egress_checkpoint();
     let target = resolved.target;
-    let outcome: Result<Value, PortError> = async {
-        if let Some(target) = target.as_ref() {
-            let mut scope = call.space(target.scope.clone())?;
-            let raw_scope = scope.clone();
-            let foreign_space = call.is_in_app()
-                && !scope.auth().is_instance_space(&target.scope.space_id)
-                && scope
-                    .auth()
-                    .pinned_write_space()
-                    .is_some_and(|pin| pin != &target.scope.space_id);
+    let mut delivery_scope: Option<SpaceContext> = None;
+    if let Some(target) = target.as_ref() {
+        let foreign_space = call.is_in_app()
+            && !call.auth.is_instance_space(&target.scope.space_id)
+            && call
+                .auth
+                .pinned_write_space()
+                .is_some_and(|pin| pin != &target.scope.space_id);
+        let mut effective_classes = classes.clone();
+        let mut effective_project = target.project.clone();
+        let mut run_query = true;
+        let mut source_classes = None;
+        let mut source_project = None;
+        let maybe_scope = if call.is_in_app() {
+            if let Some(narrowed) = call.try_narrowed_space(target.scope.clone()).await? {
+                let scope = narrowed.scope;
+                if let Some(allowed) = &narrowed.allowed_classes {
+                    effective_classes.retain(|class| allowed.contains(class));
+                }
+                if let Some(confined) = &narrowed.project_only {
+                    if effective_project
+                        .as_ref()
+                        .is_some_and(|existing| existing != confined)
+                    {
+                        run_query = false;
+                    } else {
+                        effective_project = Some(confined.clone());
+                    }
+                }
+                // Profiles remain Space-wide even when stored inside a project.
+                if effective_project.is_some() {
+                    effective_classes.remove(&DocClass::Profile);
+                }
+                if run_query {
+                    let space_id = &scope.scope().space_id;
+                    let is_wide = scope.auth().can_access_space_wide(space_id);
+                    if foreign_space && targeted_project && is_wide {
+                        // Targeting a consented foreign project observes that Space even
+                        // when class intersection leaves no searchable classes or zero hits.
+                        call.record_space_metadata(space_id)?;
+                    }
+                    if targeted_project && let Some(proj) = &effective_project {
+                        corpus::record_folder_origin(call, &scope, proj).await?;
+                    }
+                    for &class in &effective_classes {
+                        call.record_class_scope(notarium_core::ports::ClassEgressScope {
+                            space_id: space_id.clone(),
+                            project: (!is_wide)
+                                .then(|| effective_project.as_ref().map(|p| p.folder_id.clone()))
+                                .flatten(),
+                            class,
+                        })?;
+                    }
+                    source_classes = narrowed.allowed_classes;
+                    source_project = Some(narrowed.project_only);
+                }
+                Some(scope)
+            } else {
+                run_query = false;
+                None
+            }
+        } else {
+            let scope = call.confined_space(target.scope.clone()).await?;
+            if effective_project.is_some() {
+                effective_classes.remove(&DocClass::Profile);
+            }
+            Some(scope)
+        };
+        if let Some(mut scope) = maybe_scope {
             // Scope remote query intent ids to this tool invocation so multi-step
             // chat/keeper runs sharing one run RequestId can issue repeated search
             // or recall calls without colliding on provider_call_log intent keys.
@@ -198,62 +261,8 @@ pub(super) async fn retrieve(
                     .try_into()
                     .expect("fixed digest"),
             );
-            let mut effective_classes = classes.clone();
-            let mut effective_project = target.project.clone();
-            let mut run_query = true;
-            let mut source_classes = None;
-            let mut source_project = None;
-            if call.is_in_app() {
-                if let Some(narrowed) = call.narrowed_space(scope.clone()).await? {
-                    scope = narrowed.scope;
-                    if let Some(allowed) = &narrowed.allowed_classes {
-                        effective_classes.retain(|class| allowed.contains(class));
-                    }
-                    if let Some(confined) = &narrowed.project_only {
-                        if effective_project
-                            .as_ref()
-                            .is_some_and(|existing| existing != confined)
-                        {
-                            run_query = false;
-                        } else {
-                            effective_project = Some(confined.clone());
-                        }
-                    }
-                    if run_query {
-                        if foreign_space && targeted_project {
-                            // Targeting a consented foreign project observes that Space even
-                            // when class intersection leaves no searchable classes or zero hits.
-                            call.auth.taint().mark_external_read();
-                            observed_foreign_space = Some(raw_scope.scope().space_id.clone());
-                            if let Some(proj) = &effective_project {
-                                corpus::record_folder_origin(call, &raw_scope, proj).await?;
-                            }
-                        }
-                        if effective_classes.is_empty() {
-                            run_query = false;
-                        } else if let Some(project) = &effective_project {
-                            match scope.clone().restrict_to_project(project) {
-                                Ok(narrowed) => scope = narrowed,
-                                Err(_) => run_query = false,
-                            }
-                        }
-                        source_classes = narrowed.allowed_classes;
-                        source_project = Some(narrowed.project_only);
-                    }
-                } else {
-                    run_query = false;
-                }
-            }
-            if run_query {
-                if foreign_space && effective_classes.contains(&DocClass::Skill) {
-                    // Searching/recalling Skill documents in a consented foreign Space
-                    // observes foreign Skill presence/absence even on zero hits.
-                    observed_foreign_skill_space = true;
-                    call.witness_foreign_space_error(
-                        &raw_scope.scope().space_id,
-                        super::super::ForeignSpaceWitnessKind::Skill,
-                    )?;
-                }
+            delivery_scope = Some(scope.clone());
+            if run_query && !effective_classes.is_empty() {
                 let query = SearchQuery {
                     text: args.query.clone(),
                     filter: unrestricted(),
@@ -262,6 +271,9 @@ pub(super) async fn retrieve(
                     model: None,
                     causal: target.causal(),
                     include_chats: false,
+                    // The root also shares storage with Space abilities and memory.
+                    // An implicit project pin already excludes them by authority.
+                    exclude_space_service: target.selected_root,
                     folder: effective_project
                         .as_ref()
                         .map(|project| project.folder_id.clone()),
@@ -290,7 +302,9 @@ pub(super) async fn retrieve(
                         )
                         .await
                 } else {
-                    let recipient = (!external).then_some(&recipient as &dyn SearchRecipient);
+                    let recipient = recipient
+                        .filters_notes()
+                        .then_some(&recipient as &dyn SearchRecipient);
                     call.registry
                         .engine
                         .search_for(scope.clone(), query, recipient)
@@ -331,7 +345,12 @@ pub(super) async fn retrieve(
                     {
                         return Err(invalid(ValidationReason::SourceMismatch));
                     }
-                    if !matches_target(metadata, &classes, target.project.as_ref()) {
+                    if !matches_target(
+                        metadata,
+                        &effective_classes,
+                        effective_project.as_ref(),
+                        scope.auth(),
+                    ) {
                         continue;
                     }
                     if recall {
@@ -380,235 +399,61 @@ pub(super) async fn retrieve(
                 }
             }
         }
-        candidates.sort_by(rank);
-        let mut seen = BTreeSet::new();
-        let mut hits = Vec::new();
-        let mut output = Vec::new();
-        let mut combined = String::new();
-        let mut best = None;
+    }
+    candidates.sort_by(rank);
+    let mut seen = BTreeSet::new();
+    let mut hits = Vec::new();
+    let mut output = Vec::new();
+    let mut combined = String::new();
+    let mut best = None;
 
-        if let Some(target) = target.as_ref() {
-            if recall {
-                struct RecalledNote {
-                    hit: notarium_core::ports::SearchHit,
-                    scope: SpaceContext,
-                    selection: Option<super::super::ProviderSelection>,
-                    source_remaining: u32,
-                    parts: Vec<(usize, String)>,
-                    first_chunk_idx: Option<usize>,
+    if let Some(narrowed_scope) = delivery_scope {
+        if recall {
+            struct RecalledNote {
+                hit: notarium_core::ports::SearchHit,
+                scope: SpaceContext,
+                selection: Option<super::super::ProviderSelection>,
+                source_remaining: u32,
+                parts: Vec<(usize, String)>,
+                first_chunk_idx: Option<usize>,
+            }
+
+            // Pass 1: admit up to `limit` distinct notes in score order,
+            // taking each note's best eligible chunk first.
+            let mut recalled: Vec<RecalledNote> = Vec::new();
+            for hit in candidates {
+                let scope = narrowed_scope.clone();
+                let metadata = hit.card.document.provenance();
+                let reference = metadata.reference();
+                let key = (reference.space_id.clone(), reference.note_id.clone());
+                if seen.contains(&key) {
+                    continue;
                 }
-
-                // Pass 1: admit up to `limit` distinct notes in score order,
-                // taking each note's best eligible chunk first.
-                let mut recalled: Vec<RecalledNote> = Vec::new();
-                for hit in candidates {
-                    let scope = call.space(target.scope.clone())?;
-                    let metadata = hit.card.document.provenance();
-                    let reference = metadata.reference();
-                    let key = (reference.space_id.clone(), reference.note_id.clone());
-                    if seen.contains(&key) {
-                        continue;
-                    }
-                    if recalled.len() >= limit {
-                        truncated = true;
-                        break;
-                    }
-                    let title_charge = title_only_framing_tokens(&reference.note_id);
-                    let header_charge = framing_tokens(&reference.note_id, true);
-                    if hit.chunks.is_empty() {
-                        if title_charge > remaining {
-                            truncated = true;
-                            continue;
-                        }
-                    } else if !hit.chunks.iter().any(|chunk| {
-                        let tokens = chunk.part().tokens();
-                        tokens <= source_budget && tokens.saturating_add(header_charge) <= remaining
-                    }) {
+                if recalled.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                let title_charge = title_only_framing_tokens(&reference.note_id);
+                let header_charge = framing_tokens(&reference.note_id, true);
+                if hit.chunks.is_empty() {
+                    if title_charge > remaining {
                         truncated = true;
                         continue;
                     }
-                    let egress_checkpoint = call.egress_checkpoint();
-                    let selection =
-                        match corpus::note_metadata_selection(call, &scope, metadata).await {
-                            Ok(selection) => selection,
-                            Err(error) if corpus::hidden(&error) => continue,
-                            Err(error) => return Err(error),
-                        };
-                    if hit.chunks.is_empty() {
-                        match corpus::admit_metadata_with_selection(
-                            call,
-                            &scope,
-                            metadata,
-                            selection.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(()) => {}
-                            Err(error) if corpus::hidden(&error) => {
-                                call.rollback_egress(egress_checkpoint);
-                                continue;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                        remaining -= title_charge;
-                        best.get_or_insert(hit.score);
-                        seen.insert(key);
-                        recalled.push(RecalledNote {
-                            hit,
-                            scope,
-                            selection,
-                            source_remaining: source_budget,
-                            parts: Vec::new(),
-                            first_chunk_idx: None,
-                        });
-                        continue;
-                    }
-                    let mut first_part = None;
-                    for (chunk_idx, chunk) in hit.chunks.iter().enumerate() {
-                        if chunk.provenance().reference() != reference
-                            || chunk.provenance().revision() != metadata.revision()
-                            || chunk.provenance().digest() != metadata.digest()
-                        {
-                            return Err(invalid(ValidationReason::SourceMismatch));
-                        }
-                        let tokens = chunk.part().tokens();
-                        let charge = tokens + header_charge;
-                        if tokens > source_budget || charge > remaining {
-                            truncated = true;
-                            continue;
-                        }
-                        let text = match corpus::search_part_with_selection(
-                            call,
-                            &scope,
-                            metadata,
-                            chunk,
-                            selection.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(text) => text,
-                            Err(error) if corpus::hidden(&error) => continue,
-                            Err(error) => return Err(error),
-                        };
-                        remaining -= charge;
-                        first_part = Some((chunk_idx, text, source_budget - tokens));
-                        break;
-                    }
-                    let Some((first_idx, text, source_remaining)) = first_part else {
-                        call.rollback_egress(egress_checkpoint);
-                        continue;
-                    };
-                    best.get_or_insert(hit.score);
-                    seen.insert(key);
-                    recalled.push(RecalledNote {
-                        hit,
-                        scope,
-                        selection,
-                        source_remaining,
-                        parts: vec![(first_idx, text)],
-                        first_chunk_idx: Some(first_idx),
-                    });
-                }
-
-                // Pass 2: pack secondary chunks across all admitted notes in
-                // rank-decayed score order (`score / (chunk_idx + 1)`).
-                let mut secondary: Vec<(usize, usize, f64)> = Vec::new();
-                for (note_idx, entry) in recalled.iter().enumerate() {
-                    for (chunk_idx, _) in entry.hit.chunks.iter().enumerate() {
-                        if entry.first_chunk_idx == Some(chunk_idx) {
-                            continue;
-                        }
-                        let decayed = entry.hit.score / ((chunk_idx + 1) as f64);
-                        secondary.push((note_idx, chunk_idx, decayed));
-                    }
-                }
-                secondary.sort_by(|a, b| {
-                    b.2.total_cmp(&a.2)
-                        .then_with(|| a.0.cmp(&b.0))
-                        .then_with(|| a.1.cmp(&b.1))
-                });
-                for (note_idx, chunk_idx, _) in secondary {
-                    let entry = &mut recalled[note_idx];
-                    let metadata = entry.hit.card.document.provenance();
-                    let reference = metadata.reference();
-                    let chunk = &entry.hit.chunks[chunk_idx];
-                    if chunk.provenance().reference() != reference
-                        || chunk.provenance().revision() != metadata.revision()
-                        || chunk.provenance().digest() != metadata.digest()
-                    {
-                        return Err(invalid(ValidationReason::SourceMismatch));
-                    }
+                } else if !hit.chunks.iter().any(|chunk| {
                     let tokens = chunk.part().tokens();
-                    let charge = tokens + framing_tokens(&reference.note_id, false);
-                    if tokens > entry.source_remaining || charge > remaining {
-                        truncated = true;
-                        continue;
-                    }
-                    let text = match corpus::search_part_with_selection(
-                        call,
-                        &entry.scope,
-                        metadata,
-                        chunk,
-                        entry.selection.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(text) => text,
-                        Err(error) if corpus::hidden(&error) => continue,
-                        Err(error) => return Err(error),
-                    };
-                    entry.source_remaining -= tokens;
-                    remaining -= charge;
-                    entry.parts.push((chunk_idx, text));
+                    tokens <= source_budget && tokens.saturating_add(header_charge) <= remaining
+                }) {
+                    truncated = true;
+                    continue;
                 }
-
-                for mut entry in recalled {
-                    entry.parts.sort_by_key(|(idx, _)| *idx);
-                    let metadata = entry.hit.card.document.provenance();
-                    let reference = metadata.reference();
-                    combined.push_str(&format!("## {}\n", reference.note_id));
-                    for (_, part) in &entry.parts {
-                        combined.push_str(part);
-                        combined.push_str("\n\n");
-                    }
-                    let mut item = json!({
-                        "noteId": reference.note_id,
-                        "spaceId": reference.space_id,
-                        "versionToken": metadata.revision(),
-                        "title": entry.hit.card.title,
-                        "path": entry.hit.card.path,
-                        "class": metadata.class(),
-                    });
-                    if external {
-                        item["score"] = json!(entry.hit.score);
-                    }
-                    hits.push(reference.clone());
-                    output.push(item);
-                }
-            } else {
-                for hit in candidates {
-                    let scope = call.space(target.scope.clone())?;
-                    let metadata = hit.card.document.provenance();
-                    let reference = metadata.reference();
-                    let key = (reference.space_id.clone(), reference.note_id.clone());
-                    if seen.contains(&key) {
-                        continue;
-                    }
-                    if output.len() >= limit {
-                        truncated = true;
-                        break;
-                    }
-                    let search_parts = if matches!(args.response_format, Some(Format::Detailed)) {
-                        3
-                    } else {
-                        1
-                    };
-                    let selection =
-                        match corpus::note_metadata_selection(call, &scope, metadata).await {
-                            Ok(selection) => selection,
-                            Err(error) if corpus::hidden(&error) => continue,
-                            Err(error) => return Err(error),
-                        };
+                let selection = match corpus::note_metadata_selection(call, &scope, metadata).await
+                {
+                    Ok(selection) => selection,
+                    Err(error) if corpus::hidden(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                if hit.chunks.is_empty() {
                     match corpus::admit_metadata_with_selection(
                         call,
                         &scope,
@@ -617,122 +462,271 @@ pub(super) async fn retrieve(
                     )
                     .await
                     {
-                        Ok(()) => (),
+                        Ok(()) => {}
                         Err(error) if corpus::hidden(&error) => continue,
                         Err(error) => return Err(error),
                     }
-                    let mut parts = Vec::new();
-                    for chunk in &hit.chunks {
-                        if chunk.provenance().reference() != reference
-                            || chunk.provenance().revision() != metadata.revision()
-                            || chunk.provenance().digest() != metadata.digest()
-                        {
-                            return Err(invalid(ValidationReason::SourceMismatch));
-                        }
-                        if parts.len() == search_parts {
-                            break;
-                        }
-                        let text = match corpus::search_part_with_selection(
-                            call,
-                            &scope,
-                            metadata,
-                            chunk,
-                            selection.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(text) => text,
-                            Err(error) if corpus::hidden(&error) => continue,
-                            Err(error) => return Err(error),
-                        };
-                        parts.push(text);
-                    }
-                    let mut item = json!({
-                        "noteId": reference.note_id,
-                        "spaceId": reference.space_id,
-                        "versionToken": metadata.revision(),
-                        "title": hit.card.title,
-                        "path": hit.card.path,
-                        "class": metadata.class(),
-                        "snippet": parts.first(),
-                    });
-                    if external {
-                        item["score"] = json!(hit.score);
-                    }
-                    if matches!(args.response_format, Some(Format::Detailed)) {
-                        item["chunks"] = json!(parts);
-                    }
+                    call.record_disclosed_note(reference.clone())?;
+                    remaining -= title_charge;
                     best.get_or_insert(hit.score);
                     seen.insert(key);
-                    hits.push(reference.clone());
-                    output.push(item);
+                    recalled.push(RecalledNote {
+                        hit,
+                        scope,
+                        selection,
+                        source_remaining: source_budget,
+                        parts: Vec::new(),
+                        first_chunk_idx: None,
+                    });
+                    continue;
+                }
+                let mut first_part = None;
+                for (chunk_idx, chunk) in hit.chunks.iter().enumerate() {
+                    if chunk.provenance().reference() != reference
+                        || chunk.provenance().revision() != metadata.revision()
+                        || chunk.provenance().digest() != metadata.digest()
+                    {
+                        return Err(invalid(ValidationReason::SourceMismatch));
+                    }
+                    let tokens = chunk.part().tokens();
+                    let charge = tokens + header_charge;
+                    if tokens > source_budget || charge > remaining {
+                        truncated = true;
+                        continue;
+                    }
+                    let text = match corpus::search_part_with_selection(
+                        call,
+                        &scope,
+                        metadata,
+                        chunk,
+                        selection.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(text) => text,
+                        Err(error) if corpus::hidden(&error) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    remaining -= charge;
+                    first_part = Some((chunk_idx, text, source_budget - tokens));
+                    break;
+                }
+                let Some((first_idx, text, source_remaining)) = first_part else {
+                    continue;
+                };
+                best.get_or_insert(hit.score);
+                seen.insert(key);
+                recalled.push(RecalledNote {
+                    hit,
+                    scope,
+                    selection,
+                    source_remaining,
+                    parts: vec![(first_idx, text)],
+                    first_chunk_idx: Some(first_idx),
+                });
+            }
+
+            // Pass 2: pack secondary chunks across all admitted notes in
+            // rank-decayed score order (`score / (chunk_idx + 1)`).
+            let mut secondary: Vec<(usize, usize, f64)> = Vec::new();
+            for (note_idx, entry) in recalled.iter().enumerate() {
+                for (chunk_idx, _) in entry.hit.chunks.iter().enumerate() {
+                    if entry.first_chunk_idx == Some(chunk_idx) {
+                        continue;
+                    }
+                    let decayed = entry.hit.score / ((chunk_idx + 1) as f64);
+                    secondary.push((note_idx, chunk_idx, decayed));
                 }
             }
-        }
+            secondary.sort_by(|a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (note_idx, chunk_idx, _) in secondary {
+                let entry = &mut recalled[note_idx];
+                let metadata = entry.hit.card.document.provenance();
+                let reference = metadata.reference();
+                let chunk = &entry.hit.chunks[chunk_idx];
+                if chunk.provenance().reference() != reference
+                    || chunk.provenance().revision() != metadata.revision()
+                    || chunk.provenance().digest() != metadata.digest()
+                {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
+                let tokens = chunk.part().tokens();
+                let charge = tokens + framing_tokens(&reference.note_id, false);
+                if tokens > entry.source_remaining || charge > remaining {
+                    truncated = true;
+                    continue;
+                }
+                let text = match corpus::search_part_with_selection(
+                    call,
+                    &entry.scope,
+                    metadata,
+                    chunk,
+                    entry.selection.as_ref(),
+                )
+                .await
+                {
+                    Ok(text) => text,
+                    Err(error) if corpus::hidden(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                entry.source_remaining -= tokens;
+                remaining -= charge;
+                entry.parts.push((chunk_idx, text));
+            }
 
-        let mut degradation = own_degradation;
-        if let Some(target) = target.as_ref()
-            && !foreign_degradation.is_empty()
-            && call.auth.taint().is_tainted()
-            && call
-                .clone_egress()
-                .spaces()
-                .contains(&target.scope.space_id)
-        {
-            degradation.extend(foreign_degradation);
-        }
-
-        let graph_used = recall && args.depth.unwrap_or(1) > 0;
-        let kind = if graph_used || any_vector_ran {
-            RetrievalKind::Hybrid
+            for mut entry in recalled {
+                entry.parts.sort_by_key(|(idx, _)| *idx);
+                let metadata = entry.hit.card.document.provenance();
+                corpus::record_note_path(call, &entry.scope, metadata)?;
+                let reference = metadata.reference();
+                combined.push_str(&format!("## {}\n", reference.note_id));
+                for (_, part) in &entry.parts {
+                    combined.push_str(part);
+                    combined.push_str("\n\n");
+                }
+                let mut item = json!({
+                    "noteId": reference.note_id,
+                    "spaceId": reference.space_id,
+                    "versionToken": metadata.revision(),
+                    "title": entry.hit.card.title,
+                    "path": entry.hit.card.path,
+                    "class": metadata.class(),
+                });
+                if external {
+                    item["score"] = json!(entry.hit.score);
+                }
+                hits.push(reference.clone());
+                output.push(item);
+            }
         } else {
-            RetrievalKind::FullText
-        };
-        call.set_pending_retrieval(AgentRetrieval {
-            id: call.call_id.clone(),
-            call: Some(call.call_id.clone()),
-            kind,
-            result_count: u32::try_from(hits.len())
-                .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?,
-            hits,
-            top_score: best,
-        });
-
-        let mut result = if recall {
-            json!({"sources": output, "context": combined, "tokens": budget - remaining,
-                "degraded": degradation})
-        } else {
-            json!({"results": output, "degraded": degradation})
-        };
-        if external {
-            result["truncated"] = json!(truncated);
-        }
-        Ok(result)
-    }
-    .await;
-    if let Err(err) = outcome {
-        let observed_skill_spaces = call.observed_non_primary_skill_spaces_since(&err_checkpoint);
-        call.rollback_egress(err_checkpoint);
-        if notarium_core::auth::PendingTaint::commits_on_error(&err) {
-            if let Some(space_id) = observed_foreign_space {
-                let kind =
-                    if observed_foreign_skill_space || observed_skill_spaces.contains(&space_id) {
-                        super::super::ForeignSpaceWitnessKind::Skill
-                    } else {
-                        super::super::ForeignSpaceWitnessKind::Metadata
+            for hit in candidates {
+                let scope = narrowed_scope.clone();
+                let metadata = hit.card.document.provenance();
+                let reference = metadata.reference();
+                let key = (reference.space_id.clone(), reference.note_id.clone());
+                if seen.contains(&key) {
+                    continue;
+                }
+                if output.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                let search_parts = if matches!(args.response_format, Some(Format::Detailed)) {
+                    3
+                } else {
+                    1
+                };
+                let selection = match corpus::note_metadata_selection(call, &scope, metadata).await
+                {
+                    Ok(selection) => selection,
+                    Err(error) if corpus::hidden(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                match corpus::admit_metadata_with_selection(
+                    call,
+                    &scope,
+                    metadata,
+                    selection.as_ref(),
+                )
+                .await
+                {
+                    Ok(()) => (),
+                    Err(error) if corpus::hidden(&error) => continue,
+                    Err(error) => return Err(error),
+                }
+                call.record_disclosed_note(reference.clone())?;
+                let mut parts = Vec::new();
+                for chunk in &hit.chunks {
+                    if chunk.provenance().reference() != reference
+                        || chunk.provenance().revision() != metadata.revision()
+                        || chunk.provenance().digest() != metadata.digest()
+                    {
+                        return Err(invalid(ValidationReason::SourceMismatch));
+                    }
+                    if parts.len() == search_parts {
+                        break;
+                    }
+                    let text = match corpus::search_part_with_selection(
+                        call,
+                        &scope,
+                        metadata,
+                        chunk,
+                        selection.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(text) => text,
+                        Err(error) if corpus::hidden(&error) => continue,
+                        Err(error) => return Err(error),
                     };
-                call.witness_foreign_space_error(&space_id, kind)?;
-            }
-            for skill_space in observed_skill_spaces {
-                call.witness_foreign_space_error(
-                    &skill_space,
-                    super::super::ForeignSpaceWitnessKind::Skill,
-                )?;
+                    parts.push(text);
+                }
+                corpus::record_note_path(call, &scope, metadata)?;
+                let mut item = json!({
+                    "noteId": reference.note_id,
+                    "spaceId": reference.space_id,
+                    "versionToken": metadata.revision(),
+                    "title": hit.card.title,
+                    "path": hit.card.path,
+                    "class": metadata.class(),
+                    "snippet": parts.first(),
+                });
+                if external {
+                    item["score"] = json!(hit.score);
+                }
+                if matches!(args.response_format, Some(Format::Detailed)) {
+                    item["chunks"] = json!(parts);
+                }
+                best.get_or_insert(hit.score);
+                seen.insert(key);
+                hits.push(reference.clone());
+                output.push(item);
             }
         }
-        return Err(err);
     }
-    outcome
+
+    let mut degradation = own_degradation;
+    if let Some(target) = target.as_ref()
+        && !foreign_degradation.is_empty()
+        && call.auth.taint().is_tainted()
+        && call
+            .clone_egress()
+            .spaces()
+            .contains(&target.scope.space_id)
+    {
+        degradation.extend(foreign_degradation);
+    }
+
+    let graph_used = recall && args.depth.unwrap_or(1) > 0;
+    let kind = if graph_used || any_vector_ran {
+        RetrievalKind::Hybrid
+    } else {
+        RetrievalKind::FullText
+    };
+    call.set_pending_retrieval(AgentRetrieval {
+        id: call.call_id.clone(),
+        call: Some(call.call_id.clone()),
+        kind,
+        result_count: u32::try_from(hits.len())
+            .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?,
+        hits,
+        top_score: best,
+    });
+
+    let mut result = if recall {
+        json!({"sources": output, "context": combined, "tokens": budget - remaining,
+                "degraded": degradation})
+    } else {
+        json!({"results": output, "degraded": degradation})
+    };
+    if external {
+        result["truncated"] = json!(truncated);
+    }
+    Ok(result)
 }
 
 fn rank(left: &SearchHit, right: &SearchHit) -> std::cmp::Ordering {

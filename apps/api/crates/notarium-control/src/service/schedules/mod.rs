@@ -129,11 +129,7 @@ fn receipt(row: &AgentScheduleRunsRow) -> Result<ScheduleRunReceipt, PortError> 
         lease: LeaseEpoch::new(row.lease_epoch as u64)?,
         slot: timestamp(row.slot_utc_ms)?,
         reserved_next_slot: row.reserved_next_slot.map(timestamp).transpose()?,
-        keeper_log: row
-            .keeper_log_id
-            .as_deref()
-            .map(ChatThreadId::parse)
-            .transpose()?,
+        keeper_log: Some(ChatThreadId::parse(&row.keeper_log_id)?),
         claimed_revision: ControlRevision::new(row.claimed_schedule_revision as u64)?,
         status: match row.status.as_str() {
             "claimed" => ScheduleRunStatus::Claimed,
@@ -164,24 +160,21 @@ fn scoped_receipt(
         .as_deref()
         .map(FolderId::parse)
         .transpose()?;
-    // Already published snapshots can predate validation of the log binding
-    // at import. Never expose a log under a different historical project.
     if !schedule_scope_readable(auth, space, keeper_project.as_ref())
-        || value.keeper_log.as_ref().is_some_and(|log| {
-            *log != schedule_log_id(
+        || value.keeper_log.as_ref()
+            != Some(&schedule_log_id(
                 &value.schedule,
                 auth.principal().as_str(),
                 space,
                 keeper_project.as_ref(),
-            )
-        })
+            ))
     {
         value.keeper_log = None;
     }
     Ok(value)
 }
 
-pub(crate) fn schedule_log_id(
+pub fn schedule_log_id(
     schedule: &ScheduleId,
     owner: &str,
     space: &SpaceId,
@@ -265,13 +258,25 @@ impl PrecheckedKeeper {
         }
     }
 }
+struct LiveKeeperControlState {
+    space: SpaceId,
+    run: AgentRunId,
+    config_revision: i64,
+    info: AgentSchedule,
+    expected_log: ChatThreadId,
+    expected_history: HistoryScope,
+    skills: Vec<AbilityRef>,
+    source: EngineAuthContext,
+    mutes: BTreeSet<AbilityIdentity>,
+}
+
 impl ControlService {
-    pub(super) async fn precheck_keeper_catalog(
+    async fn load_live_keeper_control_state(
         &self,
         auth: &EngineAuthContext,
         budget: &OperationBudget,
-        request: &RequestId,
-    ) -> Result<Option<PrecheckedKeeper>, PortError> {
+        check_in_app_provider: bool,
+    ) -> Result<Option<LiveKeeperControlState>, PortError> {
         let Some(AuthenticatedCredential::ScheduledRun {
             schedule,
             run,
@@ -351,12 +356,13 @@ impl ControlService {
                             schedule.as_str()
                         )?
                         .ok_or_else(denied)?;
+                        let now = self.clock.now_ms()?;
                         if row.config_revision != observed.config_revision
                             || row.lease_epoch as u64 != lease.get()
-                            || row.keeper_log_id.as_deref() != Some(expected_log.as_str())
+                            || row.keeper_log_id != expected_log.as_str()
                             || row.keeper_project_folder_id.as_deref()
                                 != schedule_project.map(FolderId::as_str)
-                            || row.expires_at <= self.clock.now_ms()?
+                            || row.expires_at <= now
                             || !matches!(row.status.as_str(), "claimed" | "running")
                         {
                             return Err(denied());
@@ -399,40 +405,98 @@ impl ControlService {
                         {
                             return Err(denied());
                         }
+                        if check_in_app_provider
+                            && let Some(iap) = auth.in_app_provider()
+                        {
+                            let _ = super::provider::selection::revalidate_in_app_provider_tx(
+                                rtx.inner_mut(),
+                                &owner,
+                                &source,
+                                auth,
+                                iap,
+                                super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+                                now,
+                            )
+                            .await?;
+                        }
                         let expected_history: HistoryScope = parse(&row.history_scope)?;
-                        Ok::<_, PortError>((
-                            observed.config_revision,
+                        Ok::<_, PortError>(LiveKeeperControlState {
+                            space: space.clone(),
+                            run: run.clone(),
+                            config_revision: observed.config_revision,
                             info,
                             expected_log,
                             expected_history,
                             skills,
                             source,
                             mutes,
-                        ))
+                        })
                     }
                     .await;
                     let finish = rtx.finish().await;
-                    let (
-                        config_revision,
-                        info,
-                        expected_log,
-                        expected_history,
-                        skills,
-                        source,
-                        mutes,
-                    ) = loaded?;
+                    let state = loaded?;
                     finish?;
+                    Ok(Some(state))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await
+    }
+
+    /// Revalidate a Keeper principal strictly against durable Control SQL state
+    /// (schedule, run lease/expiry, owner, admission, mutes, and optional in-app
+    /// provider attachment) without probing Canonical storage.
+    pub(super) async fn revalidate_keeper_control_only(
+        &self,
+        auth: &EngineAuthContext,
+        budget: &OperationBudget,
+    ) -> Result<(), PortError> {
+        let Some(_) = self
+            .load_live_keeper_control_state(auth, budget, true)
+            .await?
+        else {
+            return Err(denied());
+        };
+        Ok(())
+    }
+
+    pub(super) async fn precheck_keeper_catalog(
+        &self,
+        auth: &EngineAuthContext,
+        budget: &OperationBudget,
+        request: &RequestId,
+    ) -> Result<Option<PrecheckedKeeper>, PortError> {
+        let Some(LiveKeeperControlState {
+            space,
+            run,
+            config_revision,
+            info,
+            expected_log,
+            expected_history,
+            skills,
+            source,
+            mutes,
+        }) = self
+            .load_live_keeper_control_state(auth, budget, false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        budget
+            .run(
+                async {
                     let scope = ScheduleScope::from(&info.definition);
                     let probe_auth = scope
                         .keeper(
                             &source,
-                            run.clone(),
+                            run,
                             note_refs(&info.definition.approved_role, &skills),
                             system_names(&info.definition.approved_role, &skills),
                         )?
                         .with_verified_keeper_log(expected_log)?
                         .with_schedule_version(config_revision as u64);
-                    let ctx = AccountContext::new(probe_auth.clone(), budget.context(request.clone()));
+                    let ctx =
+                        AccountContext::new(probe_auth.clone(), budget.context(request.clone()));
                     let history = self
                         .schedule_history_checked(&ctx, scope, Some(&expected_history))
                         .await?;
@@ -446,7 +510,7 @@ impl ControlService {
                         )
                         .await?;
                     Ok(Some(PrecheckedKeeper {
-                        space: space.clone(),
+                        space,
                         history,
                         project: scope.project.map(|project| project.folder_id.clone()),
                         config_revision,
@@ -634,7 +698,7 @@ impl ControlService {
         let scope = ScheduleScope::from(&info.definition);
         let project_folder = scope.project.map(|project| project.folder_id.clone());
         let log = schedule_log_id(id, &current.owner_id, &space, project_folder.as_ref());
-        if running.keeper_log_id.as_deref() != Some(log.as_str())
+        if running.keeper_log_id != log.as_str()
             || running.keeper_project_folder_id.as_deref()
                 != project_folder.as_ref().map(FolderId::as_str)
         {

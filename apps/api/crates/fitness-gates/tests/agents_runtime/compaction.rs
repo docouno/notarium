@@ -300,7 +300,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
     let updated = fixture
         .canonical
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE chat_entries SET kind='compaction', compacts_through=200 WHERE space_id='{}' AND thread_id='{}' AND entry_seq=25500",
+            "UPDATE chat_entries SET kind='compaction', human_origin=0, compacts_through=200 WHERE space_id='{}' AND thread_id='{}' AND entry_seq=25500",
             scope.space_id.as_str(),
             thread.as_str(),
         ))
@@ -343,7 +343,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
     let marked_65 = fixture
         .canonical
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE chat_entries SET kind='compaction', compacts_through=400 \
+            "UPDATE chat_entries SET kind='compaction', human_origin=0, compacts_through=400 \
              WHERE space_id='{}' AND thread_id='{}' \
                AND entry_seq BETWEEN 24800 AND 25440 AND (entry_seq % 10) = 0",
             scope.space_id.as_str(),

@@ -1,6 +1,6 @@
 use super::{Eligible, hydrate::NoteAdmission, retry_snapshot};
 use crate::{
-    engine::{Clock, SearchEngine, internal},
+    engine::{Clock, SearchEngine},
     lexical::{HitKey, LexicalHit},
     vector::{ChunkMetadata, VectorHit},
 };
@@ -40,6 +40,16 @@ impl Candidate {
             score: 0.0,
             chunks: Vec::new(),
             best_rank: usize::MAX,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(note: NoteId, score: f64) -> Self {
+        Self {
+            note,
+            score,
+            chunks: Vec::new(),
+            best_rank: 0,
         }
     }
 
@@ -141,7 +151,7 @@ pub(super) async fn expand(
 ) -> Result<bool, PortError> {
     let clock = admission.clock;
     let generation = snapshot.cut().generation;
-    let filtered = admission.recipient.is_some();
+    let filtered = admission.scoped();
     let seed_window = if filtered {
         candidates.len()
     } else {
@@ -524,7 +534,7 @@ async fn resolve_graph_notes<'a>(
     if missing.is_empty() {
         return Ok(truncated);
     }
-    if admission.recipient.is_some() {
+    if admission.scoped() {
         let count = missing.len();
         for id in admission
             .select(engine, missing.into_iter(), |id| id, count, true)
@@ -537,14 +547,8 @@ async fn resolve_graph_notes<'a>(
             let mut ctx = admission.context.clone();
             ctx.budget = admission.clock.remaining()?;
             let flags = engine
-                .services
-                .deps
-                .structural
-                .filter_live_visible(&ctx, chunk)
+                .live_flags(&ctx, admission.cut, chunk, admission.placement)
                 .await?;
-            if flags.len() != chunk.len() {
-                return Err(internal("projection_live_batch"));
-            }
             for (note, visible) in chunk.iter().zip(flags) {
                 cache.insert(note.clone(), visible);
             }

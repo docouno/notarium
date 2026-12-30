@@ -61,7 +61,8 @@ impl ScheduleRunGuard {
         &self,
         schedule_id: &str,
         slot_utc_ms: i64,
-        keeper_log_id: Option<&str>,
+        history_scope: &str,
+        keeper_log_id: &str,
         keeper_project_folder_id: Option<&str>,
     ) -> Result<(), PortError> {
         if self.deleted_at.is_none()
@@ -71,18 +72,19 @@ impl ScheduleRunGuard {
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        let Some(log) = keeper_log_id else {
-            // Historical runs without logs have no project binding.
-            return Ok(());
-        };
+        let schedule_space = SpaceId::parse(&self.space_id)?;
+        let history: HistoryScope = parse(history_scope)?;
+        if history.space_id != schedule_space {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         let project = keeper_project_folder_id.map(FolderId::parse).transpose()?;
         let expected = schedule_log_id(
             &ScheduleId::parse(schedule_id)?,
             &self.owner_id,
-            &SpaceId::parse(&self.space_id)?,
+            &schedule_space,
             project.as_ref(),
         );
-        if log != expected.as_str() {
+        if keeper_log_id != expected.as_str() {
             return Err(invalid(ValidationReason::InvalidState));
         }
         Ok(())
@@ -96,7 +98,8 @@ pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), 
         #[sqlx(flatten)]
         schedule: ScheduleRunGuard,
         slot_utc_ms: i64,
-        keeper_log_id: Option<String>,
+        history_scope: String,
+        keeper_log_id: String,
         keeper_project_folder_id: Option<String>,
     }
 
@@ -105,13 +108,13 @@ pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), 
     let mut runs = match tx {
         Transaction::Sqlite(conn) => sqlx::query_as::<_, Run>(
             "SELECT s.schedule_id,s.owner_id,s.space_id,s.deleted_at,s.revision,s.config_revision,
-                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.keeper_log_id,r.keeper_project_folder_id
+                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.history_scope,r.keeper_log_id,r.keeper_project_folder_id
              FROM agent_schedules s JOIN agent_schedule_runs r ON r.schedule_id=s.schedule_id",
         )
         .fetch(&mut **conn),
         Transaction::Postgres(conn) => sqlx::query_as::<_, Run>(
             "SELECT s.schedule_id,s.owner_id,s.space_id,s.deleted_at,s.revision,s.config_revision,
-                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.keeper_log_id,r.keeper_project_folder_id
+                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.history_scope,r.keeper_log_id,r.keeper_project_folder_id
              FROM v1_control.agent_schedules s JOIN v1_control.agent_schedule_runs r ON r.schedule_id=s.schedule_id",
         )
         .fetch(&mut **conn),
@@ -121,7 +124,8 @@ pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), 
         run.schedule.check_run(
             &run.schedule_id,
             run.slot_utc_ms,
-            run.keeper_log_id.as_deref(),
+            &run.history_scope,
+            &run.keeper_log_id,
             run.keeper_project_folder_id.as_deref(),
         )?;
     }
@@ -141,29 +145,10 @@ fn canonical<T: DeserializeOwned + Serialize>(s: &str) -> Result<T, PortError> {
 }
 
 fn validate_ability_ref(reference: &AbilityRef) -> Result<(), PortError> {
-    match (&reference.identity, &reference.scope) {
-        (AbilityIdentity::System { name }, AbilityScope::System) => {
-            if !AbilityIdentity::validate_system_name(name) {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-        }
-        (AbilityIdentity::Note { note }, AbilityScope::Space(space)) => {
-            if &note.space_id != space {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-        }
-        (AbilityIdentity::Note { note }, AbilityScope::Project(project)) => {
-            if note.space_id != project.space_id {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-        }
-        (AbilityIdentity::Note { .. }, AbilityScope::Instance) => {}
-        _ => return Err(invalid(ValidationReason::ScopeMismatch)),
-    }
-    Ok(())
+    reference.validate_structure().map_err(Into::into)
 }
 
-fn skill_pins(value: &str) -> Result<(), PortError> {
+fn skill_pins(value: &str) -> Result<Vec<AbilityRef>, PortError> {
     if value.len() > 65_536 {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -180,7 +165,7 @@ fn skill_pins(value: &str) -> Result<(), PortError> {
     for reference in &refs {
         validate_ability_ref(reference)?;
     }
-    Ok(())
+    Ok(refs)
 }
 fn scope(kind: &str, id: &str, space: &str, owner: &str) -> Result<(), PortError> {
     let valid = match kind {
@@ -196,18 +181,32 @@ fn scope(kind: &str, id: &str, space: &str, owner: &str) -> Result<(), PortError
 }
 pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
     match record {
+        TargetRecord::OauthClients { redirect_uris, .. } => {
+            let uris: Vec<String> = serde_json::from_str(redirect_uris)
+                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            if !(1..=10).contains(&uris.len()) {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            for uri in &uris {
+                crate::service::oauth::validation::redirect(uri)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            }
+        }
         TargetRecord::Pats {
             scope,
+            selected_spaces,
             ability_write,
             ..
         }
         | TargetRecord::OauthGrants {
             scope,
+            selected_spaces,
             ability_write,
             ..
         }
         | TargetRecord::OauthAccessTokens {
             scope,
+            selected_spaces,
             ability_write,
             ..
         } => {
@@ -216,6 +215,25 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 || (*ability_write == 1 && scope != "write")
             {
                 return Err(invalid(ValidationReason::InvalidAuthority));
+            }
+            if let Some(raw) = selected_spaces {
+                // Up to 4,096 native v1 `SpaceId`s can occupy ~156 KiB of JSON
+                // (larger than `closed_json`'s 64 KiB cap), so enforce a bounded
+                // byte cap and strict unique `Vec<SpaceId>` decoding directly.
+                if raw.len() > 4096 * 48 + 2 {
+                    return Err(invalid(ValidationReason::InvalidAuthority));
+                }
+                let spaces: Vec<SpaceId> = serde_json::from_str(raw)
+                    .map_err(|_| invalid(ValidationReason::InvalidAuthority))?;
+                if spaces.len() > 4096 {
+                    return Err(invalid(ValidationReason::InvalidAuthority));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for space in spaces {
+                    if !seen.insert(space) {
+                        return Err(invalid(ValidationReason::InvalidAuthority));
+                    }
+                }
             }
         }
         TargetRecord::Credentials {
@@ -348,12 +366,89 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 },
             )?;
         }
+        TargetRecord::ProviderBudgetBuckets {
+            budget_kind,
+            budget_owner,
+            window_start_ms,
+            window_end_ms,
+            rpm_used,
+            tpm_reserved,
+            tpm_exact,
+        } => {
+            match budget_kind.as_str() {
+                "resource" => {
+                    ProviderResourceId::parse(budget_owner)?;
+                }
+                "credential" => {
+                    CredentialId::parse(budget_owner)?;
+                }
+                "space" => {
+                    SpaceId::parse(budget_owner)?;
+                }
+                _ => return Err(invalid(ValidationReason::InvalidState)),
+            }
+            if *window_start_ms < 0
+                || *window_start_ms % 60_000 != 0
+                || window_start_ms.checked_add(60_000) != Some(*window_end_ms)
+                || *rpm_used < 0
+                || *tpm_reserved < 0
+                || *tpm_exact < 0
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
         TargetRecord::ProviderCallLog {
+            call_id,
+            owner_id,
+            principal,
+            run_id,
+            scope_id,
+            intent_key,
+            request_hash,
+            resource_id,
+            credential_id,
+            policy_epochs,
+            participating_spaces,
+            model_id,
+            reserved_tokens,
+            bucket_keys,
             delivery_state,
+            outcome,
+            usage_source,
+            input_tokens,
+            output_tokens,
+            diagnostic,
+            dispatch_owner,
+            created_at,
             settled_at,
-            ..
-        } if (delivery_state == "settled") != settled_at.is_some() => {
-            return Err(invalid(ValidationReason::InvalidState));
+        } => {
+            crate::service::provider::accounting::validate_stored_call_log(
+                &super::target::ProviderCallLogRow {
+                    call_id: call_id.clone(),
+                    owner_id: owner_id.clone(),
+                    principal: principal.clone(),
+                    run_id: run_id.clone(),
+                    scope_id: scope_id.clone(),
+                    intent_key: intent_key.clone(),
+                    request_hash: request_hash.clone(),
+                    resource_id: resource_id.clone(),
+                    credential_id: credential_id.clone(),
+                    policy_epochs: policy_epochs.clone(),
+                    participating_spaces: participating_spaces.clone(),
+                    model_id: model_id.clone(),
+                    reserved_tokens: *reserved_tokens,
+                    bucket_keys: bucket_keys.clone(),
+                    delivery_state: delivery_state.clone(),
+                    outcome: outcome.clone(),
+                    usage_source: usage_source.clone(),
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    diagnostic: diagnostic.clone(),
+                    dispatch_owner: dispatch_owner.clone(),
+                    created_at: *created_at,
+                    settled_at: *settled_at,
+                },
+            )?;
         }
         TargetRecord::ProviderPreferences {
             owner_id,
@@ -361,11 +456,12 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             scope_id,
             model_kind,
             resource_id,
+            model_id,
             revision,
-            ..
         } => {
             PrincipalId::parse(owner_id)?;
             ProviderResourceId::parse(resource_id)?;
+            notarium_core::ids::ModelProfileId::parse(model_id)?;
             if !matches!(model_kind.as_str(), "completion" | "embedding") || *revision < 0 {
                 return Err(invalid(ValidationReason::InvalidState));
             }
@@ -394,12 +490,13 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             active_role_id,
             ..
         } => {
-            if let Some(project) = project_id {
-                let _: FolderRef = parse(project)?;
-            }
+            let project: Option<FolderRef> = project_id.as_deref().map(parse).transpose()?;
             if let Some(role) = active_role_id {
                 let reference: AbilityRef = parse(role)?;
                 validate_ability_ref(&reference)?;
+                if !reference.scope.matches_episode_project(project.as_ref()) {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
             }
             if name
                 .as_ref()
@@ -602,6 +699,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             }
         }
         TargetRecord::AgentSchedules {
+            space_id,
+            project_folder_id,
             title,
             init_prompt,
             config_revision,
@@ -615,9 +714,31 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             revision,
             ..
         } => {
+            let schedule_space = SpaceId::parse(space_id)?;
+            let schedule_project = project_folder_id
+                .as_deref()
+                .map(FolderId::parse)
+                .transpose()?
+                .map(|folder_id| FolderRef {
+                    space_id: schedule_space.clone(),
+                    folder_id,
+                });
             let role: AbilityRef = parse(approved_role)?;
             validate_ability_ref(&role)?;
-            skill_pins(approved_skills)?;
+            let role_in_scope = match &role.scope {
+                AbilityScope::Project(folder) => schedule_project.as_ref() == Some(folder),
+                AbilityScope::Space(space) => space == &schedule_space,
+                AbilityScope::Instance | AbilityScope::System => true,
+            };
+            if !role_in_scope {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            let skills = skill_pins(approved_skills)?;
+            if skills.iter().any(|skill| {
+                skill.identity == role.identity || !role.scope.can_attach(&skill.scope)
+            }) {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
             let limits: RunLimits = parse(budgets)?;
             let title_invalid = if deleted_at.is_some() {
                 !title.is_empty()
@@ -644,6 +765,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             validate_stored_calendar(cron_expr, timezone, *next_slot_utc_ms)?;
         }
         TargetRecord::McpDedup {
+            owner,
             actor,
             request_key,
             request_hash,
@@ -655,8 +777,9 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             ..
         } => {
             notarium_core::ids::CommandKey::parse(request_key)?;
-            if actor.is_empty()
-                || actor.len() > 512
+            let valid_actor =
+                actor == owner || GrantId::parse(actor).is_ok() || AgentRunId::parse(actor).is_ok();
+            if !valid_actor
                 || operation.is_empty()
                 || operation.len() > 128
                 || request_hash.len() != 32
@@ -676,6 +799,11 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 ("shared" | "committed", None) => {}
                 _ => return Err(invalid(ValidationReason::InvalidState)),
             }
+            notarium_core::ports::mcp_journal::validate_mcp_journal_for_owner(
+                owner,
+                operation,
+                safe_result,
+            )?;
         }
         TargetRecord::AgentScheduleRuns {
             slot_utc_ms,
@@ -687,8 +815,6 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             expires_at,
             reserved_next_slot,
             approved_skills,
-            keeper_log_id,
-            keeper_project_folder_id,
             status,
             finished_at,
             started_at,
@@ -707,7 +833,6 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 || *config_revision < 0
                 || *admission_epoch < 0
                 || reserved_next_slot.is_some_and(|slot| slot <= *slot_utc_ms)
-                || (keeper_log_id.is_none() && keeper_project_folder_id.is_some())
                 || matches!(status.as_str(), "succeeded" | "failed" | "unknown")
                     != finished_at.is_some()
             {

@@ -33,18 +33,27 @@ pub trait StructuralSnapshot: Send + Sync {
         &'a self,
         filter: &'a FieldFilterAstV1,
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>>;
+    /// Validate filter syntax and declared fields against the snapshot's schema
+    /// without materializing the matching note set.
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()>;
     fn outgoing(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     fn incoming(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     /// Compact visible note set matching `filter` that avoids `O(N)` node-vector
     /// expansion across the projection -> search boundary. The default fallback
     /// collects `filter_notes`; production snapshots and scale harnesses should
     /// override this with a compact bitmap representation. Return `None` when the
-    /// predicate does not restrict the note set.
+    /// predicate does not restrict the note set. If `exclude_space_service`
+    /// is set, apply the service mask before ranking or return `NotReady`.
     fn filter_note_set<'a>(
         &'a self,
         filter: &'a FieldFilterAstV1,
+        exclude_space_service: bool,
     ) -> PortFuture<'a, Option<DenseNodeSet>> {
         Box::pin(async move {
+            // Only a snapshot with the assignment mask can satisfy this request.
+            if exclude_space_service {
+                return Err(DomainError::validation(ValidationReason::NotReady).into());
+            }
             Ok(self
                 .filter_notes(filter)
                 .await?
@@ -83,33 +92,27 @@ pub trait StructuralSnapshot: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 }
+/// Narrow current visibility using the same placement rules as the selected cut.
+#[derive(Clone, Copy, Default)]
+pub struct NotePlacementFilter<'a> {
+    pub folder: Option<&'a FolderId>,
+    pub exclude_space_service: bool,
+}
+
 pub trait StructuralReadPort: Send + Sync {
     fn acquire_snapshot(
         &self,
         ctx: SpaceContext,
         causal: CausalBasis,
     ) -> PortFuture<'_, Box<dyn StructuralSnapshot>>;
-    /// Current canonical fence, including class changes; never the pinned snapshot bit.
-    fn is_live_visible<'a>(
-        &'a self,
-        ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool>;
-    /// Return current visibility in request order. The default reads keys separately.
-    /// Final delivery must verify that the canonical head stayed stable across the batch.
+    /// Return current visibility and placement in request order at one live head.
+    /// A hidden filter folder matches no notes, even in an authorized child project.
     fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
         notes: &'a [NoteId],
-    ) -> PortFuture<'a, Vec<bool>> {
-        Box::pin(async move {
-            let mut results = Vec::with_capacity(notes.len());
-            for note in notes {
-                results.push(self.is_live_visible(ctx, note).await?);
-            }
-            Ok(results)
-        })
-    }
+        placement: NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>>;
     /// Preserve request ordering, including absent/hidden rows.
     fn hydrate(
         &self,
@@ -357,11 +360,13 @@ pub enum BoardGroupFieldKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "placement", rename_all = "snake_case")]
+#[serde(tag = "placement", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SemanticPlacement {
     InGroup {
         group: GroupKey,
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         predecessor: Option<NoteId>,
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         successor: Option<NoteId>,
     },
     OutsideView,
@@ -509,6 +514,7 @@ pub trait BoardMutationFactsProvider: Send + Sync {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultFileStamp {
     pub identity: ContentDigest,
     pub size: u64,
@@ -741,7 +747,12 @@ pub trait EventBusPort: Send + Sync {
     ) -> PortFuture<'_, Box<dyn PortStream<SpaceEvent>>>;
 }
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", content = "target", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "target",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum RevocationSelector {
     Principal(PrincipalId),
     Session(AuthSessionId),
@@ -768,6 +779,7 @@ pub enum RevocationSelector {
 pub type AuthorityVersion = u64;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VersionedSelector {
     pub selector: RevocationSelector,
     pub observed_version: AuthorityVersion,

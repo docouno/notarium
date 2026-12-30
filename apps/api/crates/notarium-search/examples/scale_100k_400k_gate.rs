@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     drop((epoch, index));
 
     let (reopen_ms, memory_after_reopen) = measure_warm_reopen(&fixture)?;
-    let movement = fixture.move_folder().await?;
+    let projects = fixture.project_checks().await?;
     let (compact_ms, compacted_segments, memory_after_compact) = measure_compaction(&fixture)?;
     let peak_bytes = peak.finish();
     eprintln!("Measuring embedding queue priority");
@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .and_then(|mem| mem.rss_anon_kib)
         .is_none_or(|kib| kib <= REOPEN_ANON_RSS_LIMIT_KIB);
+    let pinned_text_latency = Latency(projects.pinned_text_query_ms);
     let ok = metrics.lexical.p95() < 40.0
         && metrics.broad_lexical_latency.p95() < 40.0
         && metrics.hybrid.p95() < 95.0
@@ -106,9 +107,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         && metrics.quantization_recall >= 0.85
         && metrics.browse_lookups <= browse_lookup_cap
         && metrics.broad_lexical_lookups < count as usize
-        && movement.0 == 0
-        && movement.1 == 0
-        && movement.2 > 0
+        && projects.tantivy_docs_written == 0
+        && projects.destination_hits > 0
+        && projects.pinned_text_hits > 0
+        && pinned_text_latency.p95() < 95.0
         && foreground == 16
         && peak_bytes < DISK_LIMIT
         && reopen_rss_ok;
@@ -153,11 +155,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "selective_recall_at_10": metrics.selective_recall,
         "quantization_recall_at_10": metrics.quantization_recall,
         "recall_reference": "perturbed topic queries against exhaustive quantized cosine RRF, unquantized f32 cosine reference, and independent scalar crossover reference",
-        "move_folder": {
+        "project_changes": {
             "canonical_descendants": count,
-            "tantivy_docs_written": movement.0,
-            "vector_slots_mutated": movement.1,
-            "post_move_destination_hits": movement.2,
+            "tantivy_docs_written": projects.tantivy_docs_written,
+            "unchanged_lexical_files": projects.unchanged_lexical_files,
+            "unchanged_vector_files": projects.unchanged_vector_files,
+            "post_move_destination_hits": projects.destination_hits,
+            "exact_project_queries": projects.pinned_queries,
+            "exact_project_query_ms": Latency(projects.pinned_query_ms).report(),
+            "exact_project_text_hits": projects.pinned_text_hits,
+            "exact_project_text_query_ms": pinned_text_latency.report(),
         },
         "lane_2_chunks_before_lane_0": foreground,
         "embedding_queue_depths_on_release": queued_on_release,
@@ -217,7 +224,12 @@ fn build(
                 project: None,
                 space: fixture.space.clone(),
                 class: DocClass::UserDoc,
-                ancestor_folders: vec![folder_id.clone(), fixture.root_folder.clone()],
+                ancestor_folders: vec![
+                    folder_id.clone(),
+                    fixture.corpus.clone(),
+                    fixture.root_folder.clone(),
+                ],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(note.clone()),
             },
@@ -290,6 +302,7 @@ fn build(
         tantivy_commit: index.commit_id()?,
         active_index_dir: index_name(1),
         tokenizer_version: TOKENIZER_VERSION,
+        folder_dict_len: u32::try_from(dictionary.len())?,
         remote_admission: None,
         active_model: Some(ResolvedEmbeddingTarget {
             model: fixture.model.clone(),

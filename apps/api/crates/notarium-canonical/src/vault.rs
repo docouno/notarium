@@ -51,18 +51,23 @@ mod folders;
 mod storage;
 
 pub(crate) use content::VaultWrite;
+pub(crate) use content::require_vault_note_ancestors_tx;
 #[cfg(feature = "test-support")]
 pub use content::{
     PG_VAULT_FOLDER_CHILDREN_SQL, PG_VAULT_FOLDER_NOTES_SQL, SQLITE_VAULT_FOLDER_CHILDREN_SQL,
     SQLITE_VAULT_FOLDER_NOTES_SQL,
 };
 pub use notarium_core::ports::VaultFileStamp;
+pub use storage::{
+    MAX_RELATIVE_PATH_BYTES, check_vault_ancestors, parse_vault_ancestors_json, validate_vault_path,
+};
 pub(crate) use storage::{
-    active_binding_tx, check_actor, handoff_purged_note_tx, observation_changed,
+    active_binding_tx, check_write_actor, handoff_purged_note_tx, observation_changed,
     require_active_binding_tx, upsert_observation_tx,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultBinding {
     pub scope: HistoryScope,
     pub generation: ContentDigest,
@@ -72,18 +77,23 @@ pub struct VaultBinding {
 
 /// The adapter supplies the actual relative path and its volume comparison key.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultPath {
     pub relative: String,
     pub key: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultObservation {
     pub note: NoteId,
     /// Last canonical base known to the file. A pending room merge can leave
     /// this at the prior revision while `file` records the accepted disk edit.
     pub revision: RevisionId,
     pub path: VaultPath,
+    /// Active non-root ancestor folders (shallowest to deepest) when this
+    /// observation was bound; length matches the parent directory depth of `path`.
+    pub ancestors: Vec<FolderId>,
     pub file: VaultFileStamp,
     pub carrier_digest: ContentDigest,
 }
@@ -91,8 +101,10 @@ pub struct VaultObservation {
 /// The minimum evidence needed to withdraw a retired publication or hand its
 /// name to the encrypted successor. The old note's carrier is never retained.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultHandoff {
     pub old_note: NoteId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub new_note: Option<NoteRevision>,
     pub observation: VaultObservation,
     pub purge_seq: SpaceSeq,
@@ -112,6 +124,7 @@ pub struct VaultNote {
     pub note: NoteRevision,
     pub class: DocClass,
     pub parent: FolderId,
+    pub ancestors: Vec<FolderId>,
     pub folders: Vec<String>,
     pub slug: String,
     pub carrier: String,
@@ -122,6 +135,11 @@ pub struct VaultNote {
 pub struct VaultNoteHead {
     pub class: DocClass,
     pub revision: RevisionId,
+    pub folder_path: String,
+    pub ancestors: Vec<FolderId>,
+    pub slug: String,
+    pub folder_page: bool,
+    pub writable: bool,
 }
 
 /// A live canonical folder at a binding-relative sibling name.
@@ -264,10 +282,10 @@ mod tests {
         assert!(
             matches!(
                 write_err,
-                Err(PortError::Unavailable(ref failure))
+                Err(PortError::DeadlineExceeded(ref failure))
                     if failure.effect() == CommitEffect::NotCommitted
             ),
-            "expected Unavailable(NotCommitted) on PostgreSQL statement_timeout execute, got {write_err:?}"
+            "expected DeadlineExceeded(NotCommitted) on PostgreSQL statement_timeout execute, got {write_err:?}"
         );
 
         sqlx::query("RESET statement_timeout")

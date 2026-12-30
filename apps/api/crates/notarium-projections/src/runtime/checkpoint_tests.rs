@@ -1,5 +1,6 @@
 mod link_invalidation;
 mod postgres_erasure;
+mod project_boundaries;
 mod retained_schema;
 mod sqlite_erasure;
 
@@ -52,16 +53,20 @@ fn find_checkpoint_file(
         let name = entry.file_name();
         let name = name.to_str()?;
         let rest = name.strip_prefix(&prefix)?;
-        let matches = rest == ".mmap"
-            || (rest.starts_with('_') && rest.ends_with(".mmap") && rest.len() == 1 + 32 + 5);
+        let matches = rest.starts_with('_')
+            && rest.ends_with(".mmap")
+            && rest.len() == 1 + 32 + 5
+            && rest[1..33]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         matches.then(|| entry.path())
     })
 }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = std::env::temp_dir().canonicalize().unwrap();
         let dir = tmp.join(format!(
             "notarium-checkpoint-orphan-{}",
@@ -71,7 +76,7 @@ impl Scratch {
         Self(dir)
     }
 
-    fn root(&self) -> DataRoot {
+    pub(super) fn root(&self) -> DataRoot {
         DataRoot::new(&self.0)
     }
 }
@@ -682,7 +687,8 @@ async fn exercise(
     // The writer has placed Q at its immutable name but never committed the
     // snapshot watermark. The wrong contents distinguish rebuilding from
     // installing an uncommitted file simply because its digest is known.
-    let path_q = root.space_fast_index(generation, &scope.space_id, q);
+    let orphan_nonce = "00000000000000000000000000000005";
+    let path_q = root.space_fast_index_with_nonce(generation, &scope.space_id, q, orphan_nonce);
     let mut file_scope = scope.clone();
     if matches!(orphan, Orphan::PreviousHistory) {
         file_scope.incarnation = HistoryIncarnation::from_bytes(entropy());
@@ -707,7 +713,7 @@ async fn exercise(
                 format_version: u32::from(FORMAT_VERSION),
                 platform_abi: trust.abi,
                 publication_id: cache.clone(),
-                file_nonce: String::new(),
+                file_nonce: orphan_nonce.to_owned(),
                 size_bytes: trust.size,
                 digest: ContentDigest::from_bytes(trust.digest),
                 graph_seq: q,
@@ -758,8 +764,9 @@ async fn exercise(
     assert_ne!(registered.digest.as_bytes(), &wrong_digest);
     assert_eq!(registered.graph_seq, q);
     assert!(!registered.file_nonce.is_empty());
-    let published_q =
-        engine.checkpoint_path(generation, &scope.space_id, q, &registered.file_nonce);
+    let published_q = engine
+        .checkpoint_path(generation, &scope.space_id, q, &registered.file_nonce)
+        .expect("registered checkpoint must have valid hex file_nonce");
     assert_eq!(
         canonical
             .read_space(&scope.space_id)
@@ -945,7 +952,12 @@ async fn exercise_purge_publication(
 
     // A crash from an older runtime could also have left an unregistered
     // immutable file in the resident generation.
-    let orphan = root.space_fast_index(generation, &scope.space_id, SpaceSeq::ZERO);
+    let orphan = root.space_fast_index_with_nonce(
+        generation,
+        &scope.space_id,
+        SpaceSeq::ZERO,
+        "00000000000000000000000000000006",
+    );
     drop(
         FastIndexBuilder::default()
             .publish(
@@ -987,7 +999,8 @@ async fn exercise_purge_publication(
             },
         ),
     ] {
-        drop(FastIndexBuilder::default().publish(file, identity).unwrap());
+        let prepared = FastIndexBuilder::default().prepare(identity).unwrap();
+        std::fs::write(file, prepared.bytes()).unwrap();
     }
     #[cfg(unix)]
     let symlink = {
@@ -1553,5 +1566,235 @@ async fn rebind_waits_for_a_cut_withdrawn_during_admission() {
     assert_eq!(snapshot.cut().projected_seq, seq);
     assert!(snapshot.lookup(&note.value.note).unwrap().is_some());
     runtime.shutdown().await.unwrap();
+    canonical_runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejected() {
+    assert_eq!(
+        crate::mmap::parse_checkpoint_seq("fast_index_17.mmap"),
+        None,
+        "legacy checkpoint filename without 32-hex nonce must be rejected"
+    );
+    assert_eq!(
+        crate::mmap::parse_checkpoint_seq("fast_index_17_0123456789abcdef0123456789abcdef.mmap"),
+        Some(SpaceSeq::new(17).unwrap())
+    );
+
+    // Direct negative checks against `mmap::publish` and `BaseIndexHandle::restore`:
+    // both must reject nonceless filenames and sequence-mismatched filenames even
+    // when bypassing `apply::open_checkpoint`.
+    {
+        let direct_scratch = Scratch::new();
+        let direct_dir = direct_scratch.root().root().join("direct-mmap-checks");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        let direct_scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0x91; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0x92; 16]),
+        };
+        let direct_gen = ProjectionGeneration::new(GENERATION).unwrap();
+        let seq17 = SpaceSeq::new(17).unwrap();
+        let identity = IndexIdentity {
+            generation: direct_gen,
+            scope: direct_scope,
+            seq: seq17,
+        };
+        let make_prepared = || {
+            FastIndexBuilder::default()
+                .prepare(identity.clone())
+                .unwrap()
+        };
+        for (label, filename) in [
+            ("nonceless filename", "fast_index_17.mmap"),
+            (
+                "mismatched sequence filename",
+                "fast_index_18_0123456789abcdef0123456789abcdef.mmap",
+            ),
+        ] {
+            let bad_path = direct_dir.join(filename);
+            let prepared = make_prepared();
+            let err = crate::mmap::publish(prepared, &bad_path, None, None)
+                .expect_err(&format!("mmap::publish must reject {label}"));
+            assert!(
+                matches!(err, crate::index::IndexError::Untrusted(_)),
+                "expected Untrusted from mmap::publish on {label}, got {err:?}"
+            );
+            let prepared2 = make_prepared();
+            std::fs::write(&bad_path, prepared2.bytes()).unwrap();
+            let restore_err = BaseIndexHandle::restore(
+                &bad_path,
+                identity.clone(),
+                crate::mmap::TrustedCheckpoint {
+                    size: prepared2.bytes().len() as u64,
+                    digest: [0u8; 32],
+                    abi: platform_abi(),
+                },
+                None,
+            )
+            .expect_err(&format!("BaseIndexHandle::restore must reject {label}"));
+            assert!(
+                matches!(restore_err, crate::index::IndexError::Untrusted(_)),
+                "expected Untrusted from BaseIndexHandle::restore on {label}, got {restore_err:?}"
+            );
+        }
+    }
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (canonical, canonical_runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(entropy()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let context = owner(&canonical).await;
+    let scope = context.scope();
+    let note = create(&canonical, &context, "nonce-heal", "# Nonce Heal".into()).await;
+    let seq_p = note.receipt.seq();
+    let generation = ProjectionGeneration::new(GENERATION).unwrap();
+    let derived = DerivedStore::open_sqlite(&root, generation).await.unwrap();
+    let runtime = start(&canonical, &derived, &root).await;
+    let engine = runtime.engine();
+    engine
+        .wait_for_projected(scope, seq_p, &budget())
+        .await
+        .unwrap();
+    let published = engine.published_cut(scope).unwrap();
+    assert_eq!(published.watermark.snapshot_seq, seq_p);
+    let cache = engine.cache_identity.clone();
+    let checkpoint_p = derived
+        .trusted_checkpoint(
+            scope,
+            seq_p,
+            u32::from(FORMAT_VERSION),
+            &platform_abi(),
+            &cache,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint at P must be registered after initial projection");
+    assert_eq!(checkpoint_p.file_nonce.len(), 32);
+    runtime.shutdown().await.unwrap();
+
+    // Advance projection to Q > P via `apply::command` while keeping
+    // `watermark.snapshot_seq == P < Q == watermark.projected_seq` so the first
+    // restart deterministically exercises the `snapshot_seq < projected_seq`
+    // recovery path (forgetting corrupt checkpoint P and rebuilding at Q).
+    let note2 = create(
+        &canonical,
+        &context,
+        "nonce-heal-q",
+        "# Nonce Heal Q".into(),
+    )
+    .await;
+    let seq_q = note2.receipt.seq();
+    assert!(seq_q > seq_p);
+    let applied = apply::command(
+        &engine,
+        &published,
+        CommandSeqRange::new(seq_q, seq_q).unwrap(),
+        &Cancellation::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.cut.watermark.snapshot_seq, seq_p);
+    assert_eq!(applied.cut.watermark.projected_seq, seq_q);
+    drop(applied);
+    drop(published);
+    drop(engine);
+
+    let mut current = checkpoint_p;
+    for (idx, bad_nonce) in [
+        "",
+        "short",
+        "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+        "0123456789ABCDEF0123456789ABCDEF",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        derived.forget_checkpoint(&current).await.unwrap();
+        let mut corrupt = current.clone();
+        corrupt.file_nonce = bad_nonce.to_owned();
+        derived.register_checkpoint(&corrupt).await.unwrap();
+
+        let restarted = start(&canonical, &derived, &root).await;
+        let engine = restarted.engine();
+        engine
+            .wait_for_projected(scope, seq_q, &budget())
+            .await
+            .unwrap();
+        let rebuilt = derived
+            .trusted_checkpoint(
+                scope,
+                seq_q,
+                u32::from(FORMAT_VERSION),
+                &platform_abi(),
+                &cache,
+            )
+            .await
+            .unwrap()
+            .expect(
+                "restarted projection must forget corrupt nonce and register a fresh checkpoint",
+            );
+        assert_eq!(
+            rebuilt.seq, seq_q,
+            "rebuilt checkpoint must be registered at projected_seq Q"
+        );
+        assert_eq!(
+            rebuilt.file_nonce.len(),
+            32,
+            "rebuilt checkpoint must have a valid 32-hex nonce (was {bad_nonce:?})"
+        );
+        assert!(
+            rebuilt
+                .file_nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "rebuilt checkpoint nonce must be lowercase hex: {:?}",
+            rebuilt.file_nonce
+        );
+        if idx == 0 {
+            assert!(
+                derived
+                    .trusted_checkpoint(
+                        scope,
+                        seq_p,
+                        u32::from(FORMAT_VERSION),
+                        &platform_abi(),
+                        &cache,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "corrupt checkpoint at P (snapshot_seq < projected_seq) must be forgotten after rebuild"
+            );
+        }
+        let expected_path = root
+            .space_fast_index_dir(generation, &scope.space_id)
+            .join(format!(
+                "fast_index_{}_{}.mmap",
+                seq_q.get(),
+                rebuilt.file_nonce
+            ));
+        assert!(
+            expected_path.exists(),
+            "rebuilt checkpoint file at exact rebuilt.file_nonce must exist: {expected_path:?}"
+        );
+        let snapshot = engine
+            .acquire_snapshot(context.clone(), CausalBasis::Await(Default::default()))
+            .await
+            .unwrap();
+        assert!(snapshot.lookup(&note.value.note).unwrap().is_some());
+        assert!(snapshot.lookup(&note2.value.note).unwrap().is_some());
+        restarted.shutdown().await.unwrap();
+        current = rebuilt;
+    }
+
+    // Legacy non-v1 ClusterId is rejected at the type boundary.
+    assert!(ClusterId::parse("abcdefghijkl").is_err());
+    assert!(serde_json::from_value::<ClusterId>(serde_json::json!("abcdefghijkl")).is_err());
+    let _ = derived;
+
     canonical_runtime.shutdown().await.unwrap();
 }

@@ -55,7 +55,7 @@ impl RecoveryRoot {
     fn open(&self, create: bool) -> io::Result<Option<Dir>> {
         let name = OsStr::new(RECOVERY_DIR);
         let dir = if create {
-            roots::open_or_create_private_dir(&self.data, name)?
+            roots::open_or_create_private_dir(&self.data, name)?.0
         } else {
             let Some(dir) = present(open_child_dir(&self.data, name))? else {
                 return Ok(None);
@@ -91,7 +91,7 @@ impl RecoveryRoot {
         let recovery = &self.for_conversion(source)?;
         #[cfg(target_os = "linux")]
         platform::check_conversion(source, name, recovery)?;
-        let probe = roots::open_or_create_private_dir(recovery, OsStr::new(".probe"))?;
+        let (probe, _) = roots::open_or_create_private_dir(recovery, OsStr::new(".probe"))?;
         platform::verify_private_dir(&probe)?;
         // A crash can strand a marker. A retry of the same durable intent
         // must never depend on deleting or reusing its previous probe.

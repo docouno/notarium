@@ -13,8 +13,8 @@ use std::{
 };
 
 use notarium_canonical::{
-    CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateSpaceSpec, OpenCollabSession,
-    RoomCommandSettlement, SqlBackendConfig,
+    CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateFolderSpec, CreateSpaceSpec,
+    OpenCollabSession, RoomCommandSettlement, SqlBackendConfig,
     vault::{VaultBinding, VaultFileStamp, VaultImport, VaultObservation, VaultPath},
     writer::{ActiveSqlPauseGate, PlannedObservationPause, TestPauseGate},
 };
@@ -222,6 +222,7 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -266,18 +267,19 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
         note: original.note.clone(),
         revision: original.revision.clone(),
         path: path("published.md"),
+        ancestors: vec![],
         carrier_digest: file.digest,
         file,
     };
     store
-        .put_vault_observation(ctx.clone(), &binding, None, old.clone())
+        .put_vault_observation(ctx.clone(), &binding, None, old.clone(), None)
         .await
         .unwrap();
     let mut wrong_digest = old.clone();
     wrong_digest.carrier_digest = read.carrier_digest;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), wrong_digest)
+            .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), wrong_digest, None)
             .await,
         ValidationReason::InvalidDigest,
     );
@@ -285,7 +287,13 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
     wrong_revision.revision = unrelated.revision;
     assert!(matches!(
         store
-            .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), wrong_revision)
+            .put_vault_observation(
+                ctx.clone(),
+                &binding,
+                Some(old.clone()),
+                wrong_revision,
+                None
+            )
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
@@ -295,12 +303,12 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
     next.file = stamp("version two", 43);
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &binding, None, next.clone())
+            .put_vault_observation(ctx.clone(), &binding, None, next.clone(), None)
             .await,
         ValidationReason::CursorStale,
     );
     store
-        .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), next.clone())
+        .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), next.clone(), None)
         .await
         .unwrap();
 
@@ -329,7 +337,7 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
         .unwrap();
     assert!(matches!(
         store
-            .put_vault_observation(ctx, &binding, Some(next), old)
+            .put_vault_observation(ctx, &binding, Some(next), old, None)
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
@@ -348,6 +356,7 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -358,13 +367,13 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
         .store(true, Ordering::SeqCst);
     assert!(
         store
-            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder", DocClass::UserDoc)
             .await
             .is_err()
     );
     let cut = store.vault_head(&ctx).await.unwrap();
     let old = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "folder")
+        .resolve_vault_folder(ctx.clone(), &binding, None, "folder", DocClass::UserDoc)
         .await
         .unwrap();
     assert_eq!(store.vault_head(&ctx).await.unwrap(), cut);
@@ -385,7 +394,11 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
     let safe_point = store.acquire_writer_safe_point().await.unwrap();
     let resolving = |name: &'static str| {
         let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
-        tokio::spawn(async move { store.resolve_vault_folder(ctx, &binding, None, name).await })
+        tokio::spawn(async move {
+            store
+                .resolve_vault_folder(ctx, &binding, None, name, DocClass::UserDoc)
+                .await
+        })
     };
     let first = resolving("Folder");
     tokio::time::timeout(
@@ -413,7 +426,7 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
     );
     assert_eq!(
         store
-            .resolve_vault_folder(ctx.clone(), &binding, None, "renamed")
+            .resolve_vault_folder(ctx.clone(), &binding, None, "renamed", DocClass::UserDoc)
             .await
             .unwrap(),
         old,
@@ -485,16 +498,17 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
     let directory_id = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+        .resolve_vault_folder(ctx.clone(), &binding, None, "Folder", DocClass::UserDoc)
         .await
         .unwrap();
     assert_eq!(
         store
-            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder", DocClass::UserDoc)
             .await
             .unwrap(),
         directory_id
@@ -528,6 +542,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             ctx.clone(),
             &binding,
             original_stamp.clone(),
+            Vec::new(),
             moved_path.clone(),
             mutation(
                 &ctx,
@@ -620,6 +635,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
         note: original.clone(),
         revision: edited.value.revision,
         path: moved_path,
+        ancestors: vec![directory_id.clone()],
         file: fresh_stamp.clone(),
         carrier_digest: fresh_stamp.digest,
     };
@@ -803,6 +819,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 ContentDigest::from_bytes([1; 32]),
                 ContentDigest::from_bytes([2; 32]),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -818,15 +835,25 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 .create_note(ctx.clone(), mutation(&ctx, input.create))
                 .await
                 .unwrap();
+            let obs_path = path(&format!("{folder}{suffix}"));
+            let depth = obs_path.relative.matches('/').count();
+            let ancestors = (0..depth)
+                .map(|i| {
+                    FolderId::from_bytes([
+                        serial, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ])
+                })
+                .collect();
             let stamp = VaultObservation {
                 note: created.value.note,
                 revision: created.value.revision,
-                path: path(&format!("{folder}{suffix}")),
+                path: obs_path,
+                ancestors,
                 carrier_digest: input.file.digest,
                 file: input.file,
             };
             store
-                .put_vault_observation(ctx.clone(), &binding, None, stamp.clone())
+                .put_vault_observation(ctx.clone(), &binding, None, stamp.clone(), None)
                 .await
                 .unwrap();
             observations.push(stamp);
@@ -995,6 +1022,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 binding.root_identity,
                 ContentDigest::from_bytes([3; 32]),
                 Some(binding.generation),
+                None,
             )
             .await
             .unwrap();
@@ -1033,7 +1061,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
         fresh.path = first.path.clone();
         fresh.file.identity = ContentDigest::from_bytes([4; 32]);
         store
-            .put_vault_observation(ctx.clone(), &next, None, fresh.clone())
+            .put_vault_observation(ctx.clone(), &next, None, fresh.clone(), None)
             .await
             .unwrap();
         for (file, claim, blocked) in [
@@ -1065,6 +1093,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 ContentDigest::from_bytes([5; 32]),
                 ContentDigest::from_bytes([6; 32]),
                 Some(next.generation),
+                None,
             )
             .await
             .unwrap();
@@ -1100,6 +1129,7 @@ async fn assert_vault_import_rejects_coalesced_conversion(watch_displaced_owner:
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -1262,6 +1292,7 @@ async fn vault_edit_rejects_anonymous_handoff_evidence_during_and_after_a_coales
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1412,6 +1443,7 @@ async fn assert_vault_write_loses_to_coalesced_purge(edit: bool) {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1450,7 +1482,15 @@ async fn assert_vault_write_loses_to_coalesced_purge(edit: bool) {
                     },
                 );
                 store
-                    .move_vault_note(ctx, &binding, expected, path("moved.md"), request, || true)
+                    .move_vault_note(
+                        ctx,
+                        &binding,
+                        expected,
+                        Vec::new(),
+                        path("moved.md"),
+                        request,
+                        || true,
+                    )
                     .await
                     .map(drop)
             }
@@ -1536,6 +1576,7 @@ async fn room_observation_replay_rejects_a_rebound_vault_in_the_same_incarnation
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -1635,6 +1676,7 @@ async fn room_observation_replay_rejects_a_rebound_vault_in_the_same_incarnation
             binding.root_identity,
             ContentDigest::from_bytes([3; 32]),
             Some(binding.generation),
+            None,
         )
         .await
         .unwrap();
@@ -1658,6 +1700,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1678,20 +1721,18 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
     let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
     let encrypted =
         format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+    let mint_cmd = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: original.value.note.clone(),
+            expected_revision: original.value.revision,
+            new_note: new_note.clone(),
+            new_slug: Some("different-canonical-name".into()),
+            encrypted_carrier: encrypted.clone(),
+        },
+    );
     let converted = store
-        .mint_and_purge(
-            ctx.clone(),
-            mutation(
-                &ctx,
-                MintAndPurge {
-                    old_note: original.value.note.clone(),
-                    expected_revision: original.value.revision,
-                    new_note: new_note.clone(),
-                    new_slug: Some("different-canonical-name".into()),
-                    encrypted_carrier: encrypted.clone(),
-                },
-            ),
-        )
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
         .await
         .unwrap();
     assert!(
@@ -1719,8 +1760,9 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
 
     let stamp_after = VaultObservation {
         note: new_note.clone(),
-        revision: converted.value.new_note.revision,
+        revision: converted.value.new_note.revision.clone(),
         path: stamp_before.path,
+        ancestors: stamp_before.ancestors,
         file: stamp(&encrypted, 41),
         carrier_digest: notarium_syntax::content_digest(&encrypted),
     };
@@ -1750,6 +1792,41 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
             .await
             .unwrap()
     );
+
+    // Advance the PG16 Space writer lease on a peer runtime so `store` holds a
+    // locally-stale writer epoch; replaying the completed mint_and_purge on the
+    // stale runtime must fail closed with InvalidAuthority while the new lease
+    // holder replays cleanly.
+    let (peer_store, peer_runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
+    let next_epoch = LeaseEpoch::new(2).unwrap();
+    peer_store
+        .advance_space_lease(
+            &maintenance_ctx(ServicePurpose::Revocation),
+            ctx.scope(),
+            next_epoch,
+        )
+        .await
+        .unwrap();
+    let stale_err = store
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
+        .await
+        .expect_err("stale writer epoch must not replay completed mint_and_purge");
+    assert!(
+        matches!(
+            stale_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ),
+        "expected InvalidAuthority on stale-epoch mint_and_purge replay, got {stale_err:?}"
+    );
+    let peer_replay = peer_store
+        .mint_and_purge(ctx.clone(), mint_cmd)
+        .await
+        .expect("new writer lease holder must replay completed mint_and_purge");
+    assert!(peer_replay.replayed);
+    assert_eq!(peer_replay.value.new_note, converted.value.new_note);
+
+    peer_runtime.shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
@@ -1766,11 +1843,12 @@ async fn case_only_folder_rename_keeps_folder_and_note_identity_and_records_exac
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
     let id = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "alpha")
+        .resolve_vault_folder(ctx.clone(), &binding, None, "alpha", DocClass::UserDoc)
         .await
         .unwrap();
     let initial = store
@@ -1818,6 +1896,7 @@ async fn case_only_folder_rename_keeps_folder_and_note_identity_and_records_exac
             ctx.clone(),
             &binding,
             previous.clone(),
+            vec![id.clone()],
             path("Alpha/nested.md"),
             mutation(
                 &ctx,
@@ -1854,6 +1933,7 @@ async fn watcher_fence_invalidated_at_commit_rolls_back_trash_receipt_and_stamp(
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -1946,6 +2026,7 @@ async fn trash_vault_note_preserves_unknown_commit_and_isolates_coalesced_batch(
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -2177,6 +2258,7 @@ async fn guarded_candidate_handoff_digest_is_scoped_to_root_and_sqlite_path_inde
             root_a,
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2223,6 +2305,7 @@ async fn guarded_candidate_handoff_digest_is_scoped_to_root_and_sqlite_path_inde
             root_a,
             ContentDigest::from_bytes([3; 32]),
             Some(gen_a1.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2252,6 +2335,7 @@ async fn guarded_candidate_handoff_digest_is_scoped_to_root_and_sqlite_path_inde
             root_b,
             ContentDigest::from_bytes([4; 32]),
             Some(gen_a2.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2289,6 +2373,7 @@ async fn vault_observation_no_change_and_put_observation_enforce_handoff_quarant
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -2464,7 +2549,13 @@ async fn vault_observation_no_change_and_put_observation_enforce_handoff_quarant
     poisoned_put.file.identity = obs_a.file.identity;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &binding, Some(obs_b.clone()), poisoned_put)
+            .put_vault_observation(
+                ctx.clone(),
+                &binding,
+                Some(obs_b.clone()),
+                poisoned_put,
+                None,
+            )
             .await,
         ValidationReason::CursorStale,
     );
@@ -2493,6 +2584,7 @@ async fn write_vault_state_enforces_canonical_effect_guard_and_rejects_confirmed
                 revoked_ctx,
                 ContentDigest::from_bytes([1; 32]),
                 ContentDigest::from_bytes([2; 32]),
+                None,
                 None,
             )
             .await,
@@ -2538,6 +2630,7 @@ async fn write_vault_state_enforces_canonical_effect_guard_and_rejects_confirmed
                 ContentDigest::from_bytes([1; 32]),
                 ContentDigest::from_bytes([2; 32]),
                 None,
+                None,
             )
             .await,
         ValidationReason::InvalidAuthority,
@@ -2548,6 +2641,7 @@ async fn write_vault_state_enforces_canonical_effect_guard_and_rejects_confirmed
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -2625,6 +2719,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([11; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2664,6 +2759,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([12; 32]),
             Some(g1.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2723,6 +2819,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
                     guarded,
                     &binding,
                     obs,
+                    Vec::new(),
                     path("rebind-move-dst.md"),
                     cmd,
                     || true,
@@ -2739,6 +2836,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             ctx.clone(),
             &g2,
             move_obs.clone(),
+            Vec::new(),
             path("rebind-move-dst.md"),
             move_cmd.clone(),
             || true,
@@ -2750,6 +2848,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             ctx.clone(),
             &g2,
             move_obs,
+            Vec::new(),
             path("rebind-move-dst.md"),
             move_cmd,
             || true,
@@ -2764,6 +2863,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([13; 32]),
             Some(g2.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2847,6 +2947,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([14; 32]),
             Some(g3.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2870,6 +2971,7 @@ async fn vault_publication_ids_paginates_bounded_union_and_ignores_tombstones() 
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -3049,6 +3151,7 @@ async fn rejected_batch_does_not_trigger_visibility_commit_or_refresh() {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3179,7 +3282,8 @@ async fn rejected_batch_does_not_trigger_visibility_commit_or_refresh() {
         let view = live.try_read().unwrap();
         assert_eq!(view.head(), first.receipt.seq());
         assert!(matches!(
-            view.classify(&ctx, &first.value.note, true).unwrap(),
+            view.classify(&ctx, &first.value.note, true, Default::default())
+                .unwrap(),
             notarium_canonical::LiveNoteStatus::ActiveVisible(_)
         ));
     }
@@ -3467,12 +3571,19 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
 
     let parent_folder = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "tree-parent")
+        .resolve_vault_folder(
+            ctx.clone(),
+            &binding,
+            None,
+            "tree-parent",
+            DocClass::UserDoc,
+        )
         .await
         .unwrap();
     let child_a = store
@@ -3481,6 +3592,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-child-a",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3490,6 +3602,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-child-b",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3499,6 +3612,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-child-c",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3508,6 +3622,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-trashed",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3517,6 +3632,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(trashed_folder.clone()),
             "active-below-trashed",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3835,16 +3951,36 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             ContentDigest::from_bytes([32; 32]),
             ContentDigest::from_bytes([33; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
-    let instance_child = store
-        .resolve_vault_folder(
-            instance_admin_ctx.clone(),
-            &instance_binding,
-            None,
-            "instance-child",
-        )
+    assert!(matches!(
+        store
+            .resolve_vault_folder(
+                instance_admin_ctx.clone(),
+                &instance_binding,
+                None,
+                "instance-child",
+                DocClass::UserDoc,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
+    ));
+    let instance_child = FolderId::from_bytes([167; 16]);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: instance_admin_ctx.scope().clone(),
+            active_epoch: instance_rec.active_epoch,
+            folder_id: instance_child.clone(),
+            parent: None,
+            slug: "instance-child".into(),
+            display_name: "instance-child".into(),
+            is_project: false,
+            project_slug: None,
+            actor: instance_admin_ctx.auth().principal().clone(),
+            timestamp: None,
+        })
         .await
         .unwrap();
     let instance_skill = sample_note_id(166);
@@ -3910,6 +4046,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
                 ContentDigest::from_bytes([34; 32]),
                 ContentDigest::from_bytes([35; 32]),
                 None,
+                None,
             )
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -3934,6 +4071,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
             ctx.clone(),
             root_id,
             ContentDigest::from_bytes([11; 32]),
+            None,
             None,
         )
         .await
@@ -3985,6 +4123,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
             root_id,
             ContentDigest::from_bytes([12; 32]),
             Some(g1.generation),
+            None,
         )
         .await
         .unwrap();
@@ -4002,6 +4141,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
         note: target.value.note.clone(),
         revision: target.value.revision,
         path: path("target-g2.md"),
+        ancestors: vec![],
         file: stamp("target body", 162),
         carrier_digest: notarium_syntax::content_digest("target body"),
     };
@@ -4011,7 +4151,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
     poisoned_prior_handoff.file.identity = obs_prior_purged.file.identity;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_handoff)
+            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_handoff, None)
             .await,
         ValidationReason::CursorStale,
     );
@@ -4021,14 +4161,14 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
     poisoned_prior_obs.file.identity = obs_prior_live.file.identity;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_obs)
+            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_obs, None)
             .await,
         ValidationReason::CursorStale,
     );
 
     // 3. put_vault_observation succeeds with an unquarantined identity.
     store
-        .put_vault_observation(ctx.clone(), &g2, None, base_target_obs.clone())
+        .put_vault_observation(ctx.clone(), &g2, None, base_target_obs.clone(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -4110,6 +4250,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
         note: successor_note.clone(),
         revision: converted.value.new_note.revision,
         path: obs_convert.path.clone(),
+        ancestors: obs_convert.ancestors.clone(),
         file: stamp(&encrypted, 165),
         carrier_digest: notarium_syntax::content_digest(&encrypted),
     };
@@ -4205,6 +4346,7 @@ async fn move_vault_note_aborts_when_watch_fence_trips() {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4245,6 +4387,7 @@ async fn move_vault_note_aborts_when_watch_fence_trips() {
             ctx.clone(),
             &binding,
             expected.clone(),
+            Vec::new(),
             path("target.md"),
             mutation(
                 &ctx,
@@ -4291,6 +4434,7 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -4389,6 +4533,7 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
             ctx.clone(),
             &binding,
             expected_a.clone(),
+            Vec::new(),
             path("quarantined.md"),
             mutation(
                 &ctx,
@@ -4415,6 +4560,7 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
             ctx.clone(),
             &binding,
             expected_a,
+            Vec::new(),
             path("clean.md"),
             mutation(
                 &ctx,
@@ -4430,4 +4576,839 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
     assert_validation_err(&fenced_err, ValidationReason::CursorStale);
 
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_replay_policy_rejects_instance_space_and_non_vault_write_classes_before_receipt_lookup()
+ {
+    let root = TempDataRoot::new("vault-replay-phase1");
+    let config = CanonicalConfig::local_default(sample_installation_id(39), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let owner = sample_principal_id(39);
+
+    // 1. Instance Space must fail Phase 1 with SpaceReadOnly before binding/receipt lookup.
+    let inst_rec = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(39),
+            incarnation: sample_incarnation(39),
+            root_folder_id: sample_folder_id(39),
+            slug: "instance-vault-reject".into(),
+            kind: SpaceKind::Instance,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let inst_human = VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([39; 16]),
+        BTreeMap::from([(
+            inst_rec.scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::TrustedNone);
+    let inst_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(inst_human),
+        inst_rec.scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let dummy_binding = VaultBinding {
+        scope: inst_rec.scope.clone(),
+        generation: ContentDigest::from_bytes([1; 32]),
+        root_identity: ContentDigest::from_bytes([2; 32]),
+        cursor: SpaceSeq::ZERO,
+    };
+    let inst_err = store
+        .import_vault_note(
+            inst_ctx.clone(),
+            &dummy_binding,
+            mutation(&inst_ctx, candidate(39, None, "inst-note", "# Inst\n")),
+        )
+        .await;
+    assert!(
+        matches!(inst_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+        "vault mutation on Instance Space must fail Phase 1 SpaceReadOnly before binding lookup, got {inst_err:?}"
+    );
+
+    // 2. Personal Space with a committed vault receipt under CommandKey K1, then retried
+    //    with a different hash by a caller whose write_classes exclude UserDoc and EncryptedNote:
+    //    must fail Phase 1 SpaceReadOnly (never IdempotencyKeyReused).
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([3; 32]),
+            ContentDigest::from_bytes([4; 32]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let shared_key = CommandKey::from_bytes([0x39; 16]);
+    let mut first = mutation(&ctx, candidate(40, None, "vault-seed", "# Seed\n"));
+    first.identity.key = shared_key.clone();
+    store
+        .import_vault_note(ctx.clone(), &binding, first)
+        .await
+        .unwrap();
+
+    let restricted_human = VerifiedHuman::attest(
+        sample_principal_id(31),
+        GrantId::from_bytes([41; 16]),
+        BTreeMap::from([(
+            ctx.scope().space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: BTreeSet::from([DocClass::AgentMemory, DocClass::Profile]),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::TrustedNone);
+    let restricted_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(restricted_human),
+        ctx.scope().clone(),
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let mut conflict_probe = mutation(
+        &restricted_ctx,
+        candidate(41, None, "vault-other", "# Other\n"),
+    );
+    conflict_probe.identity.key = shared_key.clone();
+    conflict_probe.identity.hash = ContentDigest::from_bytes([0x99; 32]);
+    let restricted_err = store
+        .import_vault_note(restricted_ctx.clone(), &binding, conflict_probe)
+        .await;
+    assert!(
+        matches!(
+            restricted_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "vault mutation without UserDoc/EncryptedNote write class must fail Phase 1 SpaceReadOnly before receipt lookup, got {restricted_err:?}"
+    );
+
+    // 3. UserDoc-only caller importing DocClass::EncryptedNote with BOTH a stale
+    //    VaultBinding generation and a conflicting CommandKey must fail SpaceReadOnly
+    //    before binding generation or receipt lookup.
+    let user_doc_only_human = VerifiedHuman::attest(
+        sample_principal_id(31),
+        GrantId::from_bytes([42; 16]),
+        BTreeMap::from([(
+            ctx.scope().space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::TrustedNone);
+    let user_doc_only_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(user_doc_only_human),
+        ctx.scope().clone(),
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let stale_binding = VaultBinding {
+        generation: ContentDigest::from_bytes([0xEE; 32]),
+        ..binding.clone()
+    };
+    let mut enc_import = candidate(42, None, "vault-enc", "# Enc\n");
+    enc_import.create.class = DocClass::EncryptedNote;
+    let mut enc_mut = mutation(&user_doc_only_ctx, enc_import);
+    enc_mut.identity.key = shared_key.clone();
+    enc_mut.identity.hash = ContentDigest::from_bytes([0x98; 32]);
+    let enc_err = store
+        .import_vault_note(user_doc_only_ctx.clone(), &stale_binding, enc_mut)
+        .await;
+    assert!(
+        matches!(enc_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+        "UserDoc-only caller importing EncryptedNote must fail SpaceReadOnly before binding/receipt check, got {enc_err:?}"
+    );
+    let head_before_folder_probes = store.vault_head(&ctx).await.unwrap();
+    assert!(
+        matches!(
+            store
+                .resolve_vault_folder(
+                    restricted_ctx.clone(),
+                    &binding,
+                    None,
+                    "blocked-non-vault-class",
+                    DocClass::UserDoc,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "resolve_vault_folder without UserDoc/EncryptedNote write class must fail SpaceReadOnly"
+    );
+    assert!(
+        matches!(
+            store
+                .resolve_vault_folder(
+                    user_doc_only_ctx.clone(),
+                    &binding,
+                    None,
+                    "blocked-enc-folder",
+                    DocClass::EncryptedNote,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "UserDoc-only caller calling resolve_vault_folder for EncryptedNote must fail SpaceReadOnly"
+    );
+    assert!(
+        matches!(
+            store
+                .resolve_vault_folder(
+                    ctx.clone(),
+                    &binding,
+                    None,
+                    "blocked-skill-folder",
+                    DocClass::Skill,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::ClassMismatch
+        ),
+        "resolve_vault_folder for non-vault DocClass::Skill must fail ClassMismatch"
+    );
+    assert_eq!(
+        store.vault_head(&ctx).await.unwrap(),
+        head_before_folder_probes,
+        "rejected resolve_vault_folder probes must not create empty canonical folders"
+    );
+
+    // 4. Direct ReplayPolicy::Vault exercise via commit_intercepted_external_observation(..., Some(vault_commit))
+    //    on SpaceKind::Instance and on {AgentMemory, Profile} write_classes with conflicting CommandKey.
+    let dummy_settlement = RoomCommandSettlement {
+        owner_id: "room-owner".into(),
+        expected_lease: LeaseEpoch::new(1).unwrap(),
+        expected_lineage: notarium_core::ids::LineageEpoch::new(1).unwrap(),
+        expected_base_rev: RevisionId::from_bytes([0x43; 16]),
+        final_carrier: "# Obs\n".into(),
+        yrs_snapshot: vec![1, 0],
+        compacted_through_update_seq: Some(0),
+    };
+    let inst_obs = ExternalObservation {
+        note: sample_note_id(43),
+        base_revision: RevisionId::from_bytes([0x43; 16]),
+        observed_digest: notarium_syntax::content_digest("# Obs\n"),
+        disk_identity: ContentDigest::from_bytes([0x43; 32]),
+        content: ObservedContent::Carrier("# Obs\n".into()),
+    };
+    let inst_vault_commit = VaultObservationCommit {
+        prior: ContentDigest::from_bytes([0x43; 32]),
+        observed: stamp("# Obs\n", 43),
+        claimed_note: false,
+    };
+    let inst_obs_err = store
+        .commit_intercepted_external_observation(
+            inst_ctx.clone(),
+            CommandIdentity {
+                scope: inst_ctx.scope().clone(),
+                actor: owner.clone(),
+                key: CommandKey::from_bytes([0x43; 16]),
+                hash: ContentDigest::from_bytes([0x43; 32]),
+            },
+            notarium_core::ports::Preconditions::default(),
+            inst_obs.clone(),
+            dummy_settlement.clone(),
+            Some(inst_vault_commit),
+        )
+        .await;
+    assert!(
+        matches!(
+            inst_obs_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "commit_intercepted_external_observation with vault_commit on Instance Space must fail SpaceReadOnly, got {inst_obs_err:?}"
+    );
+    let restricted_vault_commit = VaultObservationCommit {
+        prior: ContentDigest::from_bytes([0x44; 32]),
+        observed: stamp("# Obs\n", 44),
+        claimed_note: false,
+    };
+    let restricted_obs_err = store
+        .commit_intercepted_external_observation(
+            restricted_ctx.clone(),
+            CommandIdentity {
+                scope: restricted_ctx.scope().clone(),
+                actor: sample_principal_id(31),
+                key: shared_key,
+                hash: ContentDigest::from_bytes([0x97; 32]),
+            },
+            notarium_core::ports::Preconditions::default(),
+            inst_obs,
+            dummy_settlement,
+            Some(restricted_vault_commit),
+        )
+        .await;
+    assert!(
+        matches!(
+            restricted_obs_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "commit_intercepted_external_observation with vault_commit and non-vault write_classes must fail Phase 1 SpaceReadOnly before receipt lookup, got {restricted_obs_err:?}"
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rename_vault_folder_for_note_replays_cleanly_and_interrupted_mint_and_purge_rejects_seq_mismatch()
+ {
+    let root = TempDataRoot::new("vault-folder-replay-and-mint-seq");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([11; 32]),
+            ContentDigest::from_bytes([12; 32]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let folder = store
+        .resolve_vault_folder(ctx.clone(), &binding, None, "docs", DocClass::UserDoc)
+        .await
+        .unwrap();
+    let folder_snap = store
+        .vault_folder_at(&ctx, &binding, None, "docs")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut input = candidate(51, None, "note", "body");
+    input.create.parent = Some(folder.clone());
+    input.path = path("docs/note.md");
+    let created = store
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, input))
+        .await
+        .unwrap();
+
+    // 1. Replay identical `rename_vault_folder_for_note` command: must succeed
+    //    via `ReplayPolicy::Vault` with `replayed == true` and no sequence advance.
+    let mut rename_cmd = mutation(
+        &ctx,
+        RenameFolder {
+            folder: folder.clone(),
+            name: "Docs".into(),
+        },
+    );
+    rename_cmd.preconditions.revision = Some(folder_snap.revision.clone());
+    let first = store
+        .rename_vault_folder_for_note(
+            ctx.clone(),
+            &binding,
+            created.value.note.clone(),
+            created.value.revision.clone(),
+            vec![folder.clone()],
+            "docs".into(),
+            rename_cmd.clone(),
+            || true,
+        )
+        .await
+        .unwrap();
+    assert!(!first.replayed());
+    let seq_after_first = store
+        .read_space(&ctx.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let replay = store
+        .rename_vault_folder_for_note(
+            ctx.clone(),
+            &binding,
+            created.value.note.clone(),
+            created.value.revision.clone(),
+            vec![folder.clone()],
+            "docs".into(),
+            rename_cmd,
+            || true,
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed());
+    assert_eq!(replay.receipt(), first.receipt());
+    assert_eq!(replay.value(), first.value());
+    assert_eq!(
+        store
+            .read_space(&ctx.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_after_first
+    );
+
+    // 2. Interrupted `mint_and_purge` resumes cleanly on idempotent replay and
+    //    completes both `pending_purges` and blob retirements.
+    let mut mint_target = candidate(52, None, "secret", "plain secret");
+    mint_target.create.parent = Some(folder.clone());
+    mint_target.path = path("Docs/secret.md");
+    let old = store
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, mint_target))
+        .await
+        .unwrap();
+    let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let encrypted =
+        format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+    let mint_cmd = mutation(
+        &ctx,
+        notarium_core::ports::MintAndPurge {
+            old_note: old.value.note.clone(),
+            expected_revision: old.value.revision.clone(),
+            new_note: NoteId::from_bytes([0x53; 16]),
+            new_slug: Some("secret-enc".into()),
+            encrypted_carrier: encrypted,
+        },
+    );
+    store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must leave pending_purges row");
+
+    let db_path = root.data_root().canonical();
+    let resumed = store
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
+        .await
+        .expect("replaying interrupted mint_and_purge must resume and complete cleanly");
+    assert_eq!(resumed.value.new_note.note, mint_cmd.input.new_note);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let completed_phase: String = conn
+        .query_row(
+            "SELECT phase FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                mint_cmd.identity.key.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(completed_phase, "completed");
+    drop(conn);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_note_placement_parent_returns_committed_folder_for_ensure_suffix_and_existing() {
+    use notarium_core::ports::{CreateNoteAt, NoteDestination};
+
+    let root = TempDataRoot::new("ensure-suffix-replay-parent-verify");
+    let config = CanonicalConfig::local_default(sample_installation_id(32), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let note_id = NoteId::from_bytes([0x61; 16]);
+    let cmd = mutation(
+        &ctx,
+        CreateNoteAt {
+            folder_page: false,
+            note: note_id.clone(),
+            destination: NoteDestination::EnsureSuffix {
+                base: None,
+                suffix: "alpha/beta".into(),
+            },
+            slug: "placed".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Placed\n".into(),
+        },
+    );
+    let created = store
+        .create_note_at(ctx.clone(), cmd.clone())
+        .await
+        .expect("initial EnsureSuffix create_note_at must succeed");
+    assert!(!created.replayed);
+
+    let proof_req = Mutation {
+        identity: cmd.identity.clone(),
+        preconditions: cmd.preconditions.clone(),
+        input: notarium_core::ports::NotePlacementReplayProof::CreateAt(
+            notarium_core::ports::CreateNoteAtProof {
+                note: cmd.input.note.clone(),
+                destination: cmd.input.destination.clone(),
+                slug: cmd.input.slug.clone(),
+                class: cmd.input.class,
+                carrier_digest: notarium_core::ids::ContentDigest::from_bytes(
+                    *blake3::hash(cmd.input.carrier.as_bytes()).as_bytes(),
+                ),
+                folder_page: cmd.input.folder_page,
+            },
+        ),
+    };
+    let direct_parent_ok = store
+        .replay_note_placement_parent(ctx.clone(), proof_req)
+        .await
+        .expect("direct replay_note_placement_parent must succeed");
+    assert_eq!(
+        direct_parent_ok,
+        Some(notarium_core::model::FolderRef {
+            space_id: ctx.scope().space_id.clone(),
+            folder_id: created.value.parent.clone(),
+        })
+    );
+    let replayed = store
+        .create_note_at(ctx.clone(), cmd)
+        .await
+        .expect("EnsureSuffix replay must succeed");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.value, created.value);
+
+    let existing_note_id = NoteId::from_bytes([0x62; 16]);
+    let existing_cmd = mutation(
+        &ctx,
+        CreateNoteAt {
+            folder_page: false,
+            note: existing_note_id,
+            destination: NoteDestination::Existing(None),
+            slug: "placed-existing".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Placed Existing\n".into(),
+        },
+    );
+    let existing_created = store
+        .create_note_at(ctx.clone(), existing_cmd.clone())
+        .await
+        .expect("initial Existing create_note_at must succeed");
+    assert!(!existing_created.replayed);
+    let existing_proof = Mutation {
+        identity: existing_cmd.identity.clone(),
+        preconditions: existing_cmd.preconditions.clone(),
+        input: notarium_core::ports::NotePlacementReplayProof::CreateAt(
+            notarium_core::ports::CreateNoteAtProof {
+                note: existing_cmd.input.note.clone(),
+                destination: existing_cmd.input.destination.clone(),
+                slug: existing_cmd.input.slug.clone(),
+                class: existing_cmd.input.class,
+                carrier_digest: notarium_core::ids::ContentDigest::from_bytes(
+                    *blake3::hash(existing_cmd.input.carrier.as_bytes()).as_bytes(),
+                ),
+                folder_page: existing_cmd.input.folder_page,
+            },
+        ),
+    };
+    assert_eq!(
+        store
+            .replay_note_placement_parent(ctx.clone(), existing_proof)
+            .await
+            .unwrap(),
+        Some(notarium_core::model::FolderRef {
+            space_id: ctx.scope().space_id.clone(),
+            folder_id: existing_created.value.parent.clone(),
+        })
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_mint_and_purge_recovers_live_and_scrubbed_and_rejects_out_of_bounds() {
+    let root = TempDataRoot::new("mint-and-purge-recovery");
+    let config = CanonicalConfig::local_default(sample_installation_id(33), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let encrypted =
+        format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+
+    // 1. Live-successor recovery: interrupt mint_and_purge right after Step 1
+    //    (pending_purges has full detail bytes with live new_note_rev while
+    //    command_receipts.sanitized_envelope_msgpack has zeroed RevisionId).
+    //    Reopening CanonicalRuntime must recover and complete the pending purge.
+    let old_live = store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(70),
+                    parent: None,
+                    slug: "mint-recover-live".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Recover Live\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let new_live_id = sample_note_id(71);
+    let mint_live_cmd = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: old_live.value.note.clone(),
+            expected_revision: old_live.value.revision.clone(),
+            new_note: new_live_id.clone(),
+            new_slug: Some("mint-recover-live-enc".into()),
+            encrypted_carrier: encrypted.clone(),
+        },
+    );
+    store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store
+        .mint_and_purge(ctx.clone(), mint_live_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must interrupt mint_and_purge");
+    runtime.shutdown().await.unwrap();
+
+    let (store2, runtime2) = CanonicalRuntime::open(config.clone()).await.expect(
+        "CanonicalRuntime::open must recover interrupted mint_and_purge with live successor",
+    );
+    // Verify BEFORE replay that startup recovery itself completed the pending
+    // purge, marked command_receipts 'completed', and finished blob retirements.
+    let db_path = root.data_root().canonical();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (phase, receipt_status, unretired): (Option<String>, String, i64) = (
+            conn.query_row(
+                "SELECT phase FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2",
+                rusqlite::params![
+                    ctx.scope().space_id.as_str(),
+                    mint_live_cmd.identity.key.as_str()
+                ],
+                |r| r.get(0),
+            )
+            .ok(),
+            conn.query_row(
+                "SELECT status FROM command_receipts WHERE space_id = ?1 AND idempotency_key = ?2",
+                rusqlite::params![
+                    ctx.scope().space_id.as_str(),
+                    mint_live_cmd.identity.key.as_str()
+                ],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.query_row(
+                "SELECT COUNT(*) FROM blob_retirements WHERE space_id = ?1 AND status <> 'completed'",
+                rusqlite::params![ctx.scope().space_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        );
+        assert!(
+            matches!(phase.as_deref(), None | Some("completed")),
+            "startup recovery must complete pending_purges before replay, got phase={phase:?}"
+        );
+        assert_eq!(
+            receipt_status, "completed",
+            "startup recovery must mark mint_and_purge receipt completed before replay"
+        );
+        assert_eq!(
+            unretired, 0,
+            "startup recovery must retire all pending blobs before replay"
+        );
+    }
+    let replayed_live = store2
+        .mint_and_purge(ctx.clone(), mint_live_cmd.clone())
+        .await
+        .expect("replaying recovered mint_and_purge must succeed");
+    assert!(replayed_live.replayed);
+    assert_eq!(replayed_live.value.new_note.note, new_live_id);
+    assert_ne!(
+        replayed_live.value.new_note.revision,
+        notarium_core::ids::RevisionId::from_bytes([0u8; 16])
+    );
+
+    // 2. Step 5c scrubbed-successor recovery: interrupt mint_and_purge #2, then
+    //    purge its successor (scrubbing command_receipts.response_payload_id,
+    //    pending_purges.sanitized_response_msgpack, and new_note_rev_id), then
+    //    reopen CanonicalRuntime; recovery must still complete cleanly.
+    let old_scrub = store2
+        .create_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(72),
+                    parent: None,
+                    slug: "mint-recover-scrub".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Recover Scrub\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let new_scrub_id = sample_note_id(73);
+    let mint_scrub_cmd = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: old_scrub.value.note.clone(),
+            expected_revision: old_scrub.value.revision.clone(),
+            new_note: new_scrub_id.clone(),
+            new_slug: Some("mint-recover-scrub-enc".into()),
+            encrypted_carrier: encrypted.clone(),
+        },
+    );
+    store2
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store2
+        .mint_and_purge(ctx.clone(), mint_scrub_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must interrupt second mint_and_purge");
+    let _ = store2
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: new_scrub_id.clone(),
+                    disposition: notarium_core::ports::DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .expect("purging successor note must succeed and scrub Step 5c receipt");
+    runtime2.shutdown().await.unwrap();
+
+    let (store3, runtime3) = CanonicalRuntime::open(config.clone())
+        .await
+        .expect("CanonicalRuntime::open must recover interrupted mint_and_purge after Step 5c successor scrub");
+    // Verify BEFORE replay that Step 5c scrubbed recovery also completed
+    // `pending_purges`, `command_receipts.status`, and `blob_retirements`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let phase: Option<String> = conn
+            .query_row(
+                "SELECT phase FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2",
+                rusqlite::params![
+                    ctx.scope().space_id.as_str(),
+                    mint_scrub_cmd.identity.key.as_str()
+                ],
+                |r| r.get(0),
+            )
+            .ok();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM command_receipts WHERE space_id = ?1 AND idempotency_key = ?2",
+                rusqlite::params![
+                    ctx.scope().space_id.as_str(),
+                    mint_scrub_cmd.identity.key.as_str()
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let unretired: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blob_retirements WHERE space_id = ?1 AND status <> 'completed'",
+                rusqlite::params![ctx.scope().space_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            matches!(phase.as_deref(), None | Some("completed")),
+            "Step 5c startup recovery must complete pending_purges before replay, got phase={phase:?}"
+        );
+        assert_eq!(status, "completed");
+        assert_eq!(unretired, 0);
+    }
+
+    // 2b. Live idempotent retry of an interrupted `mint_and_purge` AFTER its
+    //     successor was purged (Step 5c scrub) must also complete cleanly via
+    //     the sanitized command receipt rather than failing on scrubbed pending bytes.
+    let old_live_scrub = store3
+        .create_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(74),
+                    parent: None,
+                    slug: "mint-live-retry-scrub".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Live Retry Scrub\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let new_live_scrub_id = sample_note_id(75);
+    let mint_live_scrub_cmd = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: old_live_scrub.value.note.clone(),
+            expected_revision: old_live_scrub.value.revision.clone(),
+            new_note: new_live_scrub_id.clone(),
+            new_slug: Some("mint-live-retry-scrub-enc".into()),
+            encrypted_carrier: encrypted.clone(),
+        },
+    );
+    store3
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store3
+        .mint_and_purge(ctx.clone(), mint_live_scrub_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must interrupt third mint_and_purge");
+    let _ = store3
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: new_live_scrub_id.clone(),
+                    disposition: notarium_core::ports::DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .expect("purging third successor note must scrub Step 5c receipt");
+    let retried_scrub = store3
+        .mint_and_purge(ctx.clone(), mint_live_scrub_cmd)
+        .await
+        .expect_err("live retry after Step 5c successor scrub must return ResourceNotFound");
+    assert!(
+        matches!(
+            retried_scrub,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "expected Domain(ResourceNotFound) when successor was purged, got {retried_scrub:?}"
+    );
+
+    runtime3.shutdown().await.unwrap();
 }

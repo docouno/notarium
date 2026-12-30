@@ -47,8 +47,10 @@ pub enum SourceFolder {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewSource {
     pub scope: SourceScope,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub folder: Option<SourceFolder>,
     pub recursive: bool,
     pub classes: BTreeSet<DocClass>,
@@ -69,12 +71,15 @@ impl Default for ViewSource {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotaDescriptor {
     pub kind: ViewKind,
     pub source: ViewSource,
     pub filter: FieldFilterAstV1,
     pub sort: SortSpec,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub group_by: Option<String>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub date_field: Option<String>,
     pub columns: Vec<GroupKey>,
     /// Authored presentation data survives projection and schema recompilation.
@@ -110,6 +115,7 @@ pub enum DescriptorState {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompiledViews {
     pub descriptors: BTreeMap<ViewKey, DescriptorState>,
     pub has_pending_nota: bool,
@@ -546,10 +552,9 @@ fn parse_source(fields: &Fields, may_inherit_folder: bool) -> DomainResult<ViewS
 }
 
 fn parse_source_folder(value: &str) -> DomainResult<SourceFolder> {
-    if let Ok(id) = FolderId::parse_v1(value) {
+    if let Ok(id) = FolderId::parse(value) {
         return Ok(SourceFolder::Id(id));
     }
-    // Keep a single path name a path even when it has a legacy ID's length.
     // Root-relative path lookup belongs to the retained projection cut.
     if value == "/" {
         return Ok(SourceFolder::Path(value.to_owned()));

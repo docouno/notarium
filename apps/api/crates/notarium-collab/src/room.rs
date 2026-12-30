@@ -274,25 +274,33 @@ pub(crate) struct RoomHandle {
     opening_space_epoch: AuthorityVersion,
 }
 
+fn record_policy_eviction_inner(
+    requested: &AtomicU64,
+    settled_counter: &AtomicU64,
+    scopes_lock: &std::sync::Mutex<BoundedPolicyEvictions>,
+    evicted: EvictedPeerScope,
+) -> u64 {
+    let eviction_gen = requested.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    let mut scopes = scopes_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let settled = settled_counter.load(Ordering::Acquire);
+    if eviction_gen > settled {
+        scopes.record(evicted, eviction_gen);
+    }
+    eviction_gen
+}
+
 impl RoomHandle {
     pub fn opening_space_epoch(&self) -> AuthorityVersion {
         self.opening_space_epoch
     }
 
     pub fn record_policy_eviction(&self, evicted: EvictedPeerScope) -> u64 {
-        let eviction_gen = self
-            .policy_eviction_requested
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        let mut scopes = self
-            .policy_evicted_scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
-        if eviction_gen > settled {
-            scopes.record(evicted, eviction_gen);
-        }
-        eviction_gen
+        record_policy_eviction_inner(
+            &self.policy_eviction_requested,
+            &self.policy_eviction_settled,
+            &self.policy_evicted_scopes,
+            evicted,
+        )
     }
 
     pub fn policy_eviction_matching<F>(&self, predicate: F) -> Option<u64>
@@ -425,6 +433,11 @@ impl RoomHandle {
         self.storage_changed.notify_one();
     }
 
+    fn has_pending_change(&self) -> bool {
+        self.pending_broad_change.load(Ordering::Acquire)
+            || self.pending_note_seq.load(Ordering::Acquire) != 0
+    }
+
     fn take_needs_revalidate(&self) -> bool {
         let broad = self.pending_broad_change.swap(false, Ordering::AcqRel);
         let pending_seq = self.pending_note_seq.swap(0, Ordering::AcqRel);
@@ -534,7 +547,16 @@ struct RoomLease {
 
 impl RoomLease {
     fn authority(&self, role: PeerRole) -> OutboundAuthority {
+        self.outbound(role, None)
+    }
+
+    fn outbound(
+        &self,
+        role: PeerRole,
+        ready: Option<notarium_core::ids::RevisionId>,
+    ) -> OutboundAuthority {
         OutboundAuthority::Active {
+            ready,
             scope: self.scope.clone(),
             role,
             lease: self.epoch,
@@ -570,6 +592,7 @@ pub(crate) struct Room {
     empty_since: Option<Instant>,
     peers: HashMap<u64, Peer>,
     presence: Presence,
+    last_validated_auth_gen: Option<u64>,
 }
 
 impl Room {
@@ -635,6 +658,7 @@ impl Room {
             empty_since: Some(Instant::now()),
             peers: HashMap::new(),
             presence: Presence::default(),
+            last_validated_auth_gen: None,
         };
         let lifecycle = handle.clone();
         let shutdown = hub.shutdown_token();
@@ -821,6 +845,17 @@ impl Room {
                     },
                 }
             };
+            // A queued frame can win select! over a storage notification.
+            // Reconcile membership before processing the frame, including
+            // presence-only messages that never enter WAL admission.
+            let mut validated_frame = false;
+            if matches!(command, RoomCommand::Frame { .. })
+                && handle.has_pending_change()
+                && handle.take_needs_revalidate()
+            {
+                self.revalidate().await?;
+                validated_frame = true;
+            }
             match command {
                 RoomCommand::Join {
                     id,
@@ -838,7 +873,8 @@ impl Room {
                 }
                 RoomCommand::Frame { id, frame } => {
                     let mut batch = Vec::new();
-                    self.handle_frame(id, &frame, &mut batch).await?;
+                    self.handle_frame(id, &frame, &mut batch, &mut validated_frame)
+                        .await?;
                     let coalesce = Instant::now() + self.config.wal_coalesce;
                     let has_multiple_editors = self
                         .peers
@@ -865,8 +901,12 @@ impl Room {
                             }
                         };
                         match command {
-                            Some(RoomCommand::Frame { id, frame }) => {
-                                self.handle_frame(id, &frame, &mut batch).await?;
+                            Some(RoomCommand::Frame { id, frame })
+                                if !handle.has_pending_change() =>
+                            {
+                                let mut coalesced_validated = false;
+                                self.handle_frame(id, &frame, &mut batch, &mut coalesced_validated)
+                                    .await?;
                                 frames += 1;
                             }
                             other => {
@@ -989,6 +1029,11 @@ impl Room {
                 return (outcome, None);
             }
         };
+        // The metadata read for this join may already observe a move
+        // whose notification has not been processed yet.
+        if let Err(error) = self.reconcile_peers(&facts).await {
+            return (JoinOutcome::RoomClosing, Some(error));
+        }
         if outbound.guard.check().is_err() || !is_authorized(&ctx, role, &facts) {
             return (JoinOutcome::Denied, None);
         }
@@ -1004,7 +1049,10 @@ impl Room {
             fm_writable: self.carrier.fm_writable,
         };
         if outbound
-            .send(ready.encode(), self.lease.authority(role))
+            .send(
+                ready.encode(),
+                self.lease.outbound(role, Some(ready.current_rev_id)),
+            )
             .is_err()
             || outbound
                 .send(
@@ -1035,17 +1083,72 @@ impl Room {
         (JoinOutcome::Accepted, None)
     }
 
+    fn evict_peer_for_policy(&self, peer: &Peer) {
+        peer.outbound.guard.close(SessionClose::POLICY);
+        // Record directly on the room in case this peer had already
+        // been closed for a non-policy reason (e.g. SLOW_CONSUMER) and
+        // detached its hub registration before revocation was observed.
+        record_policy_eviction_inner(
+            &self.policy_eviction_requested,
+            &self.policy_eviction_settled,
+            &self.policy_evicted_scopes,
+            EvictedPeerScope::from_context(&peer.ctx),
+        );
+    }
+
     fn recheck_peer_access(&self, facts: &notarium_core::auth::ResourceFacts) {
         for peer in self.peers.values() {
             if !is_authorized(&peer.ctx, peer.role, facts) {
-                peer.outbound.guard.close(SessionClose::POLICY);
+                self.evict_peer_for_policy(peer);
             }
         }
     }
 
     async fn revalidate(&mut self) -> Result<(), PortError> {
+        let before_gen = self.store.sqlite_auth_commit_generation();
         let facts = self.refresh_metadata(&self.budget()).await?;
-        self.recheck_peer_access(&facts);
+        self.reconcile_peers(&facts).await?;
+        let after_gen = self.store.sqlite_auth_commit_generation();
+        self.last_validated_auth_gen = (before_gen == after_gen).then_some(after_gen).flatten();
+        Ok(())
+    }
+
+    async fn revalidate_for_presence(
+        &mut self,
+        validated_frame: &mut bool,
+    ) -> Result<bool, PortError> {
+        if *validated_frame {
+            return Ok(true);
+        }
+        if let Some(current_gen) = self.store.sqlite_auth_commit_generation()
+            && self.last_validated_auth_gen == Some(current_gen)
+        {
+            *validated_frame = true;
+            return Ok(true);
+        }
+        let before_gen = self.store.sqlite_auth_commit_generation();
+        let facts = match self.refresh_metadata(&self.budget()).await {
+            Ok(facts) => facts,
+            Err(error) if mutations::is_fatal_room_metadata_error(&error) => return Err(error),
+            Err(_) => {
+                self.last_validated_auth_gen = None;
+                return Ok(false);
+            }
+        };
+        // Propagate every post-eviction checkpoint or reconcile failure (including
+        // CommitEffect::Unknown) so the room closes rather than staying dirty.
+        self.reconcile_peers(&facts).await?;
+        let after_gen = self.store.sqlite_auth_commit_generation();
+        self.last_validated_auth_gen = (before_gen == after_gen).then_some(after_gen).flatten();
+        *validated_frame = true;
+        Ok(true)
+    }
+
+    async fn reconcile_peers(
+        &mut self,
+        facts: &notarium_core::auth::ResourceFacts,
+    ) -> Result<(), PortError> {
+        self.recheck_peer_access(facts);
         if self.reap_peers() {
             self.carrier.last_writer_auth = None;
             self.carrier.last_writer_peer = None;
@@ -1098,6 +1201,7 @@ impl Room {
         id: u64,
         frame: &[u8],
         batch: &mut Vec<PendingUpdate>,
+        validated_frame: &mut bool,
     ) -> Result<(), PortError> {
         let Some(peer) = self.peers.get(&id) else {
             return Ok(());
@@ -1132,8 +1236,11 @@ impl Room {
             let role = peer.role;
             match message {
                 InboundMessage::SyncStep1(state) => {
-                    self.flush_batch(batch).await?;
-                    bytes = 0;
+                    if !batch.is_empty() {
+                        self.flush_batch(batch).await?;
+                        bytes = 0;
+                        *validated_frame = false;
+                    }
                     let Ok(state) = state.decode_known(|client| self.twin.has_client(client))
                     else {
                         return self
@@ -1155,11 +1262,13 @@ impl Room {
                     }
                 }
                 InboundMessage::SyncStep2(update) | InboundMessage::Update(update) => {
-                    if batch.len() >= WAL_GROUP_SIZE
-                        || bytes.saturating_add(update.len() * 2) > WAL_GROUP_BYTES
+                    if !batch.is_empty()
+                        && (batch.len() >= WAL_GROUP_SIZE
+                            || bytes.saturating_add(update.len() * 2) > WAL_GROUP_BYTES)
                     {
                         self.flush_batch(batch).await?;
                         bytes = 0;
+                        *validated_frame = false;
                     }
                     if let Some(staged) = self.stage(id, update, batch).await? {
                         if batch.is_empty() {
@@ -1170,6 +1279,7 @@ impl Room {
                     } else if batch.is_empty() {
                         bytes = 0;
                     }
+                    *validated_frame = false;
                 }
                 InboundMessage::Awareness(update) => {
                     let Ok(update) = update.decode() else {
@@ -1184,6 +1294,25 @@ impl Room {
                             )
                             .await;
                     };
+                    if update.clients.is_empty() {
+                        continue;
+                    }
+                    // A placement commit may precede the room notification.
+                    // Settle earlier writes before reaping a revoked sender.
+                    if !batch.is_empty() {
+                        self.flush_batch(batch).await?;
+                        bytes = 0;
+                        *validated_frame = false;
+                    }
+                    if !self.revalidate_for_presence(validated_frame).await? {
+                        continue;
+                    }
+                    let Some(peer) = self.peers.get(&id) else {
+                        break;
+                    };
+                    if peer.outbound.guard.check().is_err() {
+                        break;
+                    }
                     if let Some(update) = self.presence.apply(id, update) {
                         self.broadcast_except(id, encode_awareness(&update));
                     }
@@ -1312,6 +1441,24 @@ impl Room {
                     }));
                 }
                 Err(reason) => {
+                    let has_foreign_prefix =
+                        !staged_after_flush && prefix.iter().any(|update| update.peer != id);
+                    if has_foreign_prefix {
+                        // A preceding update from another peer in `prefix` may be
+                        // rejected on flush (e.g. revoked author) or have dirtied
+                        // the staging twin. Flush `prefix` without closing this
+                        // peer's input and retry staging against authoritative state.
+                        self.reset_staging(prefix)?;
+                        self.flush_batch(prefix).await?;
+                        let Some(peer) = self.peers.get(&id) else {
+                            return Ok(None);
+                        };
+                        if peer.role != PeerRole::Editor || peer.outbound.guard.check().is_err() {
+                            return Ok(None);
+                        }
+                        staged_after_flush = true;
+                        continue;
+                    }
                     if let Some(peer) = self.peers.get(&id) {
                         peer.outbound.guard.stop_input();
                     }
@@ -1325,6 +1472,11 @@ impl Room {
                             self.lease.authority(peer.role),
                             SessionClose::POLICY,
                         );
+                    }
+                    if self.reap_peers() {
+                        self.carrier.last_writer_auth = None;
+                        self.carrier.last_writer_peer = None;
+                        self.checkpoint(&self.budget()).await?;
                     }
                     return Ok(None);
                 }
@@ -1361,6 +1513,7 @@ impl Room {
 
     async fn retry_authorized(&mut self, writes: Vec<PendingUpdate>) -> Result<(), PortError> {
         let facts = self.refresh_metadata(&self.budget()).await?;
+        self.reconcile_peers(&facts).await?;
         for mut update in writes {
             let Some(peer) = self.peers.get(&update.peer) else {
                 continue;
@@ -1369,7 +1522,7 @@ impl Room {
                 continue;
             }
             if !is_authorized(&peer.ctx, peer.role, &facts) {
-                peer.outbound.guard.close(SessionClose::POLICY);
+                self.evict_peer_for_policy(peer);
                 continue;
             }
             let staged = self
@@ -1410,12 +1563,17 @@ impl Room {
                     | DomainError::ResourceNotFound,
                 )) => {
                     if let Some(peer) = self.peers.get(&update.peer) {
-                        peer.outbound.guard.close(SessionClose::POLICY);
+                        self.evict_peer_for_policy(peer);
                     }
                     self.reset_staging(&[])?;
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if self.reap_peers() {
+            self.carrier.last_writer_auth = None;
+            self.carrier.last_writer_peer = None;
+            self.checkpoint(&self.budget()).await?;
         }
         Ok(())
     }
@@ -1606,6 +1764,21 @@ mod tests {
             )),
             opening_space_epoch: 0,
         }
+    }
+
+    #[test]
+    fn queued_presence_observes_pending_membership_changes_before_notification() {
+        let handle = test_handle();
+        assert!(!handle.has_pending_change());
+        handle.storage_changed();
+        assert!(handle.has_pending_change());
+        assert!(handle.take_needs_revalidate());
+        assert!(!handle.has_pending_change());
+        handle.note_solo_committed(17);
+        assert!(handle.has_pending_change());
+        handle.last_self_seq.store(17, Ordering::Release);
+        assert!(!handle.take_needs_revalidate());
+        assert!(!handle.has_pending_change());
     }
 
     #[test]

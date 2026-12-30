@@ -1237,6 +1237,7 @@ async fn apply_mutations(
                 check_space!(row);
                 if u64::from(row.dense_id) >= next.next_dense_id
                     || u64::from(row.dense_folder_id) >= next.next_dense_folder_id
+                    || (row.memory_slot.is_some() && row.doc_class != DocClass::AgentMemory)
                     || row.lifecycle == Lifecycle::Purged
                 {
                     return Err(stale());

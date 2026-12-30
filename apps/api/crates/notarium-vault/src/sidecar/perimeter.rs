@@ -460,7 +460,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_http_11_spends_a_ticket_and_accepts_short_core_ids() {
+    async fn only_http_11_spends_a_ticket_and_enforces_v1_core_ids() {
+        const SP_A: &str = "sp_01010101010101010101010101010101";
+        const NT_A: &str = "nt_02020202020202020202020202020202";
+        const SP_B: &str = "sp_03030303030303030303030303030303";
+        const NT_B: &str = "nt_04040404040404040404040404040404";
+
         struct Verifier(AtomicUsize);
 
         impl WsTicketVerifier for Verifier {
@@ -469,10 +474,7 @@ mod tests {
                 request: WsTicketRequest,
             ) -> Pin<Box<dyn Future<Output = Option<Extensions>> + Send + '_>> {
                 Box::pin(async move {
-                    let expected = [
-                        ("Az09_-bcDE12", "0123456789abCDef"),
-                        ("0123456789abCDef", "Az09_-bcDE12"),
-                    ];
+                    let expected = [(SP_A, NT_A), (SP_B, NT_B)];
                     let index = self.0.fetch_add(1, Ordering::Relaxed);
                     assert_eq!(
                         (request.space_id.as_str(), request.note_id.as_str()),
@@ -500,31 +502,20 @@ mod tests {
             (
                 false,
                 Version::HTTP_11,
-                "Az09_-bcDE12",
-                "0123456789abCDef",
+                SP_A,
+                NT_A,
                 StatusCode::UNAUTHORIZED,
             ),
-            (
-                true,
-                Version::HTTP_10,
-                "Az09_-bcDE12",
-                "0123456789abCDef",
-                StatusCode::UNAUTHORIZED,
-            ),
+            (true, Version::HTTP_10, SP_A, NT_A, StatusCode::UNAUTHORIZED),
             (
                 true,
                 Version::HTTP_11,
                 "Az09_-bcDE12",
                 "0123456789abCDef",
-                StatusCode::OK,
+                StatusCode::UNAUTHORIZED,
             ),
-            (
-                true,
-                Version::HTTP_11,
-                "0123456789abCDef",
-                "Az09_-bcDE12",
-                StatusCode::OK,
-            ),
+            (true, Version::HTTP_11, SP_A, NT_A, StatusCode::OK),
+            (true, Version::HTTP_11, SP_B, NT_B, StatusCode::OK),
         ] {
             let request = Request::builder()
                 .version(version)
@@ -774,7 +765,7 @@ mod tests {
 
             let ws_req = Request::builder()
                 .method(Method::GET)
-                .uri("/api/v1/spaces/Az09_-bcDE12/notes/0123456789abCDef/collab")
+                .uri("/api/v1/spaces/sp_01010101010101010101010101010101/notes/nt_02020202020202020202020202020202/collab")
                 .header(HOST, AUTHORITY)
                 .header(ORIGIN, SidecarOrigin::App.as_str())
                 .header(CONNECTION, "Upgrade")

@@ -13,7 +13,7 @@ use super::{
     sql::{Kind, SqlColumn, SqlRecord, SqlTransaction, SqlValue, value},
 };
 
-pub(super) const SCHEMA_VERSION: i64 = 6;
+pub(super) const SCHEMA_VERSION: i64 = 8;
 const MMAP_VERSION: i64 = crate::mmap::FORMAT_VERSION as i64;
 
 pub(super) async fn initialize(
@@ -27,7 +27,7 @@ pub(super) async fn initialize(
     if metadata_present(tx).await? {
         match metadata_state(tx, "derived_schema_meta", generation).await? {
             MetadataState::Current => return Ok(true),
-            MetadataState::Obsolete { .. } => return Ok(false),
+            MetadataState::Obsolete => return Ok(false),
             MetadataState::Empty => {}
         }
     } else {
@@ -104,23 +104,7 @@ pub(super) fn sqlite_ddl() -> String {
 pub(super) enum MetadataState {
     Empty,
     Current,
-    Obsolete { schema_version: i64 },
-}
-
-impl MetadataState {
-    /// An older index format or Unicode version prevents serving the
-    /// generation, but leaves its SQL rows safe to erase. Schema 5 also
-    /// shares all erasure columns with 6, including target_dense_id.
-    /// The new candidate ordinal is never read by the eraser.
-    pub(super) fn supports_erasure(&self) -> bool {
-        matches!(
-            self,
-            Self::Current
-                | Self::Obsolete {
-                    schema_version: 5 | SCHEMA_VERSION
-                }
-        )
-    }
+    Obsolete,
 }
 
 pub(super) async fn metadata_present(tx: &mut SqlTransaction<'_>) -> Result<bool, PortError> {
@@ -183,9 +167,7 @@ pub(super) async fn metadata_state(
     {
         return Err(generation_mismatch());
     }
-    Ok(MetadataState::Obsolete {
-        schema_version: schema,
-    })
+    Ok(MetadataState::Obsolete)
 }
 
 fn expected_metadata(generation: ProjectionGeneration) -> Vec<SqlValue> {
@@ -257,8 +239,10 @@ fn indexes(postgres: bool) -> String {
         }
     };
     format!("
-    CREATE INDEX IF NOT EXISTS projected_folder_paths ON projected_folders (space_id, {path})
+    CREATE INDEX IF NOT EXISTS projected_folder_paths ON projected_folders (space_id, {path}, folder_id)
         WHERE norm_path_prefix IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS projected_folder_project ON projected_folders (space_id, project_folder_id, {path}, folder_id)
+        WHERE norm_path_prefix IS NOT NULL AND project_folder_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS projected_folder_cover ON projected_folders (space_id, cover_note_id)
         WHERE cover_note_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS projected_folder_alias_target ON projected_folder_aliases (space_id, target_folder_id);

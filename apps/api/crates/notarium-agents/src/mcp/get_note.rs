@@ -3,7 +3,7 @@ use notarium_core::{
     DomainError,
     document::{MAX_BATCH_METADATA_BYTES, ViewBlock, ViewState, charge_metadata},
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
-    ids::{ContentDigest, NoteId, SpaceSeq},
+    ids::{ContentDigest, NoteId, SpaceId, SpaceSeq},
     ports::{
         GetNote, GraphNodeId, GraphQuery, GraphTier, GroupKey, PageLimit, SpaceContext, ViewQuery,
         ViewRef,
@@ -52,171 +52,213 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
             .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?,
     )?;
     let detailed = args["responseFormat"].as_str() != Some("concise");
-    let (ctx, located) = corpus::locate_note_preflight(call, &note).await?;
-    let err_checkpoint = call.egress_checkpoint();
-    let mut body_witness: Option<notarium_core::ports::NoteEgressWitness> = None;
-    let outcome: Result<NoteOutput, PortError> = async {
-        let snapshot = call
-            .registry
-            .engine
-            .get_note(
-                ctx.with_preflight_taint(),
-                GetNote {
-                    note: note.clone(),
-                    revision: None,
-                    causal: CausalBasis::Await(Default::default()),
-                },
-            )
-            .await
-            .map_err(note_error)?;
-        if snapshot.document.reference().note_id != note {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
-        let carrier = corpus::note_document(call, &ctx, &snapshot.document)
-            .await
-            .map_err(note_error)?;
-        if call.is_in_app() {
-            let mut tmp = notarium_core::ports::BranchEgressScope::default();
-            tmp.record_note_document(&snapshot.document);
-            body_witness = tmp.notes.into_iter().next();
-        }
-        let header = frontmatter::analyze(&carrier, snapshot.document.class())?;
-        let markdown = markdown::analyze(&carrier, header.carrier.body)?;
-        let views = nota::analyze(&carrier, header.carrier.body, &note, &markdown, false)?.blocks;
-        let mut omitted = 0;
-        let fields = safe_fields(header.fields.unwrap_or_default(), &mut omitted);
-        let mut payload = json!({
-            "noteId": note,
-            "versionToken": snapshot.document.revision(),
-            "class": snapshot.document.class(),
-            "spaceId": ctx.scope().space_id,
-            "frontmatter": fields,
-            "unsafeFrontmatterKeysOmitted": omitted,
-        });
-        if let Some(provenance) = snapshot.provenance {
-            payload["title"] = json!(provenance.title);
-            payload["path"] = json!(provenance.path);
-            payload["projectId"] = json!(provenance.project);
-            payload["provenance"] = json!({
-                "principal": provenance.principal,
-                "modifiedAt": provenance.modified_at,
-            });
-            if provenance.folder_page
-                && let Some(folder) = call
-                    .registry
-                    .engine
-                    .resolve_folder_path(
-                        call.space(ctx.scope().clone())?,
-                        snapshot.parent,
-                        String::new(),
-                    )
-                    .await?
-                && folder.cover_note.as_ref() == Some(&note)
-            {
-                match corpus::folder_metadata(call, &ctx, &folder).await {
-                    Ok(_) => {
-                        payload["folderPage"] = json!({
-                            "status": "present",
-                            "folderId": folder.reference.folder_id,
-                            "folderPath": folder.path,
-                            "noteId": note,
-                        })
-                    }
-                    Err(error) if corpus::hidden(&error) => (),
-                    Err(error) => return Err(error),
+    let (ctx, _located) = if let Some(raw_space) = args["space"].as_str() {
+        let live_space = if let Ok(id) = SpaceId::parse(raw_space)
+            && call.auth.spaces().contains_key(&id)
+        {
+            session::readable_space(call, &id)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?
+        } else {
+            let history = session::space_history_by_slug(call, raw_space)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            session::readable_space(call, &history.space_id)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?
+        };
+        let compact = call.confined_compact_space(live_space.history).await?;
+        let space_id = compact.scope().space_id.clone();
+        let is_foreign = call
+            .auth
+            .pinned_write_space()
+            .is_some_and(|pin| pin != &space_id && !call.auth.is_instance_space(&space_id));
+        // Two-Phase Space Boundary Gate: once an explicit foreign Active Space
+        // is admitted, entering it commits foreign scope/taint even on a
+        // post-boundary miss (`ResourceNotFound`), matching `list_notes` and
+        // `search`/`recall`.
+        let staged_boundary = if is_foreign {
+            if call.is_in_app() {
+                if compact.auth().can_access_space_wide(&space_id) {
+                    call.record_space_metadata(&space_id)?;
+                } else if let Some(project) = compact
+                    .auth()
+                    .spaces()
+                    .get(&space_id)
+                    .and_then(|grant| grant.project_root.clone())
+                {
+                    call.record_folder_scope(notarium_core::ports::FolderEgressScope {
+                        space_id: space_id.clone(),
+                        project: Some(project),
+                    })?;
                 }
+                None
+            } else {
+                Some(compact.auth().check_space_boundary(&live_space.space)?)
             }
-        }
-
-        // Observe the Space after reading the carrier so the derived reads include
-        // both the returned view definition and writes to its candidate notes.
-        let head = if detailed {
-            let space = session::readable_space(call, &ctx.scope().space_id).await?;
-            ctx.scope().check(&space.history)?;
-            Some(space.last_seq)
         } else {
             None
         };
-        let mut display_body = String::new();
-        let mut offset = header.carrier.body.start();
-        let mut views_out = Vec::with_capacity(views.len());
-        let mut view_rows = MAX_VIEW_ROWS;
-        let mut view_bytes = MAX_BATCH_METADATA_BYTES;
-        let mut view_rows_truncated = false;
-        for (index, view) in views.into_iter().enumerate() {
-            display_body.push_str(&carrier[offset..view.span.start()]);
-            let result = describe_view(
-                call,
-                &ctx,
-                (&note, snapshot.document.revision()),
-                &view,
-                index,
-                head,
-                (&mut view_rows, view_bytes),
-            )
-            .await?;
-            view_rows_truncated |= result["rowsTruncated"] == true;
-            append_view(
-                &mut display_body,
-                detailed.then_some(&mut views_out),
-                &mut view_bytes,
-                result,
-            )?;
-            offset = view.span.end();
-        }
-        display_body.push_str(&carrier[offset..header.carrier.body.end()]);
-        if let Some(head) = head {
-            if markdown.headings.len() > MAX_OUTLINE_HEADINGS {
-                payload["outlineTruncated"] = Value::Bool(true);
-            }
-            payload["outline"] = Value::Array(
-                markdown
-                    .headings
-                    .into_iter()
-                    .take(MAX_OUTLINE_HEADINGS)
-                    .map(|heading| {
-                        json!({
-                            "level": heading.level, "title": heading.title,
-                        })
-                    })
-                    .collect(),
-            );
-            payload["links"] = graph(call, &ctx, &note, head).await?;
-            if !views_out.is_empty() {
-                payload["views"] = Value::Array(views_out);
-                if view_rows_truncated {
-                    payload["viewRowsTruncated"] = Value::Bool(true);
+        let found = match corpus::note_in_space_preflight(call, &compact, &note).await {
+            Ok(found) => {
+                if let Some(staged) = staged_boundary {
+                    staged.commit(compact.auth());
                 }
+                found
+            }
+            Err(err) => {
+                if let Some(staged) = staged_boundary
+                    && notarium_core::auth::PendingTaint::commits_on_error(&err)
+                {
+                    staged.commit(compact.auth());
+                }
+                return Err(err);
+            }
+        };
+        (compact, found)
+    } else {
+        corpus::locate_note_preflight(call, &note).await?
+    };
+
+    let snapshot = call
+        .registry
+        .engine
+        .get_note(
+            ctx.with_preflight_taint(),
+            GetNote {
+                note: note.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .map_err(note_error)?;
+    if snapshot.document.reference().note_id != note {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    let carrier = corpus::note_document(call, &ctx, &snapshot.document)
+        .await
+        .map_err(note_error)?;
+    let header = frontmatter::analyze(&carrier, snapshot.document.class())?;
+    let markdown = markdown::analyze(&carrier, header.carrier.body)?;
+    let views = nota::analyze(&carrier, header.carrier.body, &note, &markdown, false)?.blocks;
+    let mut omitted = 0;
+    let fields = safe_fields(header.fields.unwrap_or_default(), &mut omitted);
+    let mut payload = json!({
+        "noteId": note,
+        "versionToken": snapshot.document.revision(),
+        "class": snapshot.document.class(),
+        "spaceId": ctx.scope().space_id,
+        "frontmatter": fields,
+        "unsafeFrontmatterKeysOmitted": omitted,
+    });
+    if let Some(provenance) = snapshot.provenance {
+        if call.is_in_app() && snapshot.document.path_requires_space_wide(ctx.auth()) {
+            call.record_space_metadata(&ctx.scope().space_id)?;
+        }
+        payload["title"] = json!(provenance.title);
+        payload["path"] = json!(provenance.path);
+        payload["projectId"] = json!(provenance.project);
+        payload["provenance"] = json!({
+            "principal": provenance.principal,
+            "modifiedAt": provenance.modified_at,
+        });
+        if provenance.folder_page
+            && let Some(folder) = call
+                .registry
+                .engine
+                .resolve_folder_path(
+                    call.refresh_space(&ctx)?.with_preflight_taint(),
+                    snapshot.parent,
+                    String::new(),
+                )
+                .await?
+            && folder.cover_note.as_ref() == Some(&note)
+            && provenance.path.rsplit_once('/').map_or("", |(dir, _)| dir) == folder.path
+        {
+            match corpus::folder_metadata(call, &ctx, &folder).await {
+                Ok(_) => {
+                    payload["folderPage"] = json!({
+                        "status": "present",
+                        "folderId": folder.reference.folder_id,
+                        "folderPath": folder.path,
+                        "noteId": note,
+                    })
+                }
+                Err(error) if corpus::hidden(&error) => (),
+                Err(error) => return Err(error),
             }
         }
-        let mut display = payload.clone();
-        display["content"] = Value::String(display_body);
-        payload["content"] = Value::String(carrier);
-        Ok(NoteOutput {
-            structured: payload,
-            display,
-        })
     }
-    .await;
-    if let Err(error) = outcome {
-        call.rollback_egress(err_checkpoint);
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            if let Some(witness) = body_witness {
-                call.record_note_witness(witness)?;
-            } else {
-                call.witness_foreign_space_error(
-                    &ctx.scope().space_id,
-                    if located.facts.class == notarium_core::classes::DocClass::Skill {
-                        super::ForeignSpaceWitnessKind::Skill
-                    } else {
-                        super::ForeignSpaceWitnessKind::Metadata
-                    },
-                )?;
+
+    // Observe the Space after reading the carrier so the derived reads include
+    // both the returned view definition and writes to its candidate notes.
+    let head = if detailed {
+        let space = session::readable_space(call, &ctx.scope().space_id).await?;
+        ctx.scope().check(&space.history)?;
+        Some(space.last_seq)
+    } else {
+        None
+    };
+    let mut display_body = String::new();
+    let mut offset = header.carrier.body.start();
+    let mut views_out = Vec::with_capacity(views.len());
+    let mut view_rows = MAX_VIEW_ROWS;
+    let mut view_bytes = MAX_BATCH_METADATA_BYTES;
+    let mut view_rows_truncated = false;
+    for (index, view) in views.into_iter().enumerate() {
+        display_body.push_str(&carrier[offset..view.span.start()]);
+        let result = describe_view(
+            call,
+            &ctx,
+            (&note, snapshot.document.revision()),
+            &view,
+            index,
+            head,
+            (&mut view_rows, view_bytes),
+        )
+        .await?;
+        view_rows_truncated |= result["rowsTruncated"] == true;
+        append_view(
+            &mut display_body,
+            detailed.then_some(&mut views_out),
+            &mut view_bytes,
+            result,
+        )?;
+        offset = view.span.end();
+    }
+    display_body.push_str(&carrier[offset..header.carrier.body.end()]);
+    if let Some(head) = head {
+        if markdown.headings.len() > MAX_OUTLINE_HEADINGS {
+            payload["outlineTruncated"] = Value::Bool(true);
+        }
+        payload["outline"] = Value::Array(
+            markdown
+                .headings
+                .into_iter()
+                .take(MAX_OUTLINE_HEADINGS)
+                .map(|heading| {
+                    json!({
+                        "level": heading.level, "title": heading.title,
+                    })
+                })
+                .collect(),
+        );
+        payload["links"] = graph(call, &ctx, &note, head).await?;
+        if !views_out.is_empty() {
+            payload["views"] = Value::Array(views_out);
+            if view_rows_truncated {
+                payload["viewRowsTruncated"] = Value::Bool(true);
             }
         }
-        return Err(error);
     }
-    outcome
+    let mut display = payload.clone();
+    display["content"] = Value::String(display_body);
+    payload["content"] = Value::String(carrier);
+    Ok(NoteOutput {
+        structured: payload,
+        display,
+    })
 }
 
 fn append_view(
@@ -249,6 +291,7 @@ fn charge_group_text(remaining: &mut usize, group: &GroupKey) -> Result<(), Port
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn describe_view(
     call: &mut ToolCallContext<'_>,
     ctx: &SpaceContext,
@@ -302,10 +345,7 @@ async fn describe_view(
     let mut page_incomplete = false;
     let mut projected_seq = head;
     let mut canonical_seq = head;
-    let Some(narrowed) = call
-        .narrowed_space(call.space(ctx.scope().clone())?)
-        .await?
-    else {
+    let Some(narrowed) = call.try_narrowed_space(ctx.scope().clone()).await? else {
         item["status"] = json!("ready");
         item["rows"] = Value::Array(Vec::new());
         return Ok(item);
@@ -333,6 +373,31 @@ async fn describe_view(
             return Ok(item);
         }
         if page_idx == 0 {
+            if page.source_folder.space_id != query_scope.scope().space_id {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            let view_origin =
+                match corpus::record_folder_origin_info(call, &query_scope, &page.source_folder)
+                    .await
+                {
+                    Ok(origin) => origin,
+                    Err(error) => match view_error_status(&error) {
+                        Some(status) => {
+                            item["status"] = json!(status);
+                            return Ok(item);
+                        }
+                        None => return Err(error),
+                    },
+                };
+            if let Some(origin) = view_origin {
+                let space_id = &query_scope.scope().space_id;
+                if (origin.project != page.source_project
+                    || !query_scope.auth().is_instance_space(space_id))
+                    && query_scope.auth().can_access_space_wide(space_id)
+                {
+                    call.record_space_metadata(space_id)?;
+                }
+            }
             projected_seq = page.rows.projected_seq;
             canonical_seq = page.rows.canonical_seq;
             // Bound large strings while building a single block. Only append_view
@@ -364,6 +429,7 @@ async fn describe_view(
             }
             match corpus::note_metadata(call, ctx, proof).await {
                 Ok(()) => {
+                    corpus::record_note_path(call, &query_scope, proof)?;
                     charge_metadata(&mut bytes, row.card.title.len() + row.card.path.len())?;
                     charge_group_text(&mut bytes, &row.group)?;
                     let mut fields = json!({"id": proof.reference().note_id, "group": row.group});
@@ -410,10 +476,7 @@ async fn graph(
     head: SpaceSeq,
 ) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
-    let Some(narrowed) = call
-        .narrowed_space(call.space(ctx.scope().clone())?)
-        .await?
-    else {
+    let Some(narrowed) = call.try_narrowed_space(ctx.scope().clone()).await? else {
         return Ok(json!({"status": "ready", "edges": []}));
     };
     let query_scope = narrowed.scope;

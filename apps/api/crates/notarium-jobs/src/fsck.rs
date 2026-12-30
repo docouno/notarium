@@ -323,6 +323,7 @@ fn verify_archive_inner(
 // Keep the epoch alongside each cursor only inside the verifier. A new
 // restore always derives its expected epochs from the authenticated source.
 #[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SpaceCuts {
     pub(crate) histories: Vec<ChangeCursor>,
     pub(crate) epochs: Vec<i64>,
@@ -501,6 +502,7 @@ fn verify_databases(
 const MAX_BACKUP_KEY_FIELDS_BYTES: usize = MAX_BACKUP_KEYS * 256;
 
 #[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SqliteFacts {
     pub(crate) keys: Vec<BackupKeyRow>,
     pub(crate) cuts: SpaceCuts,
@@ -1855,7 +1857,7 @@ mod tests {
 
     #[test]
     fn archived_chat_checks_text_and_model_limits_before_decoding() {
-        let mut body = br#"{"text":"reply","tool_calls":[]}"#.to_vec();
+        let mut body = br#"{"text":"reply","interruption":null,"tool_calls":[]}"#.to_vec();
         body.resize(ChatInputBody::MAX_ENTRY_BYTES, b' ');
         let compressed = zstd::stream::encode_all(body.as_slice(), 3).unwrap();
         let record = CasRecord {

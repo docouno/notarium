@@ -264,38 +264,35 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
             .content
             .egress_scope()
             .unwrap()
-            .folders
-            .iter()
-            .any(|witness| witness.reference == folder)
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: p.space_id.clone(),
+                project: Some(p.folder_id.clone()),
+            })
     );
-    fixture
-        .canonical
-        .move_folder(
-            shared_ctx.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: shared_ctx.scope().clone(),
-                    ..identity(165)
-                },
-                preconditions: Preconditions::default(),
-                input: MoveFolder {
-                    folder: folder.folder_id.clone(),
-                    new_parent: Some(q.clone()),
+    // Revoking project `p`'s provider disclosure attachment must block both
+    // the live uncompacted branch and a later compaction carrying `folder_scopes(p)`.
+    let proj_att_id = RequestId::from_bytes([167; 16]);
+    let proj_att = local
+        .provider
+        .inspect_attachment(human.clone(), proj_att_id.clone())
+        .await
+        .unwrap()
+        .attachment;
+    local
+        .provider
+        .revoke_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(fixture, &human, 168).await,
+                input: RevokeProviderAttachment {
+                    id: proj_att.id,
+                    expected: proj_att.revision,
                 },
             },
         )
         .await
         .unwrap();
-    assert_eq!(
-        fixture
-            .canonical
-            .resolve_folder_path(shared_ctx.clone(), Some(q), "empty-before-move".into())
-            .await
-            .unwrap()
-            .unwrap()
-            .reference,
-        folder
-    );
 
     let denied = supervisor
         .enqueue_input(
@@ -370,9 +367,11 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
             .content
             .egress_scope()
             .unwrap()
-            .folders
-            .iter()
-            .any(|witness| witness.reference == folder)
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: p.space_id.clone(),
+                project: Some(p.folder_id.clone()),
+            })
     );
     let summary = fixture
         .canonical
@@ -436,7 +435,7 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
     supervisor.shutdown();
 }
 
-async fn wait_idle(
+pub(super) async fn wait_idle(
     fixture: &RuntimeFixture,
     ctx: &SpaceContext,
     thread: &ChatThreadId,

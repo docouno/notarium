@@ -47,6 +47,7 @@ const PG_LISTENER_OP_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PgRevocationNotify {
+    pub version: u8,
     pub event_id: String,
     pub selector: RevocationSelector,
     pub authority_version: AuthorityVersion,
@@ -929,11 +930,21 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                             Ok(Some(notification)) => {
                                 match serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
                                     Ok(payload) => {
+                                        if payload.version != 1
+                                            || payload.authority_version < 1
+                                        {
+                                            registry.record_listener_failure();
+                                            registry.mark_authority_lost();
+                                            break;
+                                        }
+                                        let Ok(request) = RequestId::parse(&payload.event_id) else {
+                                            registry.record_listener_failure();
+                                            registry.mark_authority_lost();
+                                            break;
+                                        };
                                         if seen_events.contains(&payload.event_id) {
                                             continue;
                                         }
-                                        let request = RequestId::parse(&payload.event_id)
-                                            .unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
                                         let revoke_outcome = tokio::select! {
                                             biased;
                                             () = shutdown.cancelled() => {
@@ -1165,10 +1176,6 @@ async fn poll_pg_events(
             }
             page_ms = committed_at;
             page_event_id = event_id.clone();
-            if seen_events.contains(&event_id) {
-                max_delivered_ms = max_delivered_ms.max(committed_at);
-                continue;
-            }
             let Ok(envelope) = serde_json::from_str::<SelectorEnvelope>(&selector_json) else {
                 registry.record_listener_failure();
                 return Err(());
@@ -1187,8 +1194,18 @@ async fn poll_pg_events(
                 registry.record_listener_failure();
                 return Err(());
             };
-            let request =
-                RequestId::parse(&event_id).unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
+            if authority_version < 1 {
+                registry.record_listener_failure();
+                return Err(());
+            }
+            let Ok(request) = RequestId::parse(&event_id) else {
+                registry.record_listener_failure();
+                return Err(());
+            };
+            if seen_events.contains(&event_id) {
+                max_delivered_ms = max_delivered_ms.max(committed_at);
+                continue;
+            }
             let revoke_outcome = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Err(()),

@@ -26,11 +26,17 @@ pub(super) async fn write_and_reconcile_schema(
     );
     store.room_fences().close_room(scope, &note).await.unwrap();
 
+    let mut first_request = request(&input);
     let first = store
-        .update_space_schema(ctx.clone(), request(&input))
+        .update_space_schema(ctx.clone(), first_request.clone())
         .await
         .unwrap()
         .value;
+    first_request.preconditions.schema_revision = Some(None);
+    assert_validation_err(
+        &store.update_space_schema(ctx.clone(), first_request).await,
+        ValidationReason::InvalidState,
+    );
     input.expected_schema_revision = Some(first.schema_revision);
     let mut open = OpenCollabSession {
         scope: scope.clone(),

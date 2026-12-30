@@ -71,13 +71,16 @@ pub(super) async fn capture(
         let auth = ctx.auth().clone();
         let claimant = claim.clone();
         let started = Instant::now();
+        let inner = std::sync::Arc::clone(&store.inner);
         let (cut, space, current_schema) = store
             .with_standalone_command(
                 scope.space_id.clone(),
                 Some((&registration, deadline)),
                 Ok,
                 move |tx| {
-                    Box::pin(async move { register(tx, scope, epoch, &auth, &claimant, id).await })
+                    Box::pin(async move {
+                        register(&inner, tx, scope, epoch, &auth, &claimant, id).await
+                    })
                 },
             )
             .await?;
@@ -131,6 +134,7 @@ pub(super) async fn capture(
 }
 
 async fn register(
+    inner: &crate::runtime::CanonicalInner,
     tx: &mut BackendConn<'_>,
     scope: HistoryScope,
     epoch: LeaseEpoch,
@@ -138,7 +142,7 @@ async fn register(
     claim: &ClaimedContentJob,
     hold: BackupId,
 ) -> Result<(VersionedCut, crate::SpaceRecord, Option<SchemaCarrier>), PortError> {
-    let space = lock_and_check_space_tx(tx, &scope, epoch).await?;
+    let space = lock_and_check_space_tx(inner, tx, &scope, epoch).await?;
     authorize_job_write_for_export(auth, &space)?;
     authorize_full_space_export(auth, &space.space)?;
     let (job, _, erased, _) = require_active_job_lease_tx(

@@ -95,6 +95,7 @@ fn metadata_only_cards_preserve_class_lifecycle_and_authority_fences() {
                         class,
                         project: None,
                         ancestor_folders: vec![],
+                        space_ability: false,
                         folder_write_locked: false,
                         note: None,
                     },

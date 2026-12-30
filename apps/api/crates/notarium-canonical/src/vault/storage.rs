@@ -5,7 +5,7 @@ use notarium_core::{
     auth::{EngineAuthContext, SpaceKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{ContentDigest, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
+    ids::{ContentDigest, FolderId, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, PathTarget},
     ports::{NoteRevision, SpaceContext},
 };
@@ -17,18 +17,18 @@ use crate::{
     blobs::lock_and_check_space_tx,
     codec::{i64_to_space_seq, internal_not_committed},
     domain::common::{CommandDeadline, NoteRoomDirectWriteState, durable_note_room_state_tx},
-    runtime::{load_space_record, require_command_end_tx},
+    runtime::{load_space_record, lock_and_load_space_outer_tx, require_command_end_tx},
     sql_exec::BackendConn,
     writer::StandaloneCommitCheck,
 };
 
 pub(super) const MAX_PAGE: u16 = 256;
-const MAX_RELATIVE_PATH_BYTES: usize = 32760;
+pub const MAX_RELATIVE_PATH_BYTES: usize = 32760;
 
 macro_rules! observation_fields {
     () => {
         "note_id, rel_path, path_key, disk_identity, byte_size, mtime_seconds,
-         mtime_nanos, disk_digest, observed_revision, carrier_digest"
+         mtime_nanos, disk_digest, observed_revision, carrier_digest, ancestors_json"
     };
 }
 
@@ -46,12 +46,15 @@ struct ObservationRow {
     disk_digest: Vec<u8>,
     observed_revision: String,
     carrier_digest: Vec<u8>,
+    ancestors_json: String,
 }
 
 impl TryFrom<ObservationRow> for VaultObservation {
     type Error = PortError;
 
     fn try_from(row: ObservationRow) -> Result<Self, PortError> {
+        let ancestors = parse_vault_ancestors_json(&row.rel_path, &row.ancestors_json)
+            .map_err(|_| corrupt("bad observation ancestors"))?;
         let result = Self {
             note: NoteId::parse(&row.note_id)?,
             revision: RevisionId::parse(&row.observed_revision)?,
@@ -59,6 +62,7 @@ impl TryFrom<ObservationRow> for VaultObservation {
                 relative: row.rel_path,
                 key: row.path_key,
             },
+            ancestors,
             file: VaultFileStamp {
                 identity: digest(row.disk_identity)?,
                 size: u64::try_from(row.byte_size).map_err(|_| corrupt("negative file size"))?,
@@ -138,11 +142,26 @@ pub(crate) fn check_actor(
         return Err(DomainError::ResourceNotFound.into());
     }
     auth.authorize_space_write(&space.space)?;
-    auth.can_view_folder(
-        &space.space,
-        &space.root_folder_id,
-        std::slice::from_ref(&space.root_folder_id),
-    )?;
+    auth.can_view_folder(&space.space, None)?;
+    Ok(())
+}
+
+pub(crate) fn check_write_actor(
+    auth: &EngineAuthContext,
+    scope: &HistoryScope,
+    space: &SpaceRecord,
+) -> Result<(), PortError> {
+    check_actor(auth, scope, space)?;
+    let grant = auth
+        .spaces()
+        .get(&space.scope.space_id)
+        .ok_or(DomainError::ResourceNotFound)?;
+    if space.space.kind == notarium_core::auth::SpaceKind::Instance
+        || (!grant.write_classes.contains(&DocClass::UserDoc)
+            && !grant.write_classes.contains(&DocClass::EncryptedNote))
+    {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
     Ok(())
 }
 
@@ -150,28 +169,54 @@ pub(super) fn path_digest(key: &str) -> ContentDigest {
     ContentDigest::from_bytes(*blake3::hash(key.as_bytes()).as_bytes())
 }
 
-pub(super) fn check_path(path: &VaultPath) -> Result<(), PortError> {
+pub fn validate_vault_path(relative: &str, key: &str) -> Result<(), PortError> {
     let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
-    if path.relative.len() > MAX_RELATIVE_PATH_BYTES || path.key.len() > MAX_RELATIVE_PATH_BYTES {
+    if relative.len() > MAX_RELATIVE_PATH_BYTES || key.len() > MAX_RELATIVE_PATH_BYTES {
         return Err(invalid().into());
     }
-    let mut keys = path.key.split('/');
-    for component in path.relative.split('/') {
+    let mut keys = key.split('/');
+    for component in relative.split('/') {
         PortableFilename::parse(component)?;
-        let key = keys.next().ok_or_else(invalid)?;
-        if component.starts_with('.') || key != lookup_key(component) {
+        let component_key = keys.next().ok_or_else(invalid)?;
+        if component.starts_with('.') || component_key != lookup_key(component) {
             return Err(invalid().into());
         }
     }
     if keys.next().is_some()
-        || !path
-            .relative
+        || !relative
             .rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
     {
         return Err(invalid().into());
     }
     Ok(())
+}
+
+pub fn check_vault_ancestors(relative: &str, ancestors: &[FolderId]) -> Result<(), PortError> {
+    let depth = relative.matches('/').count();
+    if depth > notarium_core::model::MAX_FOLDER_DEPTH || ancestors.len() != depth {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(ancestors.len());
+    if !ancestors.iter().all(|id| seen.insert(id)) {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    Ok(())
+}
+
+pub fn parse_vault_ancestors_json(relative: &str, raw: &str) -> Result<Vec<FolderId>, PortError> {
+    let depth = relative.matches('/').count();
+    if depth > notarium_core::model::MAX_FOLDER_DEPTH || raw.len() > 16 + depth * 64 {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    let ancestors: Vec<FolderId> = serde_json::from_str(raw)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
+    check_vault_ancestors(relative, &ancestors)?;
+    Ok(ancestors)
+}
+
+pub(super) fn check_path(path: &VaultPath) -> Result<(), PortError> {
+    validate_vault_path(&path.relative, &path.key)
 }
 
 pub(super) fn check_file(file: &VaultFileStamp) -> Result<(), PortError> {
@@ -282,6 +327,33 @@ impl CanonicalStore {
         .await
     }
 
+    /// Reads the active vault binding behind the same writer serialization
+    /// barrier used by `bind_vault` so reconciliation cannot outrace an
+    /// in-flight `COMMIT` on the writer connection or read a stale WAL cut.
+    pub async fn vault_binding_consistent(
+        &self,
+        ctx: &SpaceContext,
+    ) -> Result<Option<VaultBinding>, PortError> {
+        let deadline = CommandDeadline::start(&ctx.budget, "vault_binding_consistent");
+        deadline.remaining(&ctx.budget)?;
+        let ctx_cl = ctx.clone();
+        deadline
+            .prepare(&ctx.budget, || {
+                self.with_write_tx_for_space(Some(ctx.scope().space_id.clone()), |tx| {
+                    Box::pin(async move {
+                        deadline.remaining(&ctx_cl.budget)?;
+                        let space =
+                            lock_and_load_space_outer_tx(tx, &ctx_cl.scope().space_id, false)
+                                .await?
+                                .ok_or(DomainError::ResourceNotFound)?;
+                        check_actor(ctx_cl.auth(), ctx_cl.scope(), &space)?;
+                        active_binding_tx(tx, &space.scope, ctx_cl.auth()).await
+                    })
+                })
+            })
+            .await
+    }
+
     /// Establish a binding on first use or explicitly replace the currently
     /// observed generation. An old incarnation is never silently rebound.
     pub async fn bind_vault(
@@ -290,8 +362,9 @@ impl CanonicalStore {
         root_identity: ContentDigest,
         new_generation: ContentDigest,
         expected_generation: Option<ContentDigest>,
+        before_commit: Option<Box<dyn Fn() -> Result<(), PortError> + Send + Sync>>,
     ) -> Result<VaultBinding, PortError> {
-        self.write_vault_state(ctx, "bind_vault", None, move |tx, ctx, space| {
+        self.write_vault_state(ctx, "bind_vault", before_commit, move |tx, ctx, space| {
             Box::pin(async move {
                 let old = active_binding_tx(tx, &space.scope, ctx.auth()).await?;
                 if let Some(binding) = &old
@@ -569,27 +642,48 @@ impl CanonicalStore {
         binding: &VaultBinding,
         expected: Option<VaultObservation>,
         observation: VaultObservation,
+        watch_fence: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<(), PortError> {
         check_path(&observation.path)?;
+        check_vault_ancestors(&observation.path.relative, &observation.ancestors)?;
         check_file(&observation.file)?;
+        if let Some(fence) = &watch_fence
+            && !fence()
+        {
+            return Err(observation_changed());
+        }
         let binding = binding.clone();
-        self.write_vault_state(ctx, "put_vault_observation", None, move |tx, ctx, space| {
-            Box::pin(async move {
-                require_binding_tx(tx, &ctx, &space, &binding).await?;
-                super::content::require_vault_publication_tx(tx, &space, &ctx, &observation)
-                    .await?;
-                let current = observation_for_note_tx(tx, &binding, &observation.note).await?;
-                if current.as_ref() == Some(&observation) {
-                    return Ok(());
-                }
-                if current.as_ref() != expected.as_ref() {
-                    return Err(observation_changed());
-                }
-                let digest = path_digest(&observation.path.key);
-                let pending: Option<i64> = query!(
-                    tx,
-                    query_scalar,
-                    "SELECT CAST(1 AS BIGINT) FROM vault_handoffs
+        let before_commit: Option<StandaloneCommitCheck> = watch_fence.clone().map(|fence| {
+            Box::new(move || fence().then_some(()).ok_or_else(observation_changed))
+                as StandaloneCommitCheck
+        });
+        let tx_fence = watch_fence;
+        Box::pin(self.write_vault_state(
+            ctx,
+            "put_vault_observation",
+            before_commit,
+            move |tx, ctx, space| {
+                Box::pin(async move {
+                    if let Some(fence) = &tx_fence
+                        && !fence()
+                    {
+                        return Err(observation_changed());
+                    }
+                    require_binding_tx(tx, &ctx, &space, &binding).await?;
+                    super::content::require_vault_publication_tx(tx, &space, &ctx, &observation)
+                        .await?;
+                    let current = observation_for_note_tx(tx, &binding, &observation.note).await?;
+                    if current.as_ref() == Some(&observation) {
+                        return Ok(());
+                    }
+                    if current.as_ref() != expected.as_ref() {
+                        return Err(observation_changed());
+                    }
+                    let digest = path_digest(&observation.path.key);
+                    let pending: Option<i64> = query!(
+                        tx,
+                        query_scalar,
+                        "SELECT CAST(1 AS BIGINT) FROM vault_handoffs
                      WHERE space_id = $1 AND binding_generation = $2
                        AND path_key = $3 AND path_key_blake3 = $4
                      UNION ALL
@@ -602,20 +696,21 @@ impl CanonicalStore {
                      SELECT CAST(1 AS BIGINT) FROM vault_observations
                      WHERE space_id = $1 AND binding_generation <> $2 AND disk_identity = $6
                      LIMIT 1",
-                    fetch_optional,
-                    binding.scope.space_id.as_str(),
-                    binding.generation.as_bytes().as_slice(),
-                    &observation.path.key,
-                    digest.as_bytes().as_slice(),
-                    observation.note.as_str(),
-                    observation.file.identity.as_bytes().as_slice()
-                )?;
-                if pending.is_some() {
-                    return Err(observation_changed());
-                }
-                upsert_indexed_observation_tx(tx, &binding, &observation, digest).await
-            })
-        })
+                        fetch_optional,
+                        binding.scope.space_id.as_str(),
+                        binding.generation.as_bytes().as_slice(),
+                        &observation.path.key,
+                        digest.as_bytes().as_slice(),
+                        observation.note.as_str(),
+                        observation.file.identity.as_bytes().as_slice()
+                    )?;
+                    if pending.is_some() {
+                        return Err(observation_changed());
+                    }
+                    upsert_indexed_observation_tx(tx, &binding, &observation, digest).await
+                })
+            },
+        ))
         .await
     }
 
@@ -839,8 +934,10 @@ impl CanonicalStore {
         successor: VaultObservation,
     ) -> Result<(), PortError> {
         check_file(&successor.file)?;
+        check_vault_ancestors(&successor.path.relative, &successor.ancestors)?;
         if expected.new_note.as_ref().map(|n| &n.note) != Some(&successor.note)
             || expected.observation.path != successor.path
+            || expected.observation.ancestors != successor.ancestors
             || expected.observation.file.identity == successor.file.identity
         {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -1025,6 +1122,17 @@ impl CanonicalStore {
         check_actor(ctx.auth(), ctx.scope(), &space)?;
         self.inner
             .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
+        let inner = std::sync::Arc::clone(&self.inner);
+        let commit_inner = std::sync::Arc::clone(&self.inner);
+        let commit_space_id = space.scope.space_id.clone();
+        let commit_epoch = space.active_epoch;
+        let before_commit: Option<StandaloneCommitCheck> = Some(Box::new(move || {
+            commit_inner.check_writer_epoch(&commit_space_id, commit_epoch)?;
+            if let Some(check) = &before_commit {
+                check()?;
+            }
+            Ok(())
+        }));
         self.with_standalone_commit_check(
             space.scope.space_id.clone(),
             None,
@@ -1035,7 +1143,8 @@ impl CanonicalStore {
             move |tx, _| {
                 Box::pin(async move {
                     let space =
-                        lock_and_check_space_tx(tx, &space.scope, space.active_epoch).await?;
+                        lock_and_check_space_tx(&inner, tx, &space.scope, space.active_epoch)
+                            .await?;
                     check_actor(ctx.auth(), ctx.scope(), &space)?;
                     operation(tx, ctx, space).await
                 })
@@ -1118,20 +1227,24 @@ pub(super) async fn upsert_indexed_observation_tx(
     {
         return Err(path_conflict(binding, &observation.path));
     }
+    check_vault_ancestors(&observation.path.relative, &observation.ancestors)?;
+    let ancestors_json = serde_json::to_string(&observation.ancestors)
+        .map_err(|err| internal_not_committed("vault_ancestors_encode", err.to_string()))?;
     execute!(
         tx,
         "INSERT INTO vault_observations (
              space_id, binding_generation, note_id, rel_path, path_key, disk_identity,
              byte_size, mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest,
-             path_key_blake3
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ancestors_json, path_key_blake3
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (space_id, binding_generation, note_id) DO UPDATE SET
             rel_path = excluded.rel_path, path_key = excluded.path_key,
             path_key_blake3 = excluded.path_key_blake3,
             disk_identity = excluded.disk_identity, byte_size = excluded.byte_size,
             mtime_seconds = excluded.mtime_seconds, mtime_nanos = excluded.mtime_nanos,
             disk_digest = excluded.disk_digest, observed_revision = excluded.observed_revision,
-            carrier_digest = excluded.carrier_digest",
+            carrier_digest = excluded.carrier_digest,
+            ancestors_json = excluded.ancestors_json",
         binding.scope.space_id.as_str(),
         binding.generation.as_bytes().as_slice(),
         observation.note.as_str(),
@@ -1144,6 +1257,7 @@ pub(super) async fn upsert_indexed_observation_tx(
         observation.file.digest.as_bytes().as_slice(),
         observation.revision.as_str(),
         observation.carrier_digest.as_bytes().as_slice(),
+        &ancestors_json,
         digest.as_bytes().as_slice()
     )?;
     Ok(())
@@ -1202,10 +1316,10 @@ pub(crate) async fn handoff_purged_note_tx(
         tx,
         "INSERT INTO vault_handoffs (
             space_id, binding_generation, note_id, rel_path, path_key, path_key_blake3, disk_identity, byte_size,
-            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest,
+            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest, ancestors_json,
             successor_note_id, successor_revision, purge_seq
          ) SELECT space_id, binding_generation, note_id, rel_path, path_key, path_key_blake3, disk_identity, byte_size,
-            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest, $3, $4, $5
+            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest, ancestors_json, $3, $4, $5
          FROM vault_observations WHERE space_id = $1 AND note_id = $2",
         sid, note.as_str(), new_note, new_revision, seq.get() as i64
     )?;

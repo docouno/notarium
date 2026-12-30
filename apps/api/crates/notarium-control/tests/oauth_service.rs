@@ -349,9 +349,11 @@ fn personal_ability(fixture: &Fixture, space: &Space, tag: u8) -> AbilityRef {
                 class: DocClass::Skill,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(note.note_id),
             },
+            fixed_memory: false,
         },
     );
     reference
@@ -419,7 +421,7 @@ async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
             input: SetAbilityMute {
                 ability: ability.identity.clone(),
                 muted: true,
-                expected_revision: None,
+                expected: None,
             },
         };
         if replay {

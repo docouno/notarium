@@ -63,6 +63,10 @@ pub(crate) fn approx_mutation_bytes(mutation: &DerivedMutation) -> usize {
                 + row.title.len()
                 + row.title_fold.len()
                 + row.preview.len()
+                + row
+                    .memory_slot
+                    .as_ref()
+                    .map_or(0, |slot| OVERHEAD + slot.category.len())
                 + row.tags_msgpack.len()
                 + row.view_blocks_msgpack.len()
                 + row.raw_fields_msgpack.len()
@@ -129,6 +133,7 @@ impl StageChecks {
         match mutation {
             DerivedMutation::UpsertNote(row) => {
                 if row.space_id != key.scope.space_id
+                    || (row.memory_slot.is_some() && row.doc_class != DocClass::AgentMemory)
                     || (row.doc_class == DocClass::EncryptedNote && !encrypted_payload_empty(row)?)
                 {
                     return Err(invalid_row());

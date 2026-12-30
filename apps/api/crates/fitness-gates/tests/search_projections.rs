@@ -27,17 +27,18 @@ use notarium_core::{
     },
     classes::DocClass,
     epoch::{DataRoot, EpochClassification, EpochReason, StorageEpochState},
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::*,
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
         AbilityIdentity, AccountContext, AppendChat, ApproveProviderAttachment, AuthEvidence,
         AuthEvidenceKind, BearerScope, BootstrapAccount, CallBudget, ChangePassword, ChatEntryKind,
-        ChatInputBody, ChatPort, ChatThreadKind, ClaimSchedule, CreateChat, CreateNote, CreatePat,
-        CreateSchedule, CreateSpace, EmbeddingProviderPort, EmbeddingQueryInput, EmbeddingRequest,
-        EmptyRootAuthorization, MaintenanceContext, MembershipChange, MoveFolder, Mutation,
-        NewAccount, NoteWritePort, PageLimit, PasswordLogin, PortFuture, PreAuthContext,
-        PreferenceModelKind, ProviderAttachmentTarget, ProviderDisclosure,
+        ChatInputBody, ChatPort, ChatThreadKind, ClaimSchedule, Committed, CreateChat, CreateNote,
+        CreatePat, CreateSchedule, CreateSpace, DeleteDisposition, DeleteNote,
+        EmbeddingProviderPort, EmbeddingQueryInput, EmbeddingRequest, EmptyRootAuthorization,
+        MaintenanceContext, MarkProject, MembershipChange, MoveFolder, MoveNote, Mutation,
+        NewAccount, NoteRevision, NoteWritePort, PageLimit, PasswordLogin, PortFuture,
+        PreAuthContext, PreferenceModelKind, ProviderAttachmentTarget, ProviderDisclosure,
         ProviderDisclosureConsent, ProviderLimits, ProviderModelKind, ProviderModelSpec,
         ProviderPreferenceScope, ProviderResourceSpec, ProviderWireKind, PutProviderModel,
         RecallQuery, RequestProviderAttachment, ScheduleClaim, ScheduleDefinition,
@@ -106,6 +107,7 @@ fn account_command(owner: &PrincipalId, expected: ControlRevision) -> AccountCom
 
 fn query(scope: &HistoryScope, after: SpaceSeq, text: &str) -> SearchQuery {
     SearchQuery {
+        exclude_space_service: false,
         text: text.to_owned(),
         causal: CausalBasis::Await(AwaitWatermarks::from_receipts([MutationReceiptToken::new(
             scope.clone(),
@@ -130,6 +132,34 @@ fn ids(result: &SearchResult) -> Vec<&NoteId> {
         .iter()
         .map(|hit| &hit.card.document.provenance().reference().note_id)
         .collect()
+}
+
+async fn mark_project(
+    store: &CanonicalStore,
+    owner: &SpaceContext,
+    folder: &FolderId,
+    slug: &str,
+) -> SpaceSeq {
+    let before = store
+        .resolve_folder_path(owner.clone(), Some(folder.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = mutation(
+        owner,
+        MarkProject {
+            folder: folder.clone(),
+            project_slug: slug.to_owned(),
+            display_name: None,
+        },
+    );
+    request.preconditions.revision = Some(before.revision);
+    store
+        .mark_project(owner.clone(), request)
+        .await
+        .unwrap()
+        .receipt
+        .seq()
 }
 
 async fn create_note(
@@ -553,6 +583,8 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         .find(|hit| hit.card.document.provenance().reference().note_id == exact_note)
         .expect("exact receipt overlay must surface the newly written note among top hits");
     assert!(exact_hit.card.preview.contains("exactoverlaymarker"));
+    let root_child = exact_hit.card.document.provenance();
+    assert_eq!(root_child.current_visible_parent(owner.auth()), None);
 
     // MoveFolder updates projected folder visibility cleanly.
     let mut move_query = query(&space.scope, seq, "movedprojectiontoken");
@@ -571,15 +603,19 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
             mutation(
                 &owner,
                 MoveFolder {
-                    folder: movable,
+                    folder: movable.clone(),
                     new_parent: Some(dest_project.clone()),
                 },
             ),
         )
         .await
         .unwrap();
-    let mut after_move_query = query(&space.scope, moved.receipt.seq(), "movedprojectiontoken");
-    after_move_query.folder = Some(dest_project);
+    let mut after_move_query = query(
+        &space.scope,
+        moved.receipt().expect("folder move must commit").seq(),
+        "movedprojectiontoken",
+    );
+    after_move_query.folder = Some(dest_project.clone());
     assert_eq!(
         ids(&search
             .search(owner.clone(), after_move_query)
@@ -587,6 +623,41 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
             .unwrap()),
         [&moved_note]
     );
+
+    // A structural subtree keeps its child after the child becomes a project.
+    // Exact grants split at the new boundary, including projected card paths.
+    let marked = mark_project(&store, &owner, &movable, "nested").await;
+    let pin = |folder_id: &FolderId| {
+        owner
+            .clone()
+            .restrict_to_project(&FolderRef {
+                space_id: space.scope.space_id.clone(),
+                folder_id: folder_id.clone(),
+            })
+            .unwrap()
+    };
+    let nested_query = query(&space.scope, marked, "movedprojectiontoken");
+    let mut subtree = nested_query.clone();
+    subtree.folder = Some(dest_project.clone());
+    let broad = search.search(owner.clone(), subtree.clone()).await.unwrap();
+    assert_eq!(ids(&broad), [&moved_note]);
+    assert_eq!(
+        broad.hits[0].card.path,
+        "dest-project/movable/moved-note.md"
+    );
+    let parent = search.search(pin(&dest_project), subtree).await.unwrap();
+    assert!(parent.hits.is_empty());
+    for (pin_folder, requested) in [(&dest_project, &movable), (&movable, &dest_project)] {
+        let mut hidden = nested_query.clone();
+        hidden.folder = Some(requested.clone());
+        assert!(matches!(
+            search.search(pin(pin_folder), hidden).await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+    }
+    let nested = search.search(pin(&movable), nested_query).await.unwrap();
+    assert_eq!(ids(&nested), [&moved_note]);
+    assert_eq!(nested.hits[0].card.path, "movable/moved-note.md");
 
     // Concurrent WriteBatchActor mutations and parallel searches must return
     // zero errors and never drop already-visible hits.
@@ -655,53 +726,10 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         [&outside]
     );
 
-    let keeper = SpaceContext::new(
-        owner
-            .auth()
-            .for_keeper(
-                AgentRunId::from_bytes(random_bytes_16()),
-                space.scope.space_id.clone(),
-                Some(project.clone()),
-                [NoteRef {
-                    space_id: space.scope.space_id.clone(),
-                    note_id: skill.clone(),
-                }]
-                .into(),
-            )
-            .unwrap(),
-        space.scope.clone(),
-        owner.budget.clone(),
-    )
-    .unwrap();
-    let mut external = query(&space.scope, after_writes, "pinnedhandbook");
-    external.classes = [DocClass::Skill].into();
-    assert_eq!(
-        ids(&search
-            .search(keeper.clone(), external.clone())
-            .await
-            .unwrap()),
-        [&skill]
-    );
-    external.folder = Some(project.clone());
-    assert!(
-        search
-            .search(keeper.clone(), external)
-            .await
-            .unwrap()
-            .hits
-            .is_empty()
-    );
-    let keeper_hits = search
-        .search(keeper, query(&space.scope, after_writes, "concordance"))
-        .await
-        .unwrap();
-    assert_eq!(ids(&keeper_hits).first().copied(), Some(&inside));
-    assert!(!ids(&keeper_hits).contains(&&outside));
-
-    // A project-confined Skill-consenting InAppProvider (non-Keeper) stays strictly
-    // inside its consented project root: both Space-level `.abilities/` Skills and
-    // non-`.abilities` Skills outside the project stay hidden, while project-local
-    // Skills and UserDocs remain searchable.
+    // Create both Space-level `.abilities/` and project-local `.abilities/` Skills
+    // ahead of Keeper and InAppProvider checks. A project-confined Keeper may read
+    // an explicitly pinned Space `.abilities/` Skill, never an arbitrary non-`.abilities`
+    // Skill sitting outside its project.
     let abilities_dir = FolderId::from_bytes(random_bytes_16());
     store
         .create_folder(CreateFolderSpec {
@@ -757,6 +785,98 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         .await
         .unwrap()
         .last_seq;
+
+    let keeper = SpaceContext::new(
+        owner
+            .auth()
+            .for_keeper(
+                AgentRunId::from_bytes(random_bytes_16()),
+                space.scope.space_id.clone(),
+                Some(project.clone()),
+                [
+                    NoteRef {
+                        space_id: space.scope.space_id.clone(),
+                        note_id: space_ability_skill.clone(),
+                    },
+                    NoteRef {
+                        space_id: space.scope.space_id.clone(),
+                        note_id: skill.clone(),
+                    },
+                ]
+                .into(),
+            )
+            .unwrap(),
+        space.scope.clone(),
+        owner.budget.clone(),
+    )
+    .unwrap();
+    let mut external = query(&space.scope, after_writes, "spaceabilitysearchtoken");
+    external.classes = [DocClass::Skill].into();
+    assert_eq!(
+        ids(&search
+            .search(keeper.clone(), external.clone())
+            .await
+            .unwrap()),
+        [&space_ability_skill]
+    );
+    external.folder = Some(project.clone());
+    assert!(
+        search
+            .search(keeper.clone(), external)
+            .await
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    let mut stray_pin = query(&space.scope, after_writes, "pinnedhandbook");
+    stray_pin.classes = [DocClass::Skill].into();
+    let stray_res = search
+        .search(keeper.clone(), stray_pin.clone())
+        .await
+        .unwrap();
+    assert!(
+        !ids(&stray_res).contains(&&skill),
+        "a non-.abilities Skill outside the Keeper's project must stay hidden even when pinned (got {:?})",
+        ids(&stray_res)
+    );
+    let stray_only_keeper = SpaceContext::new(
+        owner
+            .auth()
+            .for_keeper(
+                AgentRunId::from_bytes(random_bytes_16()),
+                space.scope.space_id.clone(),
+                Some(project.clone()),
+                [NoteRef {
+                    space_id: space.scope.space_id.clone(),
+                    note_id: skill.clone(),
+                }]
+                .into(),
+            )
+            .unwrap(),
+        space.scope.clone(),
+        owner.budget.clone(),
+    )
+    .unwrap();
+    assert!(
+        search
+            .search(stray_only_keeper, stray_pin)
+            .await
+            .unwrap()
+            .hits
+            .is_empty(),
+        "a Keeper pinning only a non-.abilities Skill outside its project must get zero hits"
+    );
+    let keeper_hits = search
+        .search(keeper, query(&space.scope, after_writes, "concordance"))
+        .await
+        .unwrap();
+    assert_eq!(ids(&keeper_hits).first().copied(), Some(&inside));
+    assert!(!ids(&keeper_hits).contains(&&outside));
+
+    // A project-confined Skill-consenting InAppProvider (non-Keeper) stays strictly
+    // inside its consented project root: both Space-level `.abilities/` Skills and
+    // non-`.abilities` Skills outside the project stay hidden, while project-local
+    // Skills and UserDocs remain searchable.
     let single_proj_provider_auth = owner
         .auth()
         .for_agent_run(
@@ -842,6 +962,30 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
     assert_eq!(ids(&provider_user_hits).first().copied(), Some(&inside));
     assert!(!ids(&provider_user_hits).contains(&&outside));
 
+    let after_writes = mark_project(&store, &owner, &space.root_folder_id, "home").await;
+    let mut root_query = query(&space.scope, after_writes, "spaceabilitysearchtoken");
+    root_query.folder = Some(space.root_folder_id.clone());
+    root_query.classes = [DocClass::Skill].into();
+    let broad = search
+        .search(owner.clone(), root_query.clone())
+        .await
+        .unwrap();
+    assert!(ids(&broad).contains(&&space_ability_skill));
+    let root_only = search
+        .search(pin(&space.root_folder_id), root_query.clone())
+        .await
+        .unwrap();
+    assert!(!ids(&root_only).contains(&&space_ability_skill));
+    root_query.exclude_space_service = true;
+    let filtered = search
+        .search(owner.clone(), root_query.clone())
+        .await
+        .unwrap();
+    assert!(!ids(&filtered).contains(&&space_ability_skill));
+    root_query.text = "projectabilitysearchtoken".into();
+    let nested = search.search(owner.clone(), root_query).await.unwrap();
+    assert!(ids(&nested).contains(&&project_ability_skill));
+
     // Even a query guaranteed to have no hits must honor its requested cut.
     // Hold the next publication beyond the projection's partial-page wait.
     let mut empty = query(
@@ -872,17 +1016,144 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
     assert!(empty.cut.projected_seq >= trashed);
     assert!(empty.hits.is_empty());
     let visible = search
-        .search(owner, query(&space.scope, trashed, "concordance"))
+        .search(owner.clone(), query(&space.scope, trashed, "concordance"))
         .await
         .unwrap();
     assert!(visible.cut.projected_seq >= trashed);
     assert_eq!(ids(&visible).first().copied(), Some(&outside));
     assert!(!ids(&visible).contains(&&inside));
 
+    verify_folder_hydration_retry(&store, &projector, &search, &owner).await;
+
     // Verify SearchEngine::shutdown(&self) works while another Arc clone exists.
     let _extra_ref = Arc::clone(&search);
     search.shutdown().await;
     projector.shutdown().await.unwrap();
+}
+
+async fn verify_folder_hydration_retry(
+    store: &CanonicalStore,
+    projector: &ProjectorRuntime,
+    search: &SearchEngine,
+    owner: &SpaceContext,
+) {
+    let docs = provider_fixture_folder(store, owner, None, "docs").await;
+    let team = provider_fixture_folder(store, owner, None, "team").await;
+    let create = async |slug: &str| {
+        create_note(
+            store,
+            owner,
+            Some(&docs.folder_id),
+            DocClass::UserDoc,
+            slug,
+            &format!("# {slug}\n"),
+        )
+        .await
+    };
+    let (a, _) = create("alpha").await;
+    let (b, last) = create("beta").await;
+    // Folder browsing ranks by note ID, independent of embeddings.
+    let (first, slug, second) = if a < b {
+        (a, "alpha", b)
+    } else {
+        (b, "beta", a)
+    };
+    let browse = |after| {
+        let mut request = query(owner.scope(), after, "");
+        request.folder = Some(docs.folder_id.clone());
+        request.top_k = PageLimit::new(1).unwrap();
+        request
+    };
+    let before = search
+        .search(owner.clone(), browse(last.seq()))
+        .await
+        .unwrap();
+    assert_eq!(ids(&before), [&first]);
+    assert!(before.truncated);
+
+    // Commit after the fast read captured its head, forcing canonical fallback.
+    let during_hydration = async |after, write: PortFuture<'_, Committed<NoteRevision>>| {
+        let engine = projector.engine();
+        let mut pause = engine
+            .pause_after_read_payload_for_test(owner.scope())
+            .unwrap();
+        let pending = search.search(owner.clone(), browse(after));
+        tokio::join!(pending, async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                pause.reached_feed_boundary_for_test(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let seq = write.await.unwrap().receipt.seq();
+            // Let the projector rebind its live lookup after a purge.
+            engine
+                .wait_for_projected(owner.scope(), seq, &owner.budget)
+                .await
+                .unwrap();
+            pause.resume_for_test().await.unwrap();
+            seq
+        })
+    };
+
+    let revision = |r: &SearchResult| r.hits[0].card.document.provenance().revision().clone();
+    let mut relocate = mutation(
+        owner,
+        MoveNote {
+            note: first,
+            parent: Some(team.folder_id),
+            slug: slug.into(),
+        },
+    );
+    relocate.preconditions.revision = Some(revision(&before));
+    let (retried, moved) =
+        during_hydration(last.seq(), store.move_note(owner.clone(), relocate)).await;
+    let retried = retried.unwrap();
+    assert_eq!(retried.cut.projected_seq, before.cut.projected_seq);
+    assert_eq!(ids(&retried), [&second]);
+    assert!(!retried.truncated);
+
+    // Hold a second search after its first live check. Rejecting the only
+    // candidate after the purge skips both hydration and retry in this search.
+    #[derive(Default)]
+    struct RejectAfterPurge {
+        reached: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    impl notarium_core::ports::SearchRecipient for RejectAfterPurge {
+        fn admit<'a>(
+            &'a self,
+            _: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                self.reached.notify_one();
+                self.resume.notified().await;
+                Ok(false)
+            })
+        }
+    }
+    let recipient = RejectAfterPurge::default();
+    let mut preflight = search.search_for(owner.clone(), browse(moved), Some(&recipient));
+    tokio::select! {
+        () = recipient.reached.notified() => {}
+        result = &mut preflight => panic!("search finished before admission: {result:?}"),
+    }
+
+    // The same purge invalidates the cut for both searches.
+    let mut purge = mutation(
+        owner,
+        DeleteNote {
+            note: second,
+            disposition: DeleteDisposition::Purge,
+        },
+    );
+    purge.preconditions.revision = Some(revision(&retried));
+    let (erased, _) = during_hydration(moved, store.delete_note(owner.clone(), purge)).await;
+    recipient.resume.notify_one();
+    let stale = PortError::Domain(DomainError::validation(ValidationReason::CursorStale));
+    assert_eq!(erased.unwrap_err(), stale);
+    assert_eq!(preflight.await.unwrap_err(), stale);
 }
 
 struct ControlSearchModelResolver(Arc<ProviderService>);
@@ -1138,56 +1409,65 @@ async fn verify_moved_query_folder(
     let project = target.project.as_ref().unwrap();
     let resource = &target.provider;
     let model = &target.model;
-    let child =
-        provider_fixture_folder(store, ctx, Some(project.folder_id.clone()), "query-folder")
+    let destination = provider_fixture_folder(store, ctx, None, "destination").await;
+    for (slug, destination) in [
+        ("query-folder", Some(destination.folder_id)),
+        ("boundary-folder", None),
+    ] {
+        let child = provider_fixture_folder(store, ctx, Some(project.folder_id.clone()), slug)
             .await
             .folder_id;
-    let destination = provider_fixture_folder(store, ctx, None, "destination").await;
-    let disclosure = || {
-        provider.query_disclosure(
-            ctx.clone(),
-            resource.clone(),
+        let disclosure = || {
+            provider.query_disclosure(
+                ctx.clone(),
+                resource.clone(),
+                model.clone(),
+                Some(project.clone()),
+                Some(child.clone()),
+            )
+        };
+        assert!(disclosure().await.unwrap().contains(&DocClass::UserDoc));
+        let request = EmbeddingRequest::query(
+            CommandKey::from_bytes(random_bytes_16()),
             model.clone(),
-            Some(project.clone()),
-            Some(child.clone()),
-        )
-    };
-    assert!(disclosure().await.unwrap().contains(&DocClass::UserDoc));
-    let request = EmbeddingRequest::query(
-        CommandKey::from_bytes(random_bytes_16()),
-        model.clone(),
-        resource.clone(),
-        EmbeddingQueryInput {
-            text: "related search".into(),
-            tokens: 5,
-            classes: BTreeSet::from([DocClass::UserDoc]),
-            project_scope: Some(project.clone()),
-            folder: Some(child.clone()),
-        },
-    );
-    store
-        .move_folder(
-            ctx.clone(),
-            mutation(
-                ctx,
-                MoveFolder {
-                    folder: child.clone(),
-                    new_parent: Some(destination.folder_id),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let before = requests.load(Ordering::SeqCst);
-    assert!(matches!(
-        disclosure().await,
-        Err(PortError::Domain(DomainError::AccessDenied))
-    ));
-    assert!(matches!(
-        provider.embed(ctx.clone(), request).await,
-        Err(PortError::Domain(DomainError::AccessDenied))
-    ));
-    assert_eq!(requests.load(Ordering::SeqCst), before);
+            resource.clone(),
+            EmbeddingQueryInput {
+                text: "related search".into(),
+                tokens: 5,
+                classes: BTreeSet::from([DocClass::UserDoc]),
+                project_scope: Some(project.clone()),
+                folder: Some(child.clone()),
+            },
+        );
+        if let Some(destination) = destination {
+            store
+                .move_folder(
+                    ctx.clone(),
+                    mutation(
+                        ctx,
+                        MoveFolder {
+                            folder: child.clone(),
+                            new_parent: Some(destination),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        } else {
+            // The folder retains the same ancestors but loses the parent grant.
+            mark_project(store, ctx, &child, "boundary-project").await;
+        }
+        let before = requests.load(Ordering::SeqCst);
+        assert!(matches!(
+            disclosure().await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert!(matches!(
+            provider.embed(ctx.clone(), request).await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), before);
+    }
 }
 
 async fn session_user(control: &ControlService, token: &SecretString) -> EngineAuthContext {
@@ -1369,6 +1649,26 @@ async fn verify_run_query_disclosure(
         .clone();
     let foreign = run(foreign_pin, ChatAudience::Personal);
     let initial = wire_inputs.lock().unwrap().len();
+    // A folder filter on a Space-wide grant can cross project boundaries.
+    // A clean query still needs an exact grant for this query embedder.
+    for actor in [&external, &shared] {
+        let fallback = search
+            .search(actor.clone(), query("Indexed"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                fallback.degraded,
+                Some(SearchDegradation::ProviderUnavailable)
+            ),
+            "expected deterministic ProviderUnavailable fallback for Space-wide caller, got {:?}",
+            fallback.degraded
+        );
+        assert!(!fallback.hits.is_empty());
+    }
+    assert_eq!(wire_inputs.lock().unwrap().len(), initial);
+    let external = external.restrict_to_project(project).unwrap();
+    let shared = shared.restrict_to_project(project).unwrap();
     for (actor, text) in [
         (&external, "externalmcpquery"),
         (&shared, "cleanrunquery"),
@@ -1459,7 +1759,7 @@ async fn verify_run_query_disclosure(
                 input: SetAbilityMute {
                     ability: skill.identity,
                     muted: true,
-                    expected_revision: None,
+                    expected: None,
                 },
             },
         )
@@ -1868,30 +2168,25 @@ async fn exercise_provider_e2e(
 
     // Semantic query without lexical overlap proves end-to-end vector indexing
     // and query embedding via ProviderService + ControlService.
-    let query_context = || {
-        SpaceContext::new(
-            owner_space.auth().clone(),
-            owner_space.scope().clone(),
-            budget(),
-        )
-        .unwrap()
-    };
+    let pinned = owner_space.clone().restrict_to_project(&project).unwrap();
     let project_query = |text: &str| SearchQuery {
         folder: Some(project.folder_id.clone()),
         ..query(&space_record.scope, note_receipt.seq(), text)
     };
-    let found = published_semantic_query(
-        &search,
-        &owner_space,
-        project_query("unrelatedsemanticquery"),
-    )
-    .await;
+    let found =
+        published_semantic_query(&search, &pinned, project_query("unrelatedsemanticquery")).await;
     assert_eq!(ids(&found), [&note_id]);
     assert!(ollama_requests.load(Ordering::SeqCst) >= 2);
+    let before = ollama_requests.load(Ordering::SeqCst);
     let lexical = search
-        .search(query_context(), project_query("contribution"))
+        .search(owner_space.clone(), project_query("contribution"))
         .await
         .unwrap();
+    assert!(matches!(
+        lexical.degraded,
+        Some(SearchDegradation::ProviderUnavailable)
+    ));
+    assert_eq!(ollama_requests.load(Ordering::SeqCst), before);
     assert!(ids(&lexical).contains(&&former_note));
     assert_eq!(author_inputs.load(Ordering::SeqCst), 0);
     // Rejoin with the preexisting personal consent. Neither Canonical nor the
@@ -1912,7 +2207,7 @@ async fn exercise_provider_e2e(
     let revision = || provider.search_indexing_revision(&search_authority, &space_id, budget());
     wait_remote_sweep(&layout, revision().await.unwrap()).await;
     let semantic = || project_query("unrelatedsemanticquery");
-    let found = published_semantic_query(&search, &owner_space, semantic()).await;
+    let found = published_semantic_query(&search, &pinned, semantic()).await;
     let allowed_inputs = author_inputs.load(Ordering::SeqCst);
     assert!(allowed_inputs > 0);
     assert!(ids(&found).contains(&&former_note));
@@ -1932,7 +2227,7 @@ async fn exercise_provider_e2e(
     };
     let disabled = disable(true, contributor_personal.revision).await.unwrap();
     wait_remote_sweep(&layout, revision().await.unwrap()).await;
-    let found = published_semantic_query(&search, &owner_space, semantic()).await;
+    let found = published_semantic_query(&search, &pinned, semantic()).await;
     assert_eq!(ids(&found), [&note_id]);
     assert_eq!(author_inputs.load(Ordering::SeqCst), allowed_inputs);
     search.shutdown().await;
@@ -1942,7 +2237,7 @@ async fn exercise_provider_e2e(
     disable(false, disabled.revision).await.unwrap();
     let restarted = start_search();
     wait_remote_sweep(&layout, revision().await.unwrap()).await;
-    let found = published_semantic_query(&restarted, &owner_space, semantic()).await;
+    let found = published_semantic_query(&restarted, &pinned, semantic()).await;
     assert!(ids(&found).contains(&&former_note));
     assert_eq!(
         layout.search_manifest().unwrap().unwrap().vector_seq,

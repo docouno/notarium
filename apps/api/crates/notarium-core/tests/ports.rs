@@ -114,12 +114,14 @@ fn resource_facts(class: DocClass) -> ResourceFacts {
         class,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     }
 }
 fn note_snapshot(byte: u8, class: DocClass, lifecycle: Lifecycle) -> NoteSnapshot {
     NoteSnapshot {
+        current_ability_scope: None,
         document: ClassifiedDocument::from_canonical(
             NoteRef {
                 space_id: scope(1).space_id,
@@ -151,12 +153,9 @@ impl NoteReadPort for ReadFixture {
     fn list_child_folders(
         &self,
         ctx: SpaceContext,
-        base: Option<FolderId>,
-        after: Option<FolderId>,
-        at_seq: Option<SpaceSeq>,
-        limit: PageLimit,
+        request: notarium_core::ports::ChildFoldersRequest,
     ) -> PortFuture<'_, ChildFolders> {
-        support::RejectingPorts.list_child_folders(ctx, base, after, at_seq, limit)
+        support::RejectingPorts.list_child_folders(ctx, request)
     }
     fn note_claims_authored_link(
         &self,
@@ -174,13 +173,22 @@ impl NoteReadPort for ReadFixture {
     ) -> PortFuture<'_, SpaceSchemaSnapshot> {
         support::RejectingPorts.space_schema_snapshot(ctx, revision)
     }
+    fn project_bootstrap_snapshot(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        children_limit: PageLimit,
+    ) -> PortFuture<'_, ProjectBootstrapSnapshot> {
+        support::RejectingPorts.project_bootstrap_snapshot(ctx, project, children_limit)
+    }
     fn project_note_counts(
         &self,
         ctx: SpaceContext,
         project: FolderRef,
         causal: CausalBasis,
+        expected_folder_cut: Option<SpaceSeq>,
     ) -> PortFuture<'_, ProjectNoteCounts> {
-        support::RejectingPorts.project_note_counts(ctx, project, causal)
+        support::RejectingPorts.project_note_counts(ctx, project, causal, expected_folder_cut)
     }
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot> {
         Box::pin(async move {
@@ -202,6 +210,8 @@ impl NoteReadPort for ReadFixture {
         Box::pin(async move {
             let snapshot = self.get_note(ctx, request).await?;
             Ok(NoteMetadataSnapshot {
+                current_ability_scope: snapshot.current_ability_scope,
+                fixed_memory: false,
                 metadata: snapshot.document.metadata(),
                 parent: snapshot.parent,
                 byte_size: snapshot.byte_size,
@@ -1092,6 +1102,12 @@ impl StructuralSnapshot for PinnedGraph {
     fn enclosing_project<'a>(&'a self, _: &'a FolderId) -> PortFuture<'a, Option<FolderId>> {
         Box::pin(async move { Ok(None) })
     }
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            filter.validate_declared(&std::collections::BTreeMap::new())?;
+            Ok(())
+        })
+    }
     fn filter_notes<'a>(
         &'a self,
         filter: &'a FieldFilterAstV1,
@@ -1138,10 +1154,18 @@ impl StructuralReadPort for StructuralFixture {
             Ok(Box::new(PinnedGraph(current)) as Box<dyn StructuralSnapshot>)
         })
     }
-    fn is_live_visible<'a>(&'a self, ctx: &'a SpaceContext, _: &'a NoteId) -> PortFuture<'a, bool> {
+    fn filter_live_visible<'a>(
+        &'a self,
+        ctx: &'a SpaceContext,
+        notes: &'a [NoteId],
+        _: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
         Box::pin(async move {
             ctx.check_current(&self.current.lock().unwrap().cut.scope)?;
-            Ok(self.visible.load(std::sync::atomic::Ordering::SeqCst))
+            Ok(vec![
+                self.visible.load(std::sync::atomic::Ordering::SeqCst);
+                notes.len()
+            ])
         })
     }
     fn hydrate(
@@ -1157,7 +1181,17 @@ impl StructuralReadPort for StructuralFixture {
             let current = self.current.lock().unwrap().clone();
             let mut cards = Vec::new();
             for note in notes {
-                if !self.is_live_visible(&ctx, &note).await? || !current.notes.contains(&note) {
+                let visible = self
+                    .filter_live_visible(
+                        &ctx,
+                        std::slice::from_ref(&note),
+                        NotePlacementFilter::default(),
+                    )
+                    .await?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(false);
+                if !visible || !current.notes.contains(&note) {
                     cards.push(None);
                     continue;
                 }
@@ -1176,6 +1210,7 @@ impl StructuralReadPort for StructuralFixture {
                         class: DocClass::UserDoc,
                         project: None,
                         ancestor_folders: vec![],
+                        space_ability: false,
                         folder_write_locked: false,
                         note: None,
                     },
@@ -1243,7 +1278,15 @@ fn pinned_graph_survives_a_swap_but_visibility_uses_the_current_fence() {
         ready(port.acquire_snapshot(context(), CausalBasis::Exact(ReceiptSet::default()))).unwrap();
     assert_eq!(old.note_id(neighbors.next().unwrap()).unwrap(), id);
     assert!(new.note_id(node).is_err());
-    assert!(!ready(port.is_live_visible(&context(), &id)).unwrap());
+    assert_eq!(
+        ready(port.filter_live_visible(
+            &context(),
+            std::slice::from_ref(&id),
+            NotePlacementFilter::default(),
+        ))
+        .unwrap(),
+        vec![false]
+    );
     assert_eq!(
         ready(port.hydrate(context(), old.cut().clone(), vec![id.clone(), id]))
             .unwrap()
@@ -2021,79 +2064,40 @@ fn resolve_approved_abilities_enforces_all_fail_closed_guards() {
 }
 
 #[test]
-fn branch_egress_scope_preserves_exact_skills_for_keepers() {
+fn branch_egress_scope_enforces_exact_disclosed_notes_and_pure_set_union() {
     use notarium_core::{
         classes::DocClass,
-        ids::{FolderId, HistoryIncarnation, NoteId, SpaceId, SpaceSeq},
+        ids::{FolderId, NoteId, SpaceId},
         model::NoteRef,
-        ports::{BranchEgressScope, NoteEgressWitness},
+        ports::{BranchEgressScope, ClassEgressScope},
     };
-    use std::collections::BTreeMap;
 
     let space_id = SpaceId::from_bytes([0x51; 16]);
-    let mut scope = BranchEgressScope::default();
-    // 33 approved Skill notes in one bucket (densest bucket!) + 270 UserDoc notes
-    // across 9 projects (30 each).
+    let project = FolderId::from_bytes([0x20; 16]);
+    let mut parent = BranchEgressScope::default();
+    parent.insert_class_scope(ClassEgressScope {
+        space_id: space_id.clone(),
+        project: Some(project.clone()),
+        class: DocClass::UserDoc,
+    });
     for i in 0..33u8 {
-        scope.notes.insert(NoteEgressWitness {
-            reference: NoteRef {
-                space_id: space_id.clone(),
-                note_id: NoteId::from_bytes([0x10, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-            },
-            class: DocClass::Skill,
-            project: None,
+        parent.insert_disclosed_note(NoteRef {
+            space_id: space_id.clone(),
+            note_id: NoteId::from_bytes([0x10, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
         });
     }
-    for proj in 0..9u8 {
-        let project = FolderId::from_bytes([0x20, proj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        for i in 0..30u8 {
-            scope.notes.insert(NoteEgressWitness {
-                reference: NoteRef {
-                    space_id: space_id.clone(),
-                    note_id: NoteId::from_bytes([
-                        0x30, proj, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                },
-                class: DocClass::UserDoc,
-                project: Some(project.clone()),
-            });
-        }
-    }
-    let (plan_notes, _) = scope.plan_bucket_collapse_with_options(true);
-    assert!(
-        !plan_notes.iter().any(|n| n.class == DocClass::Skill),
-        "Keeper bucket collapse must never plan collapsing DocClass::Skill witnesses"
-    );
-    let watermarks = BTreeMap::from([(
-        space_id,
-        (
-            HistoryIncarnation::from_bytes([0x52; 16]),
-            SpaceSeq::new(10).unwrap(),
-        ),
-    )]);
-    scope
-        .collapse_oversized_buckets_with_watermarks_and_options(&watermarks, true)
-        .unwrap();
-    assert!(
-        !scope
-            .note_buckets
-            .iter()
-            .any(|b| b.class == DocClass::Skill),
-        "Keeper collapse must never create a DocClass::Skill bucket witness"
-    );
-    assert_eq!(
-        scope
-            .notes
-            .iter()
-            .filter(|n| n.class == DocClass::Skill)
-            .count(),
-        33,
-        "all 33 exact Skill note witnesses must be preserved"
-    );
-    assert!(
-        scope.notes.len() <= BranchEgressScope::MAX_EXACT_NOTES,
-        "non-Skill buckets must still collapse to respect MAX_EXACT_NOTES"
-    );
+    let mut child = parent.clone();
+    // Adding Space-wide `project: None` must NOT absorb `Some(project)` in pure set union.
+    child.insert_class_scope(ClassEgressScope {
+        space_id: space_id.clone(),
+        project: None,
+        class: DocClass::UserDoc,
+    });
+    assert!(child.covers(&parent));
+    assert!(!parent.covers(&child));
+    assert_eq!(child.class_scopes.len(), 2);
+    assert_eq!(child.disclosed_notes.len(), 33);
+    child.validate().unwrap();
 }
 
 #[test]

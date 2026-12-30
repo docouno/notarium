@@ -27,7 +27,7 @@ use notarium_core::{
         SpaceId, SpaceSeq, ThreadEntrySeq,
     },
     model::{HistoryScope, Lifecycle},
-    ports::{CallBudget, MaintenanceContext, ServicePurpose, SpaceContext},
+    ports::{CallBudget, MaintenanceContext, NotePlacementFilter, ServicePurpose, SpaceContext},
 };
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
@@ -37,7 +37,7 @@ use crate::{
     runtime::{SpaceRecord, SqlDriverState},
 };
 
-use self::source::{FolderRow, NoteRow};
+use self::source::{DeltaNoteRow, FolderRow, NoteRow};
 
 const MAX_PRIVATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DELTA_NOTES: usize = 16_384;
@@ -45,6 +45,7 @@ const MAX_TRACKED_CHANGES: usize = 4_096;
 const PAGE_ROWS: usize = 4_096;
 const NO_PARENT: u32 = u32::MAX;
 const SLOT_CHUNK: usize = 65_536;
+const SPACE_SERVICE: u8 = 0x40;
 
 fn not_ready() -> PortError {
     DomainError::validation(ValidationReason::NotReady).into()
@@ -149,8 +150,11 @@ impl StoppedProjectionOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct VisibilityChanges {
+    // Edits can supersede a revision without changing live placement.
+    // Carry their IDs so an edit-only batch still needs no storage refresh.
+    edits: Vec<NoteId>,
     pub notes: bool,
     pub folders: bool,
     pub purges: bool,
@@ -160,6 +164,7 @@ pub(crate) struct VisibilityChanges {
 impl VisibilityChanges {
     pub(crate) const fn all() -> Self {
         Self {
+            edits: Vec::new(),
             notes: true,
             folders: true,
             purges: true,
@@ -167,7 +172,7 @@ impl VisibilityChanges {
         }
     }
 
-    pub(crate) const fn erasures(self) -> bool {
+    pub(crate) const fn erasures(&self) -> bool {
         self.purges || self.redactions
     }
 
@@ -175,8 +180,18 @@ impl VisibilityChanges {
         let mut out = Self::default();
         for ev in events {
             match (ev.entity_type.as_str(), ev.op_kind.as_str()) {
+                ("note", "edit" | "rename") if !out.notes => match NoteId::parse(&ev.entity_id) {
+                    Ok(id) => out.edits.push(id),
+                    Err(_) => {
+                        out.notes = true;
+                        out.edits.clear();
+                    }
+                },
                 ("note", "edit" | "rename") => {}
-                ("note", _) => out.notes = true,
+                ("note", _) => {
+                    out.notes = true;
+                    out.edits.clear();
+                }
                 ("folder", _) => out.folders = true,
                 _ => {}
             }
@@ -191,6 +206,12 @@ impl VisibilityChanges {
 
     pub(crate) fn merge(&mut self, other: Self) {
         self.notes |= other.notes;
+        // A storage refresh already reads all note IDs in the window.
+        if self.notes {
+            self.edits.clear();
+        } else {
+            self.edits.extend(other.edits);
+        }
         self.folders |= other.folders;
         self.purges |= other.purges;
         self.redactions |= other.redactions;
@@ -220,7 +241,10 @@ struct LiveState {
     folder_slots: HashMap<FolderId, u32>,
     folders: Vec<FolderNode>,
     changes_after: SpaceSeq,
+    last_folder_change: SpaceSeq,
     note_changes: VecDeque<(SpaceSeq, NoteId)>,
+    // Point lookups on a held snapshot must not scan the journal per edge.
+    last_revision: HashMap<NoteId, SpaceSeq>,
     peak_private_bytes: usize,
 }
 
@@ -257,19 +281,19 @@ impl DenseSlots {
         }
     }
 
-    fn get(&self, index: u32) -> Option<(u32, u8)> {
+    fn get(&self, index: u32) -> Option<NoteHead> {
         let index = index as usize;
         let chunk = self.chunks.get(index / SLOT_CHUNK)?;
         let local = index % SLOT_CHUNK;
-        Some((*chunk.parents.get(local)?, *chunk.flags.get(local)?))
+        decode_head(*chunk.parents.get(local)?, *chunk.flags.get(local)?)
     }
 
-    fn update(&mut self, index: u32, parent: u32, flags: u8) {
+    fn update(&mut self, index: u32, head: NoteHead) {
         let index = index as usize;
         let chunk = &mut self.chunks[index / SLOT_CHUNK];
         let local = index % SLOT_CHUNK;
-        chunk.parents[local] = parent;
-        chunk.flags[local] = flags;
+        chunk.parents[local] = head.parent;
+        chunk.flags[local] = encode_flags(head);
     }
 
     fn allocated_capacity(&self) -> usize {
@@ -282,10 +306,12 @@ impl DenseSlots {
     }
 }
 
+#[derive(Clone, Copy)]
 struct NoteHead {
     parent: u32,
     class: DocClass,
     lifecycle: Lifecycle,
+    space_service: bool,
 }
 
 struct FolderNode {
@@ -294,6 +320,7 @@ struct FolderNode {
     lifecycle: Lifecycle,
     write_locked: bool,
     is_project: bool,
+    space_abilities: bool,
 }
 
 impl LiveState {
@@ -322,7 +349,9 @@ impl LiveState {
             folder_slots: HashMap::new(),
             folders: Vec::new(),
             changes_after,
+            last_folder_change: changes_after,
             note_changes: VecDeque::new(),
+            last_revision: HashMap::new(),
             peak_private_bytes: 0,
         };
         state.peak_private_bytes = state.allocated_capacity();
@@ -349,8 +378,7 @@ impl LiveState {
             if (slot as usize) >= slots {
                 return true;
             }
-            self.dense
-                .update(slot, head.parent, encode_flags(head.lifecycle, head.class));
+            self.dense.update(slot, *head);
             false
         });
         self.delta.shrink_to_fit();
@@ -371,20 +399,38 @@ impl LiveState {
         }
     }
 
-    fn change_notes(&mut self, head: SpaceSeq, notes: &[NoteRow], has_folder_changes: bool) {
+    fn change_notes(&mut self, head: SpaceSeq, notes: &[DeltaNoteRow], has_folder_changes: bool) {
         if has_folder_changes {
-            self.changes_after = head;
-            self.note_changes.clear();
-            return;
+            self.last_folder_change = head;
         }
+        self.record_revisions(
+            head,
+            notes
+                .iter()
+                .filter(|row| row.supersedes_prior)
+                .map(|row| &row.note.id),
+        );
+    }
+
+    fn record_revisions<'a>(&mut self, head: SpaceSeq, notes: impl Iterator<Item = &'a NoteId>) {
         for note in notes {
             if self.note_changes.len() == MAX_TRACKED_CHANGES
-                && let Some((seq, _)) = self.note_changes.pop_front()
+                && let Some((seq, expired)) = self.note_changes.pop_front()
             {
                 self.changes_after = self.changes_after.max(seq);
+                if self.last_revision.get(&expired) == Some(&seq) {
+                    self.last_revision.remove(&expired);
+                }
             }
-            self.note_changes.push_back((head, note.id.clone()));
+            self.last_revision.insert(note.clone(), head);
+            self.note_changes.push_back((head, note.clone()));
         }
+    }
+
+    fn revision_unchanged_since(&self, note: &NoteId, cut: SpaceSeq) -> bool {
+        self.changes_after <= cut
+            && cut <= self.record.last_seq
+            && self.last_revision.get(note).is_none_or(|seq| *seq <= cut)
     }
 
     fn folder_slot(&mut self, id: FolderId) -> Result<u32, PortError> {
@@ -399,12 +445,15 @@ impl LiveState {
             lifecycle: Lifecycle::Purged,
             write_locked: false,
             is_project: false,
+            space_abilities: false,
         });
         Ok(slot)
     }
 
     fn apply_folder(&mut self, row: FolderRow) -> Result<(), PortError> {
         let index = self.folder_slot(row.id)?;
+        let space_abilities =
+            row.named_abilities && row.parent.as_ref() == Some(&self.record.root_folder_id);
         let parent = row
             .parent
             .map(|parent| self.folder_slot(parent))
@@ -415,6 +464,7 @@ impl LiveState {
             lifecycle: row.lifecycle,
             write_locked: row.write_locked,
             is_project: row.is_project,
+            space_abilities,
         };
         self.enforce_limit()
     }
@@ -424,42 +474,41 @@ impl LiveState {
             .lookup
             .as_ref()
             .and_then(|lookup| lookup.dense_id(&row.id));
+        if dense.is_some_and(|id| id as usize >= self.dense.len) {
+            return Err(not_ready());
+        }
         let present = row.lifecycle != Lifecycle::Purged;
-        if let Some(dense) = dense {
-            if dense as usize >= self.dense.len {
-                return Err(not_ready());
-            }
-            let parent = if present {
+        let head = NoteHead {
+            // Folder moves never change the identity of the direct parent.
+            // Only class and the bound slot can distinguish two memories
+            // sharing the root. A rename must not affect this bit.
+            space_service: row.class.is_space_service(
+                row.parent.as_ref() == Some(&self.record.root_folder_id),
+                row.project_memory,
+            ),
+            parent: if present {
                 self.folder_slot(row.parent.ok_or_else(not_ready)?)?
             } else {
                 NO_PARENT
-            };
-            self.dense
-                .update(dense, parent, encode_flags(row.lifecycle, row.class));
+            },
+            class: row.class,
+            lifecycle: row.lifecycle,
+        };
+        if let Some(dense) = dense {
+            self.dense.update(dense, head);
         } else if present {
-            let parent = self.folder_slot(row.parent.ok_or_else(not_ready)?)?;
-            self.delta.insert(
-                row.id,
-                NoteHead {
-                    parent,
-                    class: row.class,
-                    lifecycle: row.lifecycle,
-                },
-            );
+            self.delta.insert(row.id, head);
         } else {
             self.delta.remove(&row.id);
         }
         self.enforce_limit()
     }
 
-    fn note(&self, id: &NoteId) -> Option<(u32, DocClass, Lifecycle)> {
+    fn note(&self, id: &NoteId) -> Option<NoteHead> {
         if let Some(slot) = self.lookup.as_ref().and_then(|lookup| lookup.dense_id(id)) {
-            let (parent, flags) = self.dense.get(slot)?;
-            let (class, lifecycle) = decode_flags(flags)?;
-            Some((parent, class, lifecycle))
+            self.dense.get(slot)
         } else {
-            let note = self.delta.get(id)?;
-            Some((note.parent, note.class, note.lifecycle))
+            self.delta.get(id).copied()
         }
     }
 
@@ -468,17 +517,20 @@ impl LiveState {
         note: Option<&NoteId>,
         start: u32,
         class: DocClass,
-    ) -> Option<(ResourceFacts, bool)> {
+        mut space_service: bool,
+    ) -> Option<(ResourceFacts, bool, bool)> {
         let mut ancestors = Vec::new();
         let mut project = None;
         let mut slot = start;
         let mut write_locked = false;
         let mut trashed = false;
+
         // A cycle cannot reach the permanent root. The depth bound also caps
         // accumulation if an invalid folder topology reaches storage.
         for _ in 0..=MAX_FOLDER_DEPTH {
             let node = self.folders.get(slot as usize)?;
             trashed |= node.lifecycle != Lifecycle::Active;
+            space_service |= node.space_abilities;
             write_locked |= node.write_locked;
             if node.is_project && project.is_none() {
                 project = Some(node.id.clone());
@@ -487,16 +539,24 @@ impl LiveState {
             match node.parent {
                 Some(parent) => slot = parent,
                 None if node.id == self.record.root_folder_id => {
+                    // Space abilities stay outside the root project, including
+                    // ordinary descendants of their directory.
+                    if space_service {
+                        project = None;
+                    }
                     return Some((
                         ResourceFacts {
                             space: self.record.space.clone(),
                             class,
                             project,
                             ancestor_folders: ancestors,
+                            space_ability: class == DocClass::Skill
+                                && self.folders.get(start as usize)?.space_abilities,
                             folder_write_locked: write_locked,
                             note: note.cloned(),
                         },
                         trashed,
+                        space_service,
                     ));
                 }
                 None => return None,
@@ -519,6 +579,7 @@ impl LiveState {
         self.folder_slots = HashMap::new();
         self.folders = Vec::new();
         self.note_changes = VecDeque::new();
+        self.last_revision = HashMap::new();
     }
 
     fn enforce_limit(&mut self) -> Result<(), PortError> {
@@ -563,30 +624,31 @@ impl LiveState {
             + table(&self.delta, 80)
             + self.note_changes.capacity() * size_of::<(SpaceSeq, NoteId)>()
             + self.note_changes.len() * 40
+            + table(&self.last_revision, 40)
             + size_of::<Gate>()
             + size_of::<LiveState>()
             + 256
     }
 }
 
-fn encode_flags(lifecycle: Lifecycle, class: DocClass) -> u8 {
-    let lifecycle_bits = match lifecycle {
+fn encode_flags(head: NoteHead) -> u8 {
+    let lifecycle_bits = match head.lifecycle {
         Lifecycle::Purged => return 0,
         Lifecycle::Active => 0x10,
         Lifecycle::Trashed => 0x20,
     };
-    let class_bits = match class {
+    let class_bits = match head.class {
         DocClass::UserDoc => 0,
         DocClass::EncryptedNote => 1,
         DocClass::AgentMemory => 2,
         DocClass::Skill => 3,
         DocClass::Profile => 4,
     };
-    lifecycle_bits | class_bits
+    lifecycle_bits | class_bits | if head.space_service { SPACE_SERVICE } else { 0 }
 }
 
-fn decode_flags(flags: u8) -> Option<(DocClass, Lifecycle)> {
-    let lifecycle = match flags & 0xf0 {
+fn decode_head(parent: u32, flags: u8) -> Option<NoteHead> {
+    let lifecycle = match flags & 0xf0 & !SPACE_SERVICE {
         0x10 => Lifecycle::Active,
         0x20 => Lifecycle::Trashed,
         _ => return None,
@@ -599,7 +661,12 @@ fn decode_flags(flags: u8) -> Option<(DocClass, Lifecycle)> {
         4 => DocClass::Profile,
         _ => return None,
     };
-    Some((class, lifecycle))
+    Some(NoteHead {
+        parent,
+        class,
+        lifecycle,
+        space_service: flags & SPACE_SERVICE != 0,
+    })
 }
 
 enum GateData {
@@ -702,7 +769,7 @@ impl LiveLifecycleFence {
         self.floors(scope).map_or(SpaceSeq::ZERO, |f| f.required)
     }
 
-    fn retired_floor(&self, scope: &HistoryScope) -> Option<SpaceSeq> {
+    pub fn retired_floor(&self, scope: &HistoryScope) -> Option<SpaceSeq> {
         self.floors(scope)?.retired_before
     }
 
@@ -1133,6 +1200,20 @@ impl LiveReadPermit {
         &self,
         cut: SpaceSeq,
     ) -> Option<impl ExactSizeIterator<Item = &NoteId>> {
+        if cut < self.state().last_folder_change {
+            return None;
+        }
+        self.revisions_since(cut)
+    }
+
+    /// False also covers a gap in the bounded revision history.
+    pub fn revision_unchanged_since(&self, note: &NoteId, cut: SpaceSeq) -> bool {
+        self.state().revision_unchanged_since(note, cut)
+    }
+
+    /// Notes written since a cut, independent of ancestor changes. A gap
+    /// means the caller cannot assume a projected revision is still current.
+    pub fn revisions_since(&self, cut: SpaceSeq) -> Option<impl ExactSizeIterator<Item = &NoteId>> {
         let state = self.state();
         (state.changes_after <= cut && cut <= state.record.last_seq).then(|| {
             let first = state.note_changes.partition_point(|(seq, _)| *seq <= cut);
@@ -1174,7 +1255,7 @@ impl LiveReadPermit {
         active_ancestors_only: bool,
     ) -> Option<ResourceFacts> {
         let slot = *state.folder_slots.get(folder)?;
-        let (facts, trashed) = state.resource_facts(None, slot, DocClass::UserDoc)?;
+        let (facts, trashed, _) = state.resource_facts(None, slot, DocClass::UserDoc, false)?;
         if active_ancestors_only && trashed {
             return None;
         }
@@ -1186,33 +1267,99 @@ impl LiveReadPermit {
         ctx: &SpaceContext,
         note: &NoteId,
         active_ancestors_only: bool,
+        placement: NotePlacementFilter<'_>,
     ) -> Result<LiveNoteStatus, PortError> {
+        let Some(verified) =
+            self.prepare_placement_filter(ctx, placement, active_ancestors_only)?
+        else {
+            return Ok(LiveNoteStatus::PurgedOrAbsent);
+        };
+        verified.classify(note)
+    }
+
+    pub fn prepare_placement_filter<'p, 'c, 'a>(
+        &'p self,
+        ctx: &'c SpaceContext,
+        placement: NotePlacementFilter<'a>,
+        active_ancestors_only: bool,
+    ) -> Result<Option<PreparedPlacementFilter<'p, 'c, 'a>>, PortError> {
         let state = self.state();
         state.record.scope.check(ctx.scope())?;
         if state.record.space.lifecycle != SpaceLifecycle::Active {
+            return Ok(None);
+        }
+        if let Some(id) = placement.folder
+            && !ctx.auth().can_access_space_wide(&state.record.space.id)
+            && self
+                .active_folder_facts(id, active_ancestors_only)
+                .is_none_or(|filter| {
+                    ctx.auth()
+                        .can_view_folder(&state.record.space, filter.project.as_ref())
+                        .is_err()
+                })
+        {
+            return Ok(None);
+        }
+        Ok(Some(PreparedPlacementFilter {
+            permit: self,
+            ctx,
+            placement,
+            active_ancestors_only,
+        }))
+    }
+}
+
+/// Borrow-bound placement filter whose optional folder boundary was authorized
+/// once against the currently held [`LiveReadPermit`] and [`SpaceContext`].
+pub struct PreparedPlacementFilter<'p, 'c, 'a> {
+    permit: &'p LiveReadPermit,
+    ctx: &'c SpaceContext,
+    placement: NotePlacementFilter<'a>,
+    active_ancestors_only: bool,
+}
+
+impl PreparedPlacementFilter<'_, '_, '_> {
+    pub fn classify(&self, note: &NoteId) -> Result<LiveNoteStatus, PortError> {
+        let state = self.permit.state();
+        state.record.scope.check(self.ctx.scope())?;
+        if state.record.space.lifecycle != SpaceLifecycle::Active {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
-        let Some((parent, class, lifecycle)) = state.note(note) else {
+        let Some(head) = state.note(note) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        let Some((facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
+        let Some((facts, trashed, service)) =
+            state.resource_facts(Some(note), head.parent, head.class, head.space_service)
+        else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        if active_ancestors_only && trashed {
+        if self.active_ancestors_only && trashed
+            || service
+                && (self.placement.exclude_space_service
+                    || self.placement.folder.is_some()
+                        && !self
+                            .ctx
+                            .auth()
+                            .can_access_space_wide(&state.record.space.id))
+            || self
+                .placement
+                .folder
+                .is_some_and(|id| !facts.ancestor_folders.contains(id))
+        {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
-        let effective_lifecycle = if lifecycle == Lifecycle::Active && !trashed {
+        let effective_lifecycle = if head.lifecycle == Lifecycle::Active && !trashed {
             Lifecycle::Active
         } else {
             Lifecycle::Trashed
         };
-        if ctx.auth().can_view_resource(&facts).is_err() {
+        if self.ctx.auth().can_view_resource(&facts).is_err() {
             return Ok(LiveNoteStatus::HiddenByAuth {
                 is_active_plain: effective_lifecycle == Lifecycle::Active
-                    && class != DocClass::EncryptedNote,
+                    && head.class != DocClass::EncryptedNote,
             });
         }
-        Ok(match (class, effective_lifecycle) {
+        Ok(match (head.class, effective_lifecycle) {
             (DocClass::EncryptedNote, effective_lifecycle) => LiveNoteStatus::EncryptedVisible {
                 facts,
                 effective_lifecycle,
@@ -1253,7 +1400,7 @@ impl LiveWriteSet {
                 None
             }
             Some(window) if state.record.last_seq == window.after => {
-                Some((window.changes, Some(window.through)))
+                Some((window.changes.clone(), Some(window.through)))
             }
             _ => Some((VisibilityChanges::all(), None)),
         }
@@ -1313,6 +1460,13 @@ impl LiveWriteSet {
                 .iter()
                 .find(|window| window.scope == state.record.scope)
             {
+                if state.record.last_seq == window.after && !window.changes.edits.is_empty() {
+                    state.record_revisions(window.through, window.changes.edits.iter());
+                    if state.enforce_limit().is_err() {
+                        state.release_private_memory();
+                        continue;
+                    }
+                }
                 if window.changes.erasures() {
                     state.required_erasure_seq = state.required_erasure_seq.max(window.through);
                 }
@@ -1741,6 +1895,28 @@ impl CanonicalStore {
     /// Releases private lookup and fence state for an idle space. A running
     /// publisher may readmit it. In Cloud the durable owner is unchanged
     /// and must still confirm a transfer.
+    /// Advances the bounded live revision journal watermark to `head`,
+    /// simulating a cold re-seed or journal overflow (`revisions_since == None`)
+    /// while preserving the active Space gate and dense lookup.
+    #[cfg(feature = "test-support")]
+    pub async fn clear_revision_journal_for_test(&self, scope: &HistoryScope) {
+        let gate = self
+            .inner
+            .live_visibility
+            .topology
+            .read()
+            .expect("projection topology")
+            .get(&scope.space_id)
+            .cloned()
+            .expect("active projection gate");
+        let mut guard = gate.write().await;
+        let state = guard.state_mut().expect("active projection live state");
+        assert_eq!(&state.record.scope, scope);
+        state.changes_after = state.record.last_seq;
+        state.note_changes.clear();
+        state.last_revision.clear();
+    }
+
     pub async fn suspend_projection_space(
         &self,
         ctx: &MaintenanceContext,
@@ -2032,7 +2208,22 @@ mod fence_concurrency_tests {
 
         // Active gate with strong_count == 2: must NOT evict.
         let active_gate = fence.gate_or_insert(&space);
-        let record = SpaceRecord {
+        let record = active_record(&space);
+        *active_gate.write().await =
+            GateData::Active(Box::new(LiveState::new(record, None).unwrap()));
+        fence.cleanup_empty_gate(&space, &active_gate);
+        assert!(
+            fence
+                .topology
+                .read()
+                .unwrap()
+                .get(&space)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &active_gate))
+        );
+    }
+
+    fn active_record(space: &SpaceId) -> SpaceRecord {
+        SpaceRecord {
             space: Space {
                 id: space.clone(),
                 kind: notarium_core::auth::SpaceKind::Shared,
@@ -2048,17 +2239,74 @@ mod fence_concurrency_tests {
             active_epoch: LeaseEpoch::new(1).unwrap(),
             last_seq: SpaceSeq::ZERO,
             created_at: notarium_core::value::Timestamp::from_unix_parts(1, 0).unwrap(),
-        };
-        *active_gate.write().await =
-            GateData::Active(Box::new(LiveState::new(record, None).unwrap()));
-        fence.cleanup_empty_gate(&space, &active_gate);
-        assert!(
-            fence
-                .topology
-                .read()
-                .unwrap()
-                .get(&space)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &active_gate))
-        );
+        }
+    }
+
+    #[test]
+    fn bounded_revision_index_preserves_newer_edits_and_rejects_gaps() {
+        let mut state = LiveState::new(active_record(&SpaceId::from_bytes([1; 16])), None).unwrap();
+        let initial = state.allocated_capacity();
+        let repeated = NoteId::from_bytes([0xff; 16]);
+        let first = SpaceSeq::new(1).unwrap();
+        let second = SpaceSeq::new(2).unwrap();
+        state.record_revisions(first, [&repeated].into_iter());
+        state.record_revisions(second, [&repeated].into_iter());
+        let others: Vec<_> = (0..MAX_TRACKED_CHANGES)
+            .map(|id| NoteId::from_bytes((id as u128).to_be_bytes()))
+            .collect();
+        state.record_revisions(second, others[1..].iter());
+        state.record.last_seq = second;
+        assert_eq!(state.last_revision.len(), MAX_TRACKED_CHANGES);
+        assert!(!state.revision_unchanged_since(&others[0], SpaceSeq::ZERO));
+        assert!(state.revision_unchanged_since(&others[0], first));
+        assert!(!state.revision_unchanged_since(&repeated, first));
+        assert!(state.revision_unchanged_since(&repeated, second));
+        assert!(state.allocated_capacity() > initial);
+        state.enforce_limit().unwrap();
+        state.record_revisions(second, others[..1].iter());
+        assert!(!state.last_revision.contains_key(&repeated));
+        state.release_private_memory();
+        assert_eq!(state.allocated_capacity(), initial);
+    }
+
+    #[test]
+    fn brand_new_creates_do_not_evict_prior_modified_notes_from_change_journal() {
+        let mut state = LiveState::new(active_record(&SpaceId::from_bytes([2; 16])), None).unwrap();
+        let existing = NoteId::from_bytes([0xee; 16]);
+        let cut = SpaceSeq::new(1).unwrap();
+        let edited_seq = SpaceSeq::new(2).unwrap();
+        let imported_seq = SpaceSeq::new(10_002).unwrap();
+
+        let edited = vec![DeltaNoteRow {
+            note: NoteRow {
+                id: existing.clone(),
+                parent: None,
+                class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                project_memory: false,
+            },
+            supersedes_prior: true,
+        }];
+        state.change_notes(edited_seq, &edited, false);
+
+        let created: Vec<DeltaNoteRow> = (0..(MAX_TRACKED_CHANGES + 100))
+            .map(|i| DeltaNoteRow {
+                note: NoteRow {
+                    id: NoteId::from_bytes(((i + 1) as u128).to_be_bytes()),
+                    parent: None,
+                    class: DocClass::UserDoc,
+                    lifecycle: Lifecycle::Active,
+                    project_memory: false,
+                },
+                supersedes_prior: false,
+            })
+            .collect();
+        state.change_notes(imported_seq, &created, false);
+        state.record.last_seq = imported_seq;
+
+        assert_eq!(state.changes_after, SpaceSeq::ZERO);
+        assert!(!state.revision_unchanged_since(&existing, cut));
+        assert!(state.revision_unchanged_since(&existing, edited_seq));
+        assert_eq!(state.note_changes.len(), 1);
     }
 }

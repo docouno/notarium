@@ -25,6 +25,9 @@ use notarium_core::{
     ports::CallBudget,
     value::Timestamp,
 };
+use notarium_syntax::ability::{
+    FolderName, is_reserved_folder, project_slug_key, validate_project_display_name,
+};
 use sqlx::{Connection, Row, SqlitePool};
 use tokio::sync::Mutex;
 
@@ -34,9 +37,9 @@ use crate::{
     codec::{
         FolderRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
         cancelled_not_committed, deadline_not_committed, decode_timestamp_parts,
-        encode_timestamp_parts, i64_to_space_seq, internal_not_committed, lifecycle_from_db,
-        lifecycle_to_db, new_prefixed_hex_id, new_revision_id, normalize_slug_key,
-        now_utc_timestamp, unavailable_retryable,
+        encode_timestamp_parts, i64_to_space_seq, internal_not_committed, lifecycle_to_db,
+        new_prefixed_hex_id, new_revision_id, normalize_slug_key, now_utc_timestamp,
+        unavailable_retryable,
     },
     config::{BlobBackendConfig, CanonicalConfig, SqlBackendConfig},
     dialect::{
@@ -1588,12 +1591,14 @@ impl CanonicalStore {
                             rev_id: ev_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -1616,9 +1621,10 @@ impl CanonicalStore {
             .check_writer_epoch(&scope.space_id, active_epoch)?;
         let scope = scope.clone();
         let owner_id = owner_id.to_owned();
+        let inner = std::sync::Arc::clone(&self.inner);
         self.with_write_tx(|tx| {
             Box::pin(async move {
-                crate::blobs::lock_and_check_space_tx(tx, &scope, active_epoch).await?;
+                crate::blobs::lock_and_check_space_tx(&inner, tx, &scope, active_epoch).await?;
                 release_owner_blob_refs_tx(tx, &scope.space_id, owner_kind, &owner_id).await
             })
         })
@@ -2409,12 +2415,13 @@ impl CanonicalStore {
         self.inner
             .check_writer_epoch(&spec.scope.space_id, spec.active_epoch)?;
         let slug_fold = normalize_slug_key(&spec.slug)?;
-        if spec.is_project && slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
+        validate_project_display_name(&spec.display_name)?;
+        if spec.is_project && is_reserved_folder(&slug_fold) {
             return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
         }
         let project_slug_fold = match (&spec.is_project, &spec.project_slug) {
             (false, None) => None,
-            (true, Some(ps)) => Some(normalize_slug_key(ps)?),
+            (true, Some(ps)) => Some(project_slug_key(ps)?),
             _ => return Err(DomainError::validation(ValidationReason::InvalidState).into()),
         };
         let ts = match spec.timestamp {
@@ -2437,12 +2444,15 @@ impl CanonicalStore {
             required_semantic_cut: None,
             execute: Box::new(move |tx, item_ctx| {
                 Box::pin(async move {
-                    if let Some(guard) = import_guard {
+                    let import_auth = if let Some(guard) = import_guard {
                         guard.fence.scope.check(&spec.scope)?;
                         let record = load_space_record(tx, &spec.scope.space_id).await?;
                         let until = guard.check_tx(tx, &record).await?;
                         item_ctx.guard_archive_commit(Some(guard.authority), until);
-                    }
+                        Some(guard.auth)
+                    } else {
+                        None
+                    };
                     let parent_id = spec
                         .parent
                         .clone()
@@ -2454,8 +2464,16 @@ impl CanonicalStore {
                         )
                         .into());
                     }
-                    if spec.is_project && parent_id != item_ctx.root_folder_id {
-                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                    if parent_id == item_ctx.root_folder_id
+                        && matches!(
+                            FolderName::classify(&slug_fold),
+                            FolderName::ProjectAbilities | FolderName::Notarium
+                        )
+                    {
+                        return Err(DomainError::validation(
+                            ValidationReason::InvalidPathComponent,
+                        )
+                        .into());
                     }
 
                     // Verify parent exists in THIS Space, is Active, and stays within MAX_FOLDER_DEPTH (256).
@@ -2467,8 +2485,21 @@ impl CanonicalStore {
                         true,
                     )
                     .await?;
-                    let parent_depth = parent_anc.ancestors.len().saturating_sub(1);
-                    if parent_depth + 1 > crate::domain::common::MAX_FOLDER_DEPTH {
+                    if spec.is_project {
+                        if parent_anc.write_locked {
+                            return Err(DomainError::SpaceReadOnly.into());
+                        }
+                        if item_ctx.space.kind == SpaceKind::Instance
+                            || crate::domain::folders::contains_reserved_folder(
+                                &parent_anc.folder_path,
+                            )
+                        {
+                            return Err(
+                                DomainError::validation(ValidationReason::InvalidState).into()
+                            );
+                        }
+                    }
+                    if parent_anc.ancestors.len() > crate::domain::common::MAX_FOLDER_DEPTH {
                         return Err(DomainError::validation(ValidationReason::InvalidState).into());
                     }
 
@@ -2491,6 +2522,17 @@ impl CanonicalStore {
                         }
                         .into());
                     }
+                    crate::domain::common::check_folder_portable_note_collision_tx(
+                        tx,
+                        &item_ctx.space,
+                        &item_ctx.root_folder_id,
+                        import_auth.as_ref(),
+                        &parent_id,
+                        &spec.slug,
+                        &slug_fold,
+                        false,
+                    )
+                    .await?;
 
                     if let Some(pf) = &project_slug_fold
                         && active_project_slug_exists(tx, &spec.scope.space_id, pf).await?
@@ -2498,7 +2540,7 @@ impl CanonicalStore {
                         return Err(DomainError::PathConflict {
                             target: PathTarget {
                                 space_id: spec.scope.space_id.clone(),
-                                parent: Some(parent_id),
+                                parent: None,
                                 component: spec.project_slug.clone().unwrap_or_default(),
                             },
                         }
@@ -2519,6 +2561,8 @@ impl CanonicalStore {
                             display_name: spec.display_name.clone(),
                             is_project: spec.is_project,
                             project_slug: spec.project_slug.clone(),
+                            project_archived: false,
+                            root_project_display_name: None,
                             description: None,
                             cover_note_id: None,
                             write_locked: false,
@@ -2528,16 +2572,17 @@ impl CanonicalStore {
                     .encode()?;
 
                     let is_proj_int: i32 = i32::from(spec.is_project);
+                    let project_marked_seq: Option<i64> = spec.is_project.then_some(next_seq_i64);
                     match tx {
                         BackendConn::Sqlite(conn) => {
                             sqlx::query(
                                 "INSERT INTO folder_heads (
                                     space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
                                     display_name, is_project, project_slug, project_slug_fold,
-                                    description, cover_note_id, write_lock_json, lifecycle_state,
+                                    project_marked_seq, description, cover_note_id, write_lock_json, lifecycle_state,
                                     rev_seq, head_rev_id, created_seq, updated_seq,
                                     updated_at_sec, updated_at_nsec
-                                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'active', ?, ?, ?, ?, ?, ?)",
+                                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'active', ?, ?, ?, ?, ?, ?)",
                             )
                             .bind(spec.scope.space_id.as_str())
                             .bind(spec.folder_id.as_str())
@@ -2548,6 +2593,7 @@ impl CanonicalStore {
                             .bind(is_proj_int)
                             .bind(spec.project_slug.as_deref())
                             .bind(project_slug_fold.as_deref())
+                            .bind(project_marked_seq)
                             .bind(next_seq_i64)
                             .bind(rev_id.as_str())
                             .bind(next_seq_i64)
@@ -2565,10 +2611,10 @@ impl CanonicalStore {
                                 "INSERT INTO folder_heads (
                                     space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
                                     display_name, is_project, project_slug, project_slug_fold,
-                                    description, cover_note_id, write_lock_json, lifecycle_state,
+                                    project_marked_seq, description, cover_note_id, write_lock_json, lifecycle_state,
                                     rev_seq, head_rev_id, created_seq, updated_seq,
                                     updated_at_sec, updated_at_nsec
-                                ) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, $8, $9, NULL, NULL, NULL, 'active', $10, $11, $10, $10, $12, $13)",
+                                ) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, NULL, 'active', $11, $12, $11, $11, $13, $14)",
                             )
                             .bind(spec.scope.space_id.as_str())
                             .bind(spec.folder_id.as_str())
@@ -2579,6 +2625,7 @@ impl CanonicalStore {
                             .bind(is_proj_int)
                             .bind(spec.project_slug.as_deref())
                             .bind(project_slug_fold.as_deref())
+                            .bind(project_marked_seq)
                             .bind(next_seq_i64)
                             .bind(rev_id.as_str())
                             .bind(sec)
@@ -2629,12 +2676,14 @@ impl CanonicalStore {
                             rev_id,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: response_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -2818,6 +2867,17 @@ impl CanonicalStore {
                                 }
                                 .into());
                             }
+                            crate::domain::common::check_folder_portable_note_collision_tx(
+                                tx,
+                                &item_ctx.space,
+                                &item_ctx.root_folder_id,
+                                None,
+                                &parent_id,
+                                &folder_row.slug,
+                                &folder_row.slug_fold,
+                                false,
+                            )
+                            .await?;
                             if let Some(proj_fold) = &folder_row.project_slug_fold
                                 && active_project_slug_exists(tx, &scope_cl.space_id, proj_fold)
                                     .await?
@@ -2825,11 +2885,93 @@ impl CanonicalStore {
                                 return Err(DomainError::PathConflict {
                                     target: PathTarget {
                                         space_id: scope_cl.space_id.clone(),
-                                        parent: Some(parent_id),
+                                        parent: None,
                                         component: folder_row.project_slug.unwrap_or_default(),
                                     },
                                 }
                                 .into());
+                            }
+                            let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+                            let parent_row =
+                                load_folder_head_row(tx, &scope_cl.space_id, &parent_id).await?;
+                            let parent_is_root = parent_id == item_ctx.root_folder_id;
+                            let restoring_ability_dir = (parent_is_root
+                                && folder_row.slug_fold
+                                    == notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+                                || (item_ctx.space.kind != SpaceKind::Instance
+                                    && parent_row.is_project
+                                    && folder_row.slug_fold
+                                        == notarium_syntax::ability::project_abilities_folder_slug(
+                                            parent_is_root,
+                                        ));
+                            if restoring_ability_dir
+                                && crate::domain::common::count_active_skill_notes_capped_tx(
+                                    tx,
+                                    &scope_cl.space_id,
+                                    &folder_cl,
+                                    None,
+                                    cap + 1,
+                                )
+                                .await?
+                                    > cap
+                            {
+                                return Err(DomainError::validation(
+                                    ValidationReason::BudgetExceeded,
+                                )
+                                .into());
+                            }
+                            if folder_row.is_project && item_ctx.space.kind != SpaceKind::Instance {
+                                let ability_dir: Option<String> = match tx {
+                                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                                        "SELECT folder_id FROM folder_heads
+                                          WHERE space_id = ?1 AND parent_folder_id = ?2
+                                            AND slug_fold = ?3 AND lifecycle_state = 'active'
+                                          LIMIT 1",
+                                    )
+                                    .bind(scope_cl.space_id.as_str())
+                                    .bind(folder_cl.as_str())
+                                    .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+                                    .fetch_optional(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        internal_not_committed(
+                                            "sqlite_restore_project_abilities_dir",
+                                            err.to_string(),
+                                        )
+                                    })?,
+                                    BackendConn::Postgres(conn) => sqlx::query_scalar(
+                                        "SELECT folder_id FROM folder_heads
+                                          WHERE space_id = $1 AND parent_folder_id = $2
+                                            AND slug_fold = $3 AND lifecycle_state = 'active'
+                                          LIMIT 1",
+                                    )
+                                    .bind(scope_cl.space_id.as_str())
+                                    .bind(folder_cl.as_str())
+                                    .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+                                    .fetch_optional(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        pg_read_error("pg_restore_project_abilities_dir", err)
+                                    })?,
+                                };
+                                if let Some(dir_raw) = ability_dir {
+                                    let dir_id = FolderId::parse(&dir_raw)?;
+                                    if crate::domain::common::count_active_skill_notes_capped_tx(
+                                        tx,
+                                        &scope_cl.space_id,
+                                        &dir_id,
+                                        None,
+                                        cap + 1,
+                                    )
+                                    .await?
+                                        > cap
+                                    {
+                                        return Err(DomainError::validation(
+                                            ValidationReason::BudgetExceeded,
+                                        )
+                                        .into());
+                                    }
+                                }
                             }
                             "restore"
                         }
@@ -2888,21 +3030,11 @@ impl CanonicalStore {
                         }
                     }
 
+                    let folder_is_project = folder_row.is_project;
                     let meta_bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
                         FolderRevisionMetadata {
-                            confirmation: None,
-                            folder_id: folder_cl.clone(),
-                            parent_folder_id: Some(parent_id),
-                            is_root: false,
-                            slug: folder_row.slug,
-                            slug_fold: folder_row.slug_fold,
-                            display_name: folder_row.display_name,
-                            is_project: folder_row.is_project,
-                            project_slug: folder_row.project_slug,
-                            description: folder_row.description,
-                            cover_note_id: folder_row.cover_note_id,
-                            write_locked: folder_row.write_locked,
                             lifecycle: target_lifecycle,
+                            ..folder_row.into()
                         },
                     ))
                     .encode()?;
@@ -2915,7 +3047,7 @@ impl CanonicalStore {
                         folder_cl.as_str(),
                         next_seq,
                         next_seq,
-                        Some(&folder_row.head_rev_id),
+                        Some(&expected_cl),
                         None,
                         None,
                         &meta_bytes,
@@ -2938,12 +3070,18 @@ impl CanonicalStore {
                             rev_id: new_rev,
                             lifecycle: target_lifecycle,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects {
+                                physical_path_changed: true,
+                                project_boundary_changed: folder_is_project,
+                                project_metadata_changed: false,
+                            },
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: response_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -3066,12 +3204,38 @@ pub(crate) struct FolderHeadRow {
     pub is_project: bool,
     pub project_slug: Option<String>,
     pub project_slug_fold: Option<String>,
+    pub project_archived: bool,
+    pub root_project_display_name: Option<String>,
     pub description: Option<String>,
     pub cover_note_id: Option<NoteId>,
     pub write_locked: bool,
     pub lifecycle: Lifecycle,
     pub head_rev_id: RevisionId,
     pub updated_seq: Option<SpaceSeq>,
+}
+
+/// Every edit starts with the complete current metadata, including project
+/// state when changing unrelated fields such as the cover or write lock.
+impl From<FolderHeadRow> for FolderRevisionMetadata {
+    fn from(row: FolderHeadRow) -> Self {
+        Self {
+            confirmation: None,
+            folder_id: row.folder_id,
+            parent_folder_id: row.parent_folder_id,
+            is_root: row.is_root,
+            slug: row.slug,
+            slug_fold: row.slug_fold,
+            display_name: row.display_name,
+            is_project: row.is_project,
+            project_slug: row.project_slug,
+            project_archived: row.project_archived,
+            root_project_display_name: row.root_project_display_name,
+            description: row.description,
+            cover_note_id: row.cover_note_id,
+            write_locked: row.write_locked,
+            lifecycle: row.lifecycle,
+        }
+    }
 }
 
 async fn fetch_space_by_id_or_slug(
@@ -3123,6 +3287,8 @@ pub(crate) async fn create_space_tx(
             display_name: "/".to_owned(),
             is_project: false,
             project_slug: None,
+            project_archived: false,
+            root_project_display_name: None,
             description: None,
             cover_note_id: None,
             write_locked: false,
@@ -3674,33 +3840,36 @@ pub(crate) async fn active_folder_sibling_exists(
     parent_folder_id: &FolderId,
     slug_fold: &str,
 ) -> Result<bool, PortError> {
-    let exists: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT 1 FROM folder_heads
-             WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
-               AND lifecycle_state = 'active' AND is_root = 0
-             LIMIT 1",
-        )
+    Ok(
+        active_folder_sibling_info(tx, space_id, parent_folder_id, slug_fold)
+            .await?
+            .is_some(),
+    )
+}
+
+pub(crate) async fn active_folder_sibling_info(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    parent_folder_id: &FolderId,
+    slug_fold: &str,
+) -> Result<Option<(FolderId, bool)>, PortError> {
+    let sql = "SELECT folder_id, is_project FROM folder_heads
+               WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
+                 AND lifecycle_state = 'active' AND is_root = 0
+               LIMIT 1";
+    let row: Option<(String, i32)> = crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(sql)
         .bind(space_id.as_str())
         .bind(parent_folder_id.as_str())
         .bind(slug_fold)
         .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_folder_sibling", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT 1::BIGINT FROM folder_heads
-             WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-               AND lifecycle_state = 'active' AND is_root = 0
-             LIMIT 1",
-        )
-        .bind(space_id.as_str())
-        .bind(parent_folder_id.as_str())
-        .bind(slug_fold)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_folder_sibling", err.to_string()))?,
-    };
-    Ok(exists.is_some())
+        .await)
+    .map_err(|err| pg_read_error("folder_sibling", err))?;
+    row.map(|(id, project)| {
+        let id = FolderId::parse(&id)
+            .map_err(|_| internal_not_committed("folder_sibling", "invalid folder_id"))?;
+        Ok((id, project != 0))
+    })
+    .transpose()
 }
 
 pub(crate) async fn active_project_slug_exists(
@@ -3735,140 +3904,27 @@ pub(crate) async fn active_project_slug_exists(
     Ok(exists.is_some())
 }
 
-#[allow(clippy::type_complexity)]
 pub(crate) async fn load_folder_head_row(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     folder_id: &FolderId,
 ) -> Result<FolderHeadRow, PortError> {
-    let (
-        parent_raw,
-        is_root_raw,
-        slug,
-        slug_fold,
-        display_name,
-        is_proj_raw,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_raw,
-        write_lock_json,
-        lc_raw,
-        head_rev_raw,
-        updated_seq_raw,
-    ): (
-        Option<String>,
-        i32,
-        String,
-        String,
-        String,
-        i32,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        i64,
-    ) = match tx {
-        BackendConn::Sqlite(conn) => {
-            let row = sqlx::query(
-                "SELECT parent_folder_id, is_root, slug, slug_fold, display_name,
-                        is_project, project_slug, project_slug_fold, description,
-                        cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
-                 FROM folder_heads WHERE space_id = ? AND folder_id = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(folder_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_load_folder", err.to_string()))?
-            .ok_or(DomainError::ResourceNotFound)?;
-            (
-                row.get("parent_folder_id"),
-                row.get::<i64, _>("is_root") as i32,
-                row.get("slug"),
-                row.get("slug_fold"),
-                row.get("display_name"),
-                row.get::<i64, _>("is_project") as i32,
-                row.get("project_slug"),
-                row.get("project_slug_fold"),
-                row.get("description"),
-                row.get("cover_note_id"),
-                row.get("write_lock_json"),
-                row.get("lifecycle_state"),
-                row.get("head_rev_id"),
-                row.get("updated_seq"),
-            )
-        }
-        BackendConn::Postgres(conn) => {
-            let row = sqlx::query(
-                "SELECT parent_folder_id, is_root, slug, slug_fold, display_name,
-                        is_project, project_slug, project_slug_fold, description,
-                        cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
-                 FROM folder_heads WHERE space_id = $1 AND folder_id = $2",
-            )
-            .bind(space_id.as_str())
-            .bind(folder_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| pg_read_error("pg_load_folder", err))?
-            .ok_or(DomainError::ResourceNotFound)?;
-            (
-                row.get("parent_folder_id"),
-                row.get("is_root"),
-                row.get("slug"),
-                row.get("slug_fold"),
-                row.get("display_name"),
-                row.get("is_project"),
-                row.get("project_slug"),
-                row.get("project_slug_fold"),
-                row.get("description"),
-                row.get("cover_note_id"),
-                row.get("write_lock_json"),
-                row.get("lifecycle_state"),
-                row.get("head_rev_id"),
-                row.get("updated_seq"),
-            )
-        }
-    };
-
-    let parent_folder_id = match parent_raw {
-        Some(s) => Some(FolderId::parse(&s).map_err(|_| {
-            internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id")
-        })?),
-        None => None,
-    };
-    let cover_note_id =
-        match cover_raw {
-            Some(s) => Some(NoteId::parse(&s).map_err(|_| {
-                internal_not_committed("corrupt_cover_note", "invalid cover_note_id")
-            })?),
-            None => None,
-        };
-    let head_rev_id = RevisionId::parse(&head_rev_raw)
-        .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
-    let lifecycle = lifecycle_from_db(&lc_raw)?;
-    let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
-
-    Ok(FolderHeadRow {
-        folder_id: folder_id.clone(),
-        parent_folder_id,
-        is_root: is_root_raw != 0,
-        slug,
-        slug_fold,
-        display_name,
-        is_project: is_proj_raw != 0,
-        project_slug,
-        project_slug_fold,
-        description,
-        cover_note_id,
-        write_locked: write_lock_json.is_some(),
-        lifecycle,
-        head_rev_id,
-        updated_seq: Some(updated_seq),
-    })
+    let select = "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                         is_project, project_slug, project_slug_fold, project_archived,
+                         root_project_display_name, description, cover_note_id, write_lock_json,
+                         lifecycle_state, head_rev_id, updated_seq
+                  FROM folder_heads WHERE space_id = $1 AND folder_id = $2";
+    crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as::<
+        _,
+        crate::domain::common::RawFolderHead,
+    >(select)
+    .bind(space_id.as_str())
+    .bind(folder_id.as_str())
+    .fetch_optional(&mut **conn)
+    .await)
+    .map_err(|err| pg_read_error("load_folder_head", err))?
+    .ok_or(DomainError::ResourceNotFound)?
+    .decode()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4670,7 +4726,7 @@ mod seqlock_tests {
             .unwrap()
             .enter_write_op(&scope.space_id, 32);
         let first = store.prepare_blob(b"small").unwrap();
-        let stage = || store.stage_blob_for_batch(&scope, epoch, &first);
+        let stage = || store.stage_blob_for_batch(&scope, epoch, &first, None);
         let staging_count = || {
             std::fs::read_dir(dir.0.join("blobs/.staging"))
                 .unwrap()

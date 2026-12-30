@@ -3,15 +3,16 @@ use notarium_core::{
     auth::ResourceFacts,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{FolderId, NoteId, RevisionId},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId},
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
-        Committed, DeleteDisposition, DeleteNote, FolderSnapshot, GetNote, Mutation,
-        NoteMetadataSnapshot, NoteRevision, NoteSnapshot, Preconditions, RenameNote, SpaceContext,
+        ClassEgressScope, Committed, DeleteDisposition, DeleteNote, FolderEgressScope,
+        FolderSnapshot, GetNote, Mutation, NoteMetadataSnapshot, NoteRevision, NoteSnapshot,
+        Preconditions, ProjectInfo, RenameNote, SpaceContext,
     },
     receipt::{CausalBasis, ReceiptSet},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{EgressTarget, ToolCallContext, ToolName, corpus, decode, invalid, session};
@@ -22,15 +23,32 @@ mod proposal;
 
 pub(super) use create::{batch_operational_error, post_commit_error};
 pub(super) use proposal::{
-    PreparedNoteAction, apply_proposal, describe_proposal, plan_proposal, preflight_proposal,
+    PreparedNoteAction, apply_proposal, describe_proposal, plan_proposal, preflight_move,
     preview_proposal, validate_proposal_input,
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(in crate::mcp) struct NoteRoute {
-    pub(super) scope: HistoryScope,
-    pub(super) note: NoteId,
-    pub(super) revision: RevisionId,
+/// Resolve a project once under the grant that supplied the path. Store only
+/// the stable reference, history, prefix digest and Space probe requirement.
+pub(in crate::mcp) use notarium_core::ports::mcp_journal::NoteRoutePlan as NoteRoute;
+pub(super) use notarium_core::ports::mcp_journal::ProjectRoutePlan as ProjectRoute;
+use notarium_core::ports::mcp_journal::{
+    DirectNoteRoutePlan as DirectNoteRoute, DirectProofPlan as DirectProof,
+};
+
+pub(super) fn new_project_route(
+    scope: &SpaceContext,
+    project: ProjectInfo,
+) -> Result<ProjectRoute, PortError> {
+    if project.folder.space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
+    Ok(ProjectRoute {
+        reference: project.folder,
+        scope: scope.scope().clone(),
+        project_prefix_digest: corpus::project_prefix_digest(&project.path)?,
+        leaf_prefix_digest: corpus::project_leaf_prefix_digest(&project.path),
+        space_metadata_probed: false,
+    })
 }
 
 pub(super) async fn has_journaled_direct_note_for_space(
@@ -39,9 +57,9 @@ pub(super) async fn has_journaled_direct_note_for_space(
     note: &NoteId,
 ) -> Result<bool, PortError> {
     Ok(call
-        .lookup_journal::<NoteRoute>("note_route")
+        .lookup_journal::<DirectNoteRoute>("note_route")
         .await?
-        .is_some_and(|route| route.scope.space_id == *space && route.note == *note))
+        .is_some_and(|saved| saved.route.scope.space_id == *space && saved.route.note == *note))
 }
 
 pub(super) async fn handle(
@@ -86,15 +104,22 @@ async fn observe_note_with_class(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     expected: Option<&RevisionId>,
+    record_note_egress: bool,
 ) -> Result<(NoteRoute, SpaceContext, NoteMetadataSnapshot), PortError> {
     let (scope, catalog) = if let Some(pin) = call.auth.pinned_write_space() {
         let scope = session::space(call, pin).await?;
+        scope.auth().authorize_space_write_static(pin)?;
         let catalog = corpus::note_in_space_preflight(call, &scope, note).await?;
         (scope, catalog)
     } else {
         corpus::locate_note_preflight(call, note).await?
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
+    call.record_class_scope(ClassEgressScope {
+        space_id: scope.scope().space_id.clone(),
+        project: catalog.facts.project.clone(),
+        class: catalog.facts.class,
+    })?;
     authorize_note_write(&scope, &catalog.facts)?;
     let current = metadata_snapshot(
         call,
@@ -104,26 +129,37 @@ async fn observe_note_with_class(
         CausalBasis::Await(Default::default()),
     )
     .await?;
+    let scope = if call.is_in_app() {
+        call.confine_post_write_scope(scope).await?
+    } else {
+        scope
+    };
     if current.metadata.lifecycle() != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
     let revision = current.metadata.revision().clone();
     if expected.is_some_and(|expected| expected != &revision) {
+        corpus::note_metadata(call, &scope, &current.metadata).await?;
         return Err(DomainError::RevisionConflict {
             current: revision,
             lineage: None,
         }
         .into());
     }
-    Ok((
-        NoteRoute {
-            scope: scope.scope().clone(),
-            note: note.clone(),
-            revision,
-        },
-        scope,
-        current,
-    ))
+    let route = NoteRoute {
+        scope: scope.scope().clone(),
+        note: note.clone(),
+        revision,
+        class: current.metadata.current_class(),
+        project: current.metadata.current_project().map(|p| p.folder_id),
+    };
+    if call.is_in_app() && !route_allowed_in_scope(&scope, &route) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if record_note_egress {
+        call.record_note_metadata(&current.metadata)?;
+    }
+    Ok((route, scope, current))
 }
 
 pub(in crate::mcp) fn authorize_proposal_note_class(class: DocClass) -> Result<(), PortError> {
@@ -143,6 +179,63 @@ pub(in crate::mcp) fn authorize_note_write(
         return Err(DomainError::AbilityWriteForbidden.into());
     }
     scope.auth().authorize_direct_write(facts, facts)?;
+    Ok(())
+}
+
+pub(in crate::mcp) struct PreviewEndpoint<'a> {
+    pub note: &'a NoteId,
+    pub project: &'a Option<FolderId>,
+    pub source_revision: Option<&'a RevisionId>,
+}
+
+/// All ready steps in a Space must describe a placement that existed
+/// together. Larger proposals fence successive batches with the Space cut.
+pub(in crate::mcp) async fn verify_preview_endpoints(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    endpoints: &[PreviewEndpoint<'_>],
+) -> Result<(), PortError> {
+    const PAGE: usize = 512;
+    let history = scope.scope();
+    for chunk in endpoints.chunks(PAGE) {
+        let requests = chunk
+            .iter()
+            .map(|endpoint| GetNote {
+                note: endpoint.note.clone(),
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            })
+            .collect();
+        let snapshots = call
+            .registry
+            .engine
+            .get_note_metadata_batch(call.refresh_space(scope)?, requests)
+            .await?;
+        if snapshots.len() != chunk.len() {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        for (endpoint, metadata) in chunk.iter().zip(snapshots) {
+            let metadata = metadata.ok_or(DomainError::ResourceNotFound)?;
+            if metadata.reference().space_id != history.space_id
+                || metadata.reference().note_id != *endpoint.note
+                || metadata.current_project().as_ref().map(|p| &p.folder_id)
+                    != endpoint.project.as_ref()
+                || is_note_metadata_hidden(&metadata, false)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if endpoint
+                .source_revision
+                .is_some_and(|expected| expected != metadata.revision())
+            {
+                return Err(DomainError::RevisionConflict {
+                    current: metadata.revision().clone(),
+                    lineage: None,
+                }
+                .into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -230,6 +323,7 @@ async fn verify_note_replay_write_inner(
     }
     if matches!(call.target, EgressTarget::InAppProvider { .. }) {
         corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
+        call.record_note_metadata(&observed.metadata)?;
     }
     if proposal_only {
         authorize_proposal_note_class(observed.metadata.class())?;
@@ -254,49 +348,66 @@ pub(super) struct FreshEditPrecheck {
     pub(super) schema_revision: Option<RevisionId>,
 }
 
-enum FreshRouteData {
-    Rename(Box<(SpaceContext, NoteMetadataSnapshot)>),
-    Edit(Box<FreshEditPrecheck>),
+struct RoutedDirectNote {
+    saved: DirectNoteRoute,
+    trashed_replay: bool,
+    fresh_data: Option<Box<FreshEditPrecheck>>,
+}
+
+pub(super) struct RoutedEdit {
+    pub(super) route: NoteRoute,
+    pub(super) digest: ContentDigest,
+    pub(super) trashed_replay: bool,
+    pub(super) fresh_data: Option<Box<FreshEditPrecheck>>,
 }
 
 pub(super) async fn route_for_edit(
     call: &ToolCallContext<'_>,
     input: &edit::EditInput,
-) -> Result<(NoteRoute, bool, Option<Box<FreshEditPrecheck>>), PortError> {
-    let (route, trashed_replay, fresh) = route_inner(
+) -> Result<RoutedEdit, PortError> {
+    let RoutedDirectNote {
+        saved,
+        trashed_replay,
+        fresh_data,
+    } = route_inner(
         call,
         &input.note,
         input.version_token.as_ref(),
         RoutePrecheck::Edit { input },
     )
     .await?;
-    let fresh_edit = match fresh {
-        Some(FreshRouteData::Edit(data)) => Some(data),
-        _ => None,
+    let DirectProof::Edit(digest) = saved.proof else {
+        return Err(invalid(ValidationReason::SourceMismatch));
     };
-    Ok((route, trashed_replay, fresh_edit))
+    Ok(RoutedEdit {
+        route: saved.route,
+        digest,
+        trashed_replay,
+        fresh_data,
+    })
 }
 
 async fn route_for_rename(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     title: &str,
-) -> Result<(NoteRoute, Option<(SpaceContext, NoteMetadataSnapshot)>), PortError> {
-    let (route, _, fresh) = route_inner(call, note, None, RoutePrecheck::Rename { title }).await?;
-    let fresh_meta = match fresh {
-        Some(FreshRouteData::Rename(pair)) => Some(*pair),
-        _ => None,
+) -> Result<(NoteRoute, bool), PortError> {
+    let routed = route_inner(call, note, None, RoutePrecheck::Rename { title }).await?;
+    let DirectProof::Rename { folder_page } = routed.saved.proof else {
+        return Err(invalid(ValidationReason::SourceMismatch));
     };
-    Ok((route, fresh_meta))
+    Ok((routed.saved.route, folder_page))
 }
 
 async fn route_for_delete(
     call: &ToolCallContext<'_>,
     note: &NoteId,
 ) -> Result<NoteRoute, PortError> {
-    route_inner(call, note, None, RoutePrecheck::None)
-        .await
-        .map(|(route, _, _)| route)
+    let routed = route_inner(call, note, None, RoutePrecheck::None).await?;
+    if !matches!(routed.saved.proof, DirectProof::None) {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    Ok(routed.saved.route)
 }
 
 async fn route_inner(
@@ -304,15 +415,22 @@ async fn route_inner(
     note: &NoteId,
     expected: Option<&RevisionId>,
     precheck: RoutePrecheck<'_>,
-) -> Result<(NoteRoute, bool, Option<FreshRouteData>), PortError> {
-    let mut fresh_data: Option<FreshRouteData> = None;
+) -> Result<RoutedDirectNote, PortError> {
+    let mut fresh_data: Option<Box<FreshEditPrecheck>> = None;
     let fresh_slot = &mut fresh_data;
-    let (route, replayed): (NoteRoute, bool) = call
+    let (saved, replayed): (DirectNoteRoute, bool) = call
         .journal_plan("note_route", || async move {
-            let (route, scope, current) = observe_note_with_class(call, note, expected).await?;
-            match precheck {
-                RoutePrecheck::None => {}
+            let record_note_egress = !matches!(precheck, RoutePrecheck::None);
+            let (route, scope, current) =
+                observe_note_with_class(call, note, expected, record_note_egress).await?;
+            let proof = match precheck {
+                RoutePrecheck::None => DirectProof::None,
                 RoutePrecheck::Move { destination } => {
+                    if current.fixed_memory {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    let slug_digest =
+                        notarium_syntax::content_digest(&note_slug(current.provenance.as_ref())?);
                     let class = current.metadata.class();
                     let base = scope
                         .auth()
@@ -331,10 +449,45 @@ async fn route_inner(
                     } else {
                         destination.to_owned()
                     };
-                    corpus::authorize_nearest_folder_write(
-                        call, &scope, &scope, base, &suffix, class,
+                    let (anchor, tail, anchor_drifted) = corpus::authorize_nearest_folder_write(
+                        call,
+                        &scope,
+                        &scope,
+                        base.clone(),
+                        &suffix,
+                        class,
                     )
                     .await?;
+                    let dest_project = note_destination_project(&scope, &anchor, &tail, class)?;
+                    let space_metadata_probed = anchor_drifted
+                        || (base.is_none()
+                            && (dest_project != route.project.as_ref()
+                                || dest_project.is_none()
+                                || notarium_core::classes::project_path_requires_space_wide(
+                                    &route.scope.space_id,
+                                    dest_project,
+                                    &anchor.ancestor_folders,
+                                    scope.auth(),
+                                )));
+                    if space_metadata_probed {
+                        corpus::witness_space_metadata(call, &scope)?;
+                    }
+                    if call.is_in_app() {
+                        call.record_class_scope(ClassEgressScope {
+                            space_id: route.scope.space_id.clone(),
+                            project: dest_project.cloned(),
+                            class,
+                        })?;
+                    }
+                    let stripped_segments = segment_count(destination)?
+                        .checked_sub(segment_count(&suffix)?)
+                        .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
+                    DirectProof::Move {
+                        slug_digest,
+                        base,
+                        stripped_segments,
+                        space_metadata_probed,
+                    }
                 }
                 RoutePrecheck::Rename { title } => {
                     let metadata = current
@@ -351,7 +504,9 @@ async fn route_inner(
                     {
                         return Err(invalid(ValidationReason::InvalidPathComponent));
                     }
-                    *fresh_slot = Some(FreshRouteData::Rename(Box::new((scope, current))));
+                    DirectProof::Rename {
+                        folder_page: metadata.folder_page,
+                    }
                 }
                 RoutePrecheck::Edit { input } => {
                     let read_scope = call.refresh_space(&scope)?;
@@ -363,105 +518,158 @@ async fn route_inner(
                         CausalBasis::Await(Default::default()),
                     )
                     .await?;
+                    let schema = if input.edits_view() {
+                        Some(
+                            call.registry
+                                .engine
+                                .space_schema_snapshot(call.refresh_space(&read_scope)?, None)
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    let read_scope = if call.is_in_app() {
+                        call.confine_post_write_scope(read_scope).await?
+                    } else {
+                        call.refresh_space(&read_scope)?
+                    };
                     let source =
                         corpus::note_document(call, &read_scope, &observed.document).await?;
-                    let (plan, schema_revision) = if input.edits_view() {
-                        let schema = call
-                            .registry
-                            .engine
-                            .space_schema_snapshot(call.refresh_space(&read_scope)?, None)
-                            .await?;
-                        let plan = input.plan(
-                            &source,
-                            observed.document.class(),
-                            &route,
-                            &schema.fields,
-                        )?;
-                        (plan, schema.revision)
-                    } else {
-                        let plan = input.plan(
-                            &source,
-                            observed.document.class(),
-                            &route,
-                            &std::collections::BTreeMap::new(),
-                        )?;
-                        (plan, None)
+                    let empty_fields = std::collections::BTreeMap::new();
+                    let (fields, schema_revision) = match &schema {
+                        Some(schema) => (&schema.fields, schema.revision.clone()),
+                        None => (&empty_fields, None),
                     };
-                    *fresh_slot = Some(FreshRouteData::Edit(Box::new(FreshEditPrecheck {
+                    let plan = input.plan(&source, observed.document.class(), &route, fields)?;
+                    let digest = notarium_syntax::patch::plan_digest(&plan);
+                    *fresh_slot = Some(Box::new(FreshEditPrecheck {
                         scope: read_scope,
                         observed,
                         source,
                         plan,
                         schema_revision,
-                    })));
+                    }));
+                    DirectProof::Edit(digest)
                 }
-            }
-            Ok(route)
+            };
+            Ok(DirectNoteRoute { route, proof })
         })
         .await?;
     if replayed {
         fresh_data = None;
     }
-    if &route.note != note || expected.is_some_and(|revision| revision != &route.revision) {
+    if &saved.route.note != note
+        || expected.is_some_and(|revision| revision != &saved.route.revision)
+    {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
+    if matches!(
+        saved.proof,
+        DirectProof::Move {
+            base: None,
+            stripped_segments,
+            ..
+        } if stripped_segments > 0
+    ) {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     let mut trashed_replay = false;
-    if matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        if call
-            .auth
-            .pinned_write_space()
-            .is_some_and(|pin| pin != &route.scope.space_id)
-        {
-            return Err(DomainError::SpaceReadOnly.into());
+    if call.is_in_app() {
+        call.invalidate_provider_selection(&saved.route.scope.space_id);
+    }
+    let scope = call.confined_space(saved.route.scope.clone()).await?;
+    call.authorize_space_write(&scope)?;
+    if call.is_in_app() && !route_allowed_in_scope(&scope, &saved.route) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if replayed
+        && let DirectProof::Move { base, .. } = &saved.proof
+        && let Some(addressed) = base.as_ref().or(saved.route.project.as_ref())
+        && !scope
+            .auth()
+            .can_access_project(&saved.route.scope.space_id, addressed)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let space_metadata_probed = matches!(
+        saved.proof,
+        DirectProof::Move {
+            space_metadata_probed: true,
+            ..
         }
-        let scope = call.space(route.scope.clone())?;
-        match corpus::note_in_space(call, &scope, &route.note).await {
+    );
+    if space_metadata_probed
+        && !scope
+            .auth()
+            .can_access_space_wide(&saved.route.scope.space_id)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let in_app = call.is_in_app();
+    if in_app || replayed {
+        match corpus::note_in_space(call, &scope, &saved.route.note).await {
             Ok(catalog) => {
-                corpus::admit_note_write(call, &scope, &catalog).await?;
+                if in_app {
+                    if !replayed
+                        && matches!(saved.proof, DirectProof::Edit(_))
+                        && catalog.facts.project != saved.route.project
+                    {
+                        fresh_data = None;
+                    }
+                    corpus::admit_note_write(call, &scope, &catalog).await?;
+                    call.record_class_scope(ClassEgressScope {
+                        space_id: scope.scope().space_id.clone(),
+                        project: catalog.facts.project.clone(),
+                        class: catalog.facts.class,
+                    })?;
+                    if matches!(saved.proof, DirectProof::None) {
+                        call.record_folder_scope(FolderEgressScope {
+                            space_id: scope.scope().space_id.clone(),
+                            project: catalog.facts.project.clone(),
+                        })?;
+                    }
+                }
                 authorize_note_write(&scope, &catalog.facts)?;
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
                 let observed = metadata_snapshot(
                     call,
                     &scope,
-                    &route.note,
+                    &saved.route.note,
                     None,
                     CausalBasis::Await(Default::default()),
                 )
                 .await?;
-                if observed.metadata.lifecycle() != Lifecycle::Trashed {
-                    return Err(DomainError::ResourceNotFound.into());
+                trashed_replay = observed.metadata.lifecycle() == Lifecycle::Trashed;
+                if in_app {
+                    if !trashed_replay {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    corpus::admit_note_metadata_write(call, &scope, &observed.metadata).await?;
+                    call.record_note_metadata(&observed.metadata)?;
+                    if matches!(saved.proof, DirectProof::None) {
+                        call.record_folder_scope(FolderEgressScope {
+                            space_id: scope.scope().space_id.clone(),
+                            project: observed
+                                .metadata
+                                .current_project()
+                                .map(|folder| folder.folder_id),
+                        })?;
+                    }
                 }
-                corpus::admit_note_metadata_write(call, &scope, &observed.metadata).await?;
                 authorize_metadata_note_write(&scope, &observed.metadata)?;
-                trashed_replay = true;
-            }
-            Err(error) => return Err(error),
-        }
-    } else if replayed {
-        let scope = call.space(route.scope.clone())?;
-        match corpus::note_in_space(call, &scope, &route.note).await {
-            Ok(catalog) => {
-                authorize_note_write(&scope, &catalog.facts)?;
-            }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                let observed = metadata_snapshot(
-                    call,
-                    &scope,
-                    &route.note,
-                    None,
-                    CausalBasis::Await(Default::default()),
-                )
-                .await?;
-                authorize_metadata_note_write(&scope, &observed.metadata)?;
-                if observed.metadata.lifecycle() == Lifecycle::Trashed {
-                    trashed_replay = true;
-                }
             }
             Err(error) => return Err(error),
         }
     }
-    Ok((route, trashed_replay, fresh_data))
+    if space_metadata_probed {
+        corpus::witness_space_metadata(call, &scope)?;
+    }
+    Ok(RoutedDirectNote {
+        saved,
+        trashed_replay,
+        fresh_data,
+    })
 }
 
 async fn snapshot(
@@ -540,12 +748,12 @@ async fn route_metadata_snapshot(
     call: &ToolCallContext<'_>,
     route: &NoteRoute,
 ) -> Result<(SpaceContext, NoteMetadataSnapshot), PortError> {
-    let scope = call.space(route.scope.clone())?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     let observed = metadata_snapshot(
         call,
         &scope,
         &route.note,
-        Some(route.revision.clone()),
+        None,
         CausalBasis::Await(Default::default()),
     )
     .await?;
@@ -556,7 +764,7 @@ async fn route_snapshot(
     call: &ToolCallContext<'_>,
     route: &NoteRoute,
 ) -> Result<(SpaceContext, NoteSnapshot), PortError> {
-    let scope = call.space(route.scope.clone())?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     let observed = snapshot(
         call,
         &scope,
@@ -577,21 +785,7 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let route = route_for_delete(call, &input.note).await?;
-    let scope = call.space(route.scope.clone())?;
-    let parent_id = if matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        metadata_snapshot(
-            call,
-            &scope,
-            &route.note,
-            None,
-            CausalBasis::Await(Default::default()),
-        )
-        .await
-        .ok()
-        .and_then(|observed| observed.parent)
-    } else {
-        None
-    };
+    let scope = call.confined_space(route.scope.clone()).await?;
     let command = Mutation {
         identity: call.command_identity(&route.scope, "trash_note", 0),
         preconditions: preconditions(&route),
@@ -600,24 +794,11 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             disposition: DeleteDisposition::Trash,
         },
     };
-    let committed = call
-        .registry
-        .engine
-        .delete_note(call.corpus_writer(scope.clone()).await?, command)
-        .await?;
-    call.mark_committed();
-    if let Some(parent_id) = parent_id {
-        let parent_ref = FolderRef {
-            space_id: scope.scope().space_id.clone(),
-            folder_id: parent_id,
-        };
-        if let Err(error) = corpus::record_folder_origin(call, &scope, &parent_ref).await
-            && !corpus::hidden(&error)
-        {
-            return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
-        }
-    }
-    receipt_result(call, scope, &route.note, committed, "trashed").await
+    let writer = call.corpus_writer(scope).await?;
+    let post_scope = call.post_write_scope(&writer)?;
+    let committed = call.registry.engine.delete_note(writer, command).await?;
+    call.mark_write_outcome(committed.replayed);
+    receipt_result(call, post_scope, &route, committed, "trashed").await
 }
 
 /// Validate each component before resolving a folder or creating a missing suffix.
@@ -681,6 +862,39 @@ async fn folder_base(
     Ok(snapshot)
 }
 
+/// A Space-level memory note at the root and the Space ability tree have
+/// no project, even when the root folder itself belongs to one.
+fn note_destination_project<'a>(
+    scope: &SpaceContext,
+    anchor: &'a FolderSnapshot,
+    tail: &str,
+    class: DocClass,
+) -> Result<Option<&'a FolderId>, PortError> {
+    use notarium_syntax::ability::FolderName;
+    let space_abilities = if anchor.is_root && !tail.is_empty() {
+        let first = tail.split_once('/').map_or(tail, |(first, _)| first);
+        match FolderName::classify(&notarium_syntax::unicode::lookup_key(first)) {
+            FolderName::Notarium | FolderName::ProjectAbilities => {
+                return Err(invalid(ValidationReason::InvalidPathComponent));
+            }
+            FolderName::Abilities => true,
+            FolderName::Ordinary => false,
+        }
+    } else {
+        false
+    };
+    if space_abilities || class.is_space_service(anchor.is_root && tail.is_empty(), false) {
+        if !scope
+            .auth()
+            .can_access_space_wide(&anchor.reference.space_id)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        return Ok(None);
+    }
+    Ok(anchor.project.as_ref())
+}
+
 async fn admit_destination_anchor(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -691,132 +905,20 @@ async fn admit_destination_anchor(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(());
     }
-    let (anchor, _) = corpus::resolve_nearest_live_folder(call, scope, base.clone(), path).await?;
-    corpus::admit_folder_write(
-        call,
-        scope,
-        &anchor.reference,
-        &anchor.ancestor_folders,
+    let (anchor, tail) =
+        corpus::resolve_nearest_live_folder(call, scope, base.clone(), path).await?;
+    let project = note_destination_project(scope, &anchor, &tail, class)?;
+    corpus::admit_folder_write(call, scope, &anchor.reference, project, class).await?;
+    call.record_folder_scope(FolderEgressScope {
+        space_id: scope.scope().space_id.clone(),
+        project: project.cloned(),
+    })?;
+    call.record_class_scope(ClassEgressScope {
+        space_id: scope.scope().space_id.clone(),
+        project: project.cloned(),
         class,
-    )
-    .await
-}
-
-fn normalized_prefix_digest(segments: &[&str]) -> notarium_core::ids::ContentDigest {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"notarium.mcp.project-prefix.v1\0");
-    hasher.update(&(segments.len() as u64).to_le_bytes());
-    for seg in segments {
-        let key = notarium_syntax::unicode::lookup_key(seg);
-        hasher.update(&(key.len() as u64).to_le_bytes());
-        hasher.update(key.as_bytes());
-    }
-    notarium_core::ids::ContentDigest::from_bytes(*hasher.finalize().as_bytes())
-}
-
-pub(super) fn project_prefix_digest(
-    path: &str,
-) -> Result<Option<(u16, notarium_core::ids::ContentDigest)>, PortError> {
-    let segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
-    if segments.is_empty() {
-        return Ok(None);
-    }
-    let count = u16::try_from(segments.len())
-        .map_err(|_| invalid(ValidationReason::InvalidPathComponent))?;
-    Ok(Some((count, normalized_prefix_digest(&segments))))
-}
-
-pub(super) fn strip_optional_project_prefix(
-    raw_path: &str,
-    live_path: &str,
-    saved_digest: Option<(u16, notarium_core::ids::ContentDigest)>,
-) -> Result<String, PortError> {
-    let stripped = if let Some((count, expected)) = saved_digest {
-        let segments: Vec<&str> = raw_path.split('/').filter(|seg| !seg.is_empty()).collect();
-        let count_usize = usize::from(count);
-        if count_usize > 0
-            && segments.len() >= count_usize
-            && normalized_prefix_digest(&segments[..count_usize]) == expected
-        {
-            count
-        } else {
-            0
-        }
-    } else if !live_path.is_empty() && corpus::strip_folder_prefix(raw_path, live_path).is_some() {
-        segment_count(live_path)?
-    } else {
-        0
-    };
-    strip_leading_segments(raw_path, stripped)
-}
-
-/// Resolve a project-relative create path suffix, preferring live subfolders
-/// nested under the project (such as `p/p` or `p/p/sub`) before stripping an
-/// optional pasted project prefix, matching `list_notes` and folder tools.
-pub(super) async fn resolve_create_path_suffix(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    project_id: &FolderId,
-    live_path: &str,
-    saved_digest: Option<(u16, notarium_core::ids::ContentDigest)>,
-    raw_path: &str,
-) -> Result<String, PortError> {
-    let stripped = strip_optional_project_prefix(raw_path, live_path, saved_digest)?;
-    if stripped == raw_path || live_path.is_empty() {
-        return Ok(stripped);
-    }
-    let raw_count = segment_count(raw_path)?;
-    let stripped_count = segment_count(&stripped)?;
-    let prefix_count = raw_count.saturating_sub(stripped_count);
-    if prefix_count == 0 {
-        return Ok(stripped);
-    }
-    // Fast 1-RPC precheck: live folder existence is prefix-closed under
-    // `project_id`, so `raw_matched >= prefix_count` cannot hold unless the
-    // matched prefix itself exists live under `project_id`.
-    let matched_prefix = raw_path
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .take(usize::from(prefix_count))
-        .collect::<Vec<_>>()
-        .join("/");
-    let expected_prefix = corpus::join_folder_path(live_path, &matched_prefix);
-    let prefix_live = call
-        .registry
-        .engine
-        .resolve_folder_path(
-            call.refresh_space(scope)?,
-            Some(project_id.clone()),
-            matched_prefix,
-        )
-        .await?
-        .is_some_and(|folder| corpus::same_folder_path(&folder.path, &expected_prefix));
-    if !prefix_live {
-        return Ok(stripped);
-    }
-    if stripped.is_empty() {
-        return Ok(raw_path.to_owned());
-    }
-    let (_, raw_tail) =
-        corpus::resolve_nearest_live_folder(call, scope, Some(project_id.clone()), raw_path)
-            .await?;
-    let raw_missing = segment_count(&raw_tail)?;
-    if raw_missing == 0 {
-        return Ok(raw_path.to_owned());
-    }
-    let raw_matched = raw_count.saturating_sub(raw_missing);
-    if raw_matched < prefix_count {
-        return Ok(stripped);
-    }
-    let (_, stripped_tail) =
-        corpus::resolve_nearest_live_folder(call, scope, Some(project_id.clone()), &stripped)
-            .await?;
-    let stripped_missing = segment_count(&stripped_tail)?;
-    if raw_missing <= stripped_missing {
-        Ok(raw_path.to_owned())
-    } else {
-        Ok(stripped)
-    }
+    })?;
+    Ok(())
 }
 
 pub(super) fn segment_count(path: &str) -> Result<u16, PortError> {
@@ -857,8 +959,7 @@ pub(super) async fn admit_destination_anchor_for_replay(
                 space_id: scope.scope().space_id.clone(),
                 folder_id: base_id.clone(),
             };
-            let trashed_account =
-                notarium_core::ports::AccountContext::new(scope.auth().clone(), call.budget());
+            let trashed_account = corpus::metadata_account(call, scope);
             let trashed = call
                 .registry
                 .catalog
@@ -867,22 +968,30 @@ pub(super) async fn admit_destination_anchor_for_replay(
             if trashed.reference != base_ref {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            corpus::admit_folder_write(call, scope, &base_ref, &trashed.ancestors, class).await
+            corpus::admit_folder_write(call, scope, &base_ref, trashed.project.as_ref(), class)
+                .await?;
+            call.record_folder_scope(FolderEgressScope {
+                space_id: scope.scope().space_id.clone(),
+                project: trashed.project.clone(),
+            })?;
+            call.record_class_scope(ClassEgressScope {
+                space_id: scope.scope().space_id.clone(),
+                project: trashed.project,
+                class,
+            })?;
+            Ok(())
         }
         Err(error) => Err(error),
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct MovePrefixPlan {
-    stripped_segments: u16,
-}
-
 async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<Value, PortError> {
-    const LABEL: &str = "notarium.mcp.move-note.v1";
     let folder = clean_path(&input.to_folder)?;
-    let (route, trashed_replay, _) = route_inner(
+    let RoutedDirectNote {
+        saved,
+        trashed_replay,
+        ..
+    } = route_inner(
         call,
         &input.target.note,
         None,
@@ -891,52 +1000,80 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         },
     )
     .await?;
+    let DirectNoteRoute {
+        route,
+        proof:
+            DirectProof::Move {
+                slug_digest,
+                base,
+                stripped_segments,
+                ..
+            },
+    } = saved
+    else {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    };
     let (scope, before) = route_metadata_snapshot(call, &route).await?;
-    let slug = note_slug(before.provenance.as_ref())?;
     let class = before.metadata.class();
     let identity = call.command_identity(&route.scope, "move_note", 0);
-    let base = scope
+    let suffix = strip_leading_segments(&folder, stripped_segments)?;
+    let current_base = scope
         .auth()
         .spaces()
         .get(&route.scope.space_id)
-        .and_then(|grant| grant.project_root.clone());
-    let mut prefix_replayed = false;
-    let suffix = if let Some(root_id) = &base {
-        let (plan, replayed): (MovePrefixPlan, bool) = call
-            .journal_plan_with_key("move_prefix", &identity.key, identity.hash, || async {
-                let root = folder_base(call, &scope, root_id).await?;
-                if corpus::strip_folder_prefix(&folder, &root.path).is_none() {
-                    return Err(if matches!(call.target, EgressTarget::ExternalMcp) {
-                        DomainError::SpaceReadOnly.into()
-                    } else {
-                        DomainError::ResourceNotFound.into()
-                    });
-                }
-                Ok(MovePrefixPlan {
-                    stripped_segments: segment_count(&root.path)?,
-                })
-            })
-            .await?;
-        prefix_replayed = replayed;
-        strip_leading_segments(&folder, plan.stripped_segments)?
-    } else {
-        folder
-    };
-    admit_destination_anchor_for_replay(
-        call,
-        &scope,
-        &base,
-        &suffix,
-        class,
-        prefix_replayed || trashed_replay,
-    )
-    .await?;
+        .and_then(|grant| grant.project_root.as_ref());
+    let changed_base = current_base != base.as_ref();
+    // A changed grant may replay an admitted write to the current note. It
+    // must never execute a fresh move relative to a different project.
+    if !changed_base {
+        admit_destination_anchor_for_replay(
+            call,
+            &scope,
+            &base,
+            &suffix,
+            class,
+            base.is_some() || trashed_replay,
+        )
+        .await?;
+    }
     let destination = if suffix.is_empty() {
-        notarium_core::ports::NoteDestination::Existing(base)
+        notarium_core::ports::NoteDestination::Existing(base.clone())
     } else {
-        notarium_core::ports::NoteDestination::EnsureSuffix { base, suffix }
+        notarium_core::ports::NoteDestination::EnsureSuffix {
+            base: base.clone(),
+            suffix: suffix.clone(),
+        }
     };
-    let writer = call.corpus_writer(scope.clone()).await?;
+    if changed_base || before.metadata.revision() != &route.revision {
+        let writer = call.corpus_writer(scope.clone()).await?;
+        let post_scope = call.post_write_scope(&writer)?;
+        if let Some(committed) = call
+            .registry
+            .engine
+            .replay_note_write(
+                writer,
+                Mutation {
+                    identity: identity.clone(),
+                    preconditions: preconditions(&route),
+                    input: notarium_core::ports::NoteWriteProof::Move {
+                        note: route.note.clone(),
+                        destination: destination.clone(),
+                        slug_digest,
+                    },
+                },
+            )
+            .await?
+        {
+            call.mark_write_outcome(committed.replayed);
+            return receipt_result(call, post_scope, &route, committed, "moved").await;
+        }
+        if changed_base {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
+    let writer = call.corpus_writer(scope).await?;
+    let post_scope = call.post_write_scope(&writer)?;
+    let slug = note_slug(before.provenance.as_ref())?;
     let committed = call
         .registry
         .engine
@@ -953,15 +1090,13 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             },
         )
         .await?;
-    call.mark_committed();
+    call.mark_write_outcome(committed.replayed);
     let committed = Committed {
         value: committed.value.note_revision(),
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    receipt_result(call, scope, &route.note, committed, "moved")
-        .await
-        .map_err(|error| post_commit_error(LABEL, error))
+    receipt_result(call, post_scope, &route, committed, "moved").await
 }
 
 fn note_slug(
@@ -1022,28 +1157,22 @@ fn generated_slug(title: &str, note: &NoteId) -> String {
 
 async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Value, PortError> {
     let title = validated_title(&input.title)?;
-    let (route, fresh_meta) = route_for_rename(call, &input.target.note, &title).await?;
-    let (scope, before) = match fresh_meta {
-        Some((scope, before)) => (call.refresh_space(&scope)?, before),
-        None => route_metadata_snapshot(call, &route).await?,
-    };
-    let metadata = before
-        .provenance
-        .as_ref()
-        .ok_or_else(|| invalid(ValidationReason::NotReady))?;
-    let slug = if metadata.folder_page {
+    let (route, folder_page) = route_for_rename(call, &input.target.note, &title).await?;
+    let scope = call.confined_space(route.scope.clone()).await?;
+    // Trashing a cover clears the live binding. Replay the original command
+    // after authorizing the current note, including when it is in the trash.
+    let slug = if folder_page {
         "index".to_owned()
     } else {
         generated_slug(&title, &route.note)
     };
-    if !metadata.folder_page && notarium_syntax::unicode::lookup_key(&slug) == "index" {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
-    }
+    let writer = call.corpus_writer(scope).await?;
+    let post_scope = call.post_write_scope(&writer)?;
     let committed = call
         .registry
         .engine
         .rename_note(
-            call.corpus_writer(scope.clone()).await?,
+            writer,
             Mutation {
                 identity: call.command_identity(&route.scope, "rename_note", 0),
                 preconditions: preconditions(&route),
@@ -1056,50 +1185,103 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
             },
         )
         .await?;
-    call.mark_committed();
-    receipt_result(call, scope, &route.note, committed, "renamed").await
+    call.mark_write_outcome(committed.replayed);
+    receipt_result(call, post_scope, &route, committed, "renamed").await
+}
+
+pub(in crate::mcp) fn finish_commit_receipt_error(
+    label: &'static str,
+    replayed: bool,
+    error: PortError,
+) -> PortError {
+    // A follow-up read can detect a mismatched receipt even on a pure replay.
+    match &error {
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::SourceMismatch =>
+        {
+            post_commit_error(label, error)
+        }
+        PortError::Domain(_) if replayed => error,
+        _ => post_commit_error(label, error),
+    }
 }
 
 async fn receipt_result(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
-    note: &NoteId,
+    route: &NoteRoute,
     committed: Committed<NoteRevision>,
     outcome: &'static str,
 ) -> Result<Value, PortError> {
-    const LABEL: &str = "notarium.mcp.note-receipt.v1";
-    scope
-        .scope()
-        .check(committed.receipt.scope())
-        .map_err(|error| post_commit_error(LABEL, error.into()))?;
-    if &committed.value.note != note {
+    read_note_receipt(call, &scope, route, &committed, outcome)
+        .await
+        .map_err(|error| {
+            finish_commit_receipt_error(
+                "notarium.mcp.note-receipt.v1",
+                !call.has_real_commit(),
+                call.collapse_hidden(error),
+            )
+        })
+}
+
+pub(in crate::mcp) fn check_note_receipt(
+    label: &str,
+    expected_scope: &HistoryScope,
+    expected_note: &NoteId,
+    receipt_scope: &HistoryScope,
+    actual_note: &NoteId,
+) -> Result<(), PortError> {
+    expected_scope
+        .check(receipt_scope)
+        .map_err(|error| post_commit_error(label, error.into()))?;
+    if actual_note != expected_note {
         return Err(post_commit_error(
-            LABEL,
+            label,
             invalid(ValidationReason::SourceMismatch),
         ));
     }
-    if matches!(call.target, EgressTarget::InAppProvider { .. }) {
+    Ok(())
+}
+
+pub(super) async fn read_confined_note_receipt(
+    call: &ToolCallContext<'_>,
+    confined: &SpaceContext,
+    note: &NoteId,
+    committed: &Committed<NoteRevision>,
+    outcome: &'static str,
+) -> Result<Value, PortError> {
+    const LABEL: &str = "notarium.mcp.note-receipt.v1";
+    check_note_receipt(
+        LABEL,
+        confined.scope(),
+        note,
+        committed.receipt.scope(),
+        &committed.value.note,
+    )?;
+    if call.is_in_app() {
         if outcome == "trashed" {
             return Ok(json!({ "outcome": outcome }));
         }
-        let read = async {
+        let read: Result<(), PortError> = async {
             let observed = metadata_snapshot(
                 call,
-                &scope,
+                confined,
                 note,
                 Some(committed.value.revision.clone()),
-                CausalBasis::Exact(ReceiptSet::new([committed.receipt])?),
+                CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
             )
             .await?;
-            corpus::note_metadata(call, &scope, &observed.metadata).await
+            let refreshed = call.confine_post_write_scope(confined.clone()).await?;
+            corpus::note_metadata(call, &refreshed, &observed.metadata).await?;
+            Ok(())
         }
         .await;
-        if let Err(error) = read {
-            if corpus::hidden(&error) {
-                tracing::debug!(code = error.code(), "note receipt metadata unavailable");
+        match read {
+            Ok(()) => {}
+            Err(error) if corpus::hidden(&error) => {
                 return Ok(json!({ "outcome": outcome }));
             }
-            return Err(post_commit_error(LABEL, error));
+            Err(error) => return Err(error),
         }
     }
     Ok(json!({
@@ -1107,4 +1289,78 @@ async fn receipt_result(
         "versionToken": committed.value.revision,
         "outcome": outcome,
     }))
+}
+
+pub(super) fn route_allowed_in_scope(scope: &SpaceContext, route: &NoteRoute) -> bool {
+    let space_id = &scope.scope().space_id;
+    let class_allowed = scope
+        .auth()
+        .spaces()
+        .get(space_id)
+        .is_some_and(|grant| grant.read_classes.contains(&route.class));
+    let project_allowed = match &route.project {
+        Some(project) => scope.auth().can_access_project(space_id, project),
+        None => scope.auth().can_access_space_wide(space_id),
+    };
+    class_allowed && project_allowed
+}
+
+async fn read_note_receipt(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    route: &NoteRoute,
+    committed: &Committed<NoteRevision>,
+    outcome: &'static str,
+) -> Result<Value, PortError> {
+    const LABEL: &str = "notarium.mcp.note-receipt.v1";
+    check_note_receipt(
+        LABEL,
+        scope.scope(),
+        &route.note,
+        committed.receipt.scope(),
+        &committed.value.note,
+    )?;
+    let confined = call.confine_post_write_scope(scope.clone()).await?;
+    if call.is_in_app() && !route_allowed_in_scope(&confined, route) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    read_confined_note_receipt(call, &confined, &route.note, committed, outcome).await
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::ProjectRoute;
+    use notarium_core::{
+        ids::{ContentDigest, FolderId, HistoryIncarnation, SpaceId},
+        model::{FolderRef, HistoryScope},
+    };
+
+    #[test]
+    fn project_route_rejects_journal_record_missing_leaf_prefix_digest() {
+        let route = ProjectRoute {
+            reference: FolderRef {
+                space_id: SpaceId::from_bytes([1; 16]),
+                folder_id: FolderId::from_bytes([2; 16]),
+            },
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([1; 16]),
+                incarnation: HistoryIncarnation::from_bytes([3; 16]),
+            },
+            project_prefix_digest: (2, ContentDigest::from_bytes([4; 32])),
+            leaf_prefix_digest: ContentDigest::from_bytes([5; 32]),
+            space_metadata_probed: false,
+        };
+        let mut encoded = serde_json::to_value(&route).unwrap();
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("leaf_prefix_digest")
+            .unwrap();
+        let err = serde_json::from_value::<ProjectRoute>(encoded)
+            .expect_err("ProjectRoute must require leaf_prefix_digest without a default");
+        assert!(
+            err.to_string().contains("leaf_prefix_digest"),
+            "unexpected serde error: {err}"
+        );
+    }
 }

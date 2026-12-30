@@ -1,4 +1,4 @@
-//! Resolve runtime abilities (`.abilities/*.md` notes and system built-ins)
+//! Resolve runtime abilities (scoped Markdown notes and system built-ins)
 //! while preserving canonical provenance and egress fences through dispatch.
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,7 +6,7 @@ use notarium_control::service::provider::MAX_COMPLETION_WIRE_BYTES;
 use notarium_core::{
     DomainError,
     auth::{PrincipalKind, SpaceLifecycle},
-    classes::{AbilityKind, ClassEgressFence, DocClass, ProviderAudience, ProviderMessage},
+    classes::{AbilityKind, ClassEgressFence, ProviderAudience, ProviderMessage},
     error::{PortError, ValidationReason},
     ids::{EpisodeId, SpaceId},
     model::{FolderRef, Lifecycle},
@@ -40,6 +40,7 @@ pub async fn interactive(
     {
         return Err(DomainError::AccessDenied.into());
     }
+    let confined_primary = confine_interactive_primary(primary, selection)?;
     let reader = Reader::new(registry, primary, selection)?;
     let current = registry
         .control
@@ -62,9 +63,9 @@ pub async fn interactive(
     };
     let mutes = registry
         .control
-        .list_ability_mutes(reader.account())
+        .ability_mute_filter(reader.account())
         .await?;
-    if mutes.contains(&reference.identity) {
+    if mutes.is_muted(&reference) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let role = registry
@@ -85,8 +86,16 @@ pub async fn interactive(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let skills = reader.resolve_role_skills(&role, &mutes).await?;
-    reader.load(role, skills, true).await
+    if let Some(limit) = &selection.project_only
+        && !role.reference.scope.in_project(limit)
+    {
+        return Err(DomainError::AccessDenied.into());
+    }
+    let mut secondary = BTreeMap::new();
+    let skills =
+        Box::pin(reader.resolve_role_skills(&confined_primary, &role, &mutes, &mut secondary))
+            .await?;
+    Box::pin(reader.load(role, skills, true, &mut secondary)).await
 }
 
 /// Validates that a role can be loaded and admitted for `selection` before
@@ -100,16 +109,25 @@ pub(super) async fn preflight_role(
 ) -> Result<(), PortError> {
     validate_summary(role, AbilityKind::Role)?;
     let preflight_primary = primary.with_preflight_taint();
+    let confined_primary = confine_interactive_primary(&preflight_primary, selection)?;
     let reader = Reader::new(registry, &preflight_primary, selection)?;
     let mutes = registry
         .control
-        .list_ability_mutes(reader.account())
+        .ability_mute_filter(reader.account())
         .await?;
-    if mutes.contains(&role.reference.identity) {
+    if mutes.is_muted(&role.reference) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let skills = reader.resolve_role_skills(role, &mutes).await?;
-    let _ = reader.load(role.clone(), skills, true).await?;
+    if let Some(limit) = &selection.project_only
+        && !role.reference.scope.in_project(limit)
+    {
+        return Err(DomainError::AccessDenied.into());
+    }
+    let mut secondary = BTreeMap::new();
+    let skills =
+        Box::pin(reader.resolve_role_skills(&confined_primary, role, &mutes, &mut secondary))
+            .await?;
+    let _ = Box::pin(reader.load(role.clone(), skills, true, &mut secondary)).await?;
     if matches!(selection.policy.audience, ProviderAudience::Shared { .. })
         && preflight_primary.auth().taint().is_tainted()
     {
@@ -145,10 +163,9 @@ pub async fn keeper(
     validate_ref_list(skills)?;
     let mutes = registry
         .control
-        .list_ability_mutes(reader.account())
+        .ability_mute_filter(reader.account())
         .await?;
-    if mutes.contains(&role.identity) || skills.iter().any(|skill| mutes.contains(&skill.identity))
-    {
+    if mutes.is_muted(role) || skills.iter().any(|skill| mutes.is_muted(skill)) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let (role_summary, skill_summaries) = reader.approved_batch(role, skills).await?;
@@ -169,7 +186,10 @@ pub async fn keeper(
     ) {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    reader.load(role_summary, skill_summaries, false).await
+    let mut secondary = BTreeMap::new();
+    reader
+        .load(role_summary, skill_summaries, false, &mut secondary)
+        .await
 }
 
 pub(super) fn validate_summary(
@@ -219,6 +239,37 @@ fn role_scope_matches_interactive(
             (!is_shared || &folder.space_id == primary_space) && project == Some(folder)
         }
     }
+}
+
+pub(super) fn confine_interactive_primary(
+    primary: &SpaceContext,
+    selection: &ProviderSelection,
+) -> Result<SpaceContext, PortError> {
+    let mut confined = primary.clone();
+    let allowed: BTreeSet<notarium_core::classes::DocClass> = selection
+        .policy
+        .allowed_classes
+        .iter()
+        .copied()
+        .filter(|class| *class != notarium_core::classes::DocClass::EncryptedNote)
+        .collect();
+    if allowed.is_empty() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    confined = confined.restrict_read_classes(&allowed)?;
+    if !allowed.contains(&notarium_core::classes::DocClass::Skill)
+        && let Some(inst) = confined.auth().instance_space().cloned()
+        && confined.auth().spaces().contains_key(&inst)
+    {
+        let auth = confined
+            .auth()
+            .restrict_read_classes(&inst, &BTreeSet::new())?;
+        confined = SpaceContext::new(auth, confined.scope().clone(), confined.budget.clone())?;
+    }
+    if let Some(limit) = &selection.project_only {
+        confined = confined.restrict_to_project(limit)?;
+    }
+    Ok(confined)
 }
 
 struct Reader<'a> {
@@ -363,19 +414,132 @@ impl<'a> Reader<'a> {
         Ok((role_summary, skill_summaries))
     }
 
+    async fn resolve_secondary_selection(
+        &self,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
+        space_id: &SpaceId,
+        omit_hidden: bool,
+    ) -> Result<Option<(SpaceContext, ProviderSelection)>, PortError> {
+        if matches!(
+            self.selection.policy.audience,
+            ProviderAudience::Shared { .. }
+        ) {
+            if omit_hidden {
+                return Ok(None);
+            }
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
+        if let Some((history, existing)) = secondary.get(space_id) {
+            let source =
+                SpaceContext::new(self.primary.auth().clone(), history.clone(), self.budget())?;
+            return Ok(Some((source, existing.clone())));
+        }
+        let source = self.source(space_id).await?;
+        let probe_source = if omit_hidden {
+            source.with_preflight_taint()
+        } else {
+            source.clone()
+        };
+        let chosen = self
+            .registry
+            .control
+            .select_provider(
+                probe_source,
+                SelectProvider {
+                    kind: PreferenceModelKind::Completion,
+                    resource: Some(self.selection.provider.clone()),
+                    model: Some(self.selection.model.clone()),
+                    project: None,
+                },
+            )
+            .await?;
+        if chosen.project_only.is_some() {
+            if omit_hidden {
+                return Ok(None);
+            }
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        check_selection(&source, self.selection, &chosen, None)?;
+        secondary.insert(space_id.clone(), (source.scope().clone(), chosen.clone()));
+        Ok(Some((source, chosen)))
+    }
+
     async fn resolve_role_skills(
         &self,
+        confined_primary: &SpaceContext,
         role: &AbilitySummary,
-        mutes: &BTreeSet<AbilityIdentity>,
+        mutes: &notarium_core::ports::AbilityMuteFilter,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
     ) -> Result<Vec<AbilitySummary>, PortError> {
+        let mut confined_primary = confined_primary.clone();
+        let primary_allows_skill = self
+            .selection
+            .policy
+            .allowed_classes
+            .contains(&notarium_core::classes::DocClass::Skill);
+        let role_space = match &role.reference.scope {
+            AbilityScope::Space(space) => Some(space),
+            AbilityScope::Project(project) => Some(&project.space_id),
+            AbilityScope::System | AbilityScope::Instance => None,
+        };
+        if let Some(space_id) = role_space
+            && space_id != &self.primary.scope().space_id
+            && !self.primary.auth().is_instance_space(space_id)
+        {
+            let (_, chosen) = self
+                .resolve_secondary_selection(secondary, space_id, false)
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?;
+            let allowed: BTreeSet<notarium_core::classes::DocClass> = chosen
+                .policy
+                .allowed_classes
+                .iter()
+                .copied()
+                .filter(|class| *class != notarium_core::classes::DocClass::EncryptedNote)
+                .collect();
+            if !allowed.contains(&notarium_core::classes::DocClass::Skill) {
+                return Err(DomainError::AccessDenied.into());
+            }
+            let auth = confined_primary
+                .auth()
+                .restrict_read_classes(space_id, &allowed)?;
+            confined_primary = SpaceContext::new(
+                auth,
+                confined_primary.scope().clone(),
+                confined_primary.budget.clone(),
+            )?;
+        } else if !primary_allows_skill {
+            return Err(DomainError::AccessDenied.into());
+        }
+        let instance_space = primary_allows_skill
+            .then(|| confined_primary.auth().instance_space())
+            .flatten();
+        let allow_system =
+            primary_allows_skill && confined_primary.auth().can_view_any_system_ability();
         super::ability_tools::resolve_attached_skills_with(
             self.registry.catalog.as_ref(),
-            || self.account(),
-            self.primary.auth().instance_space(),
-            self.primary.auth().can_view_any_system_ability(),
+            || AccountContext::new(confined_primary.auth().clone(), self.budget()),
+            instance_space,
+            allow_system,
             |space_id| {
                 let space_id = space_id.clone();
-                async move { self.source(&space_id).await }
+                let confined_primary = confined_primary.clone();
+                async move {
+                    if space_id == confined_primary.scope().space_id {
+                        let mut current = confined_primary;
+                        current.budget = self.budget();
+                        Ok(current)
+                    } else if !confined_primary.auth().spaces().contains_key(&space_id) {
+                        Err(DomainError::ResourceNotFound.into())
+                    } else {
+                        let source = self.source(&space_id).await?;
+                        Ok(SpaceContext::new(
+                            confined_primary.auth().clone(),
+                            source.scope().clone(),
+                            source.budget,
+                        )?)
+                    }
+                }
             },
             role,
             mutes,
@@ -388,13 +552,13 @@ impl<'a> Reader<'a> {
         role: AbilitySummary,
         skills: Vec<AbilitySummary>,
         omit_hidden_skills: bool,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
     ) -> Result<RuntimeAbilities, PortError> {
         let mut result = RuntimeAbilities::default();
         let mut remaining = MAX_COMPLETION_WIRE_BYTES;
-        let mut secondary = BTreeMap::<SpaceId, ProviderSelection>::new();
         for (index, summary) in std::iter::once(role).chain(skills).enumerate() {
             let omit_hidden = omit_hidden_skills && index > 0;
-            let loaded = self.load_one(&summary, &mut secondary, omit_hidden).await;
+            let loaded = self.load_one(&summary, secondary, omit_hidden).await;
             match loaded {
                 Ok(Some(part)) => {
                     // Escaping and framing can only add bytes. Stop before
@@ -415,7 +579,7 @@ impl<'a> Reader<'a> {
     async fn load_one(
         &self,
         summary: &AbilitySummary,
-        secondary: &mut BTreeMap<SpaceId, ProviderSelection>,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
         omit_hidden: bool,
     ) -> Result<Option<ProviderMessage>, PortError> {
         let note_ref = match &summary.reference.identity {
@@ -428,56 +592,25 @@ impl<'a> Reader<'a> {
         };
         let is_instance = self.primary.auth().is_instance_space(&note_ref.space_id);
         let is_primary = note_ref.space_id == self.primary.scope().space_id;
-        let mut source = self.source(&note_ref.space_id).await?;
         match &summary.reference.scope {
             AbilityScope::Project(project) if project.space_id == note_ref.space_id => {}
             AbilityScope::Space(space) if space == &note_ref.space_id => {}
             AbilityScope::Instance if is_instance => {}
             _ => return Err(invalid(ValidationReason::SourceMismatch)),
         }
-        if !is_primary
-            && !is_instance
-            && matches!(
-                self.selection.policy.audience,
-                ProviderAudience::Shared { .. }
+        let (mut source, selection) = if is_primary || is_instance {
+            (
+                self.source(&note_ref.space_id).await?,
+                self.selection.clone(),
             )
-        {
-            if omit_hidden {
-                return Ok(None);
-            }
-            return Err(DomainError::CrossSpaceTainted.into());
-        }
-        let (pending_key, selection) = if is_primary || is_instance {
-            (None, self.selection.clone())
-        } else if let Some(existing) = secondary.get(&note_ref.space_id) {
-            (None, existing.clone())
         } else {
-            let probe_source = if omit_hidden {
-                source.with_preflight_taint()
-            } else {
-                source.clone()
+            let Some(pair) = self
+                .resolve_secondary_selection(secondary, &note_ref.space_id, omit_hidden)
+                .await?
+            else {
+                return Ok(None);
             };
-            let chosen = self
-                .registry
-                .control
-                .select_provider(
-                    probe_source,
-                    SelectProvider {
-                        kind: PreferenceModelKind::Completion,
-                        resource: Some(self.selection.provider.clone()),
-                        model: Some(self.selection.model.clone()),
-                        project: None,
-                    },
-                )
-                .await?;
-            if chosen.project_only.is_some() {
-                if omit_hidden {
-                    return Ok(None);
-                }
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            check_selection(&source, self.selection, &chosen, None)?;
-            (Some(note_ref.space_id.clone()), chosen)
+            pair
         };
         if let Some(limit_project) = &selection.project_only
             && !summary.reference.scope.in_project(limit_project)
@@ -500,9 +633,8 @@ impl<'a> Reader<'a> {
         let metadata = snapshot.document.metadata();
         if snapshot.document.reference() != note_ref
             || snapshot.document.revision() != &summary.reference.revision
-            || snapshot.document.class() != DocClass::Skill
+            || snapshot.current_ability_scope.as_ref() != Some(&summary.reference.scope)
             || snapshot.document.lifecycle() != Lifecycle::Active
-            || metadata.current_class() != DocClass::Skill
             || metadata.current_lifecycle() != Lifecycle::Active
         {
             return Err(DomainError::ResourceNotFound.into());
@@ -516,9 +648,6 @@ impl<'a> Reader<'a> {
         }
         let admitted =
             ClassEgressFence::provider(snapshot.document, source.auth(), &selection.policy)?;
-        if let Some(key) = pending_key {
-            secondary.insert(key, selection);
-        }
         Ok(Some(ProviderMessage::Document(admitted)))
     }
 }

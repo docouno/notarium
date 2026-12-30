@@ -41,6 +41,7 @@ impl RunLimits {
 #[serde(deny_unknown_fields)]
 pub struct ScheduleDefinition {
     pub space: SpaceId,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderRef>,
     pub title: String,
     pub init_prompt: String,
@@ -66,7 +67,6 @@ pub struct CreateSchedule {
     pub id: ScheduleId,
     pub definition: ScheduleDefinition,
     /// The exact current dependencies reviewed by the owner.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_skills: Vec<AbilityRef>,
     pub next_slot: Timestamp,
     pub paused: bool,
@@ -77,12 +77,13 @@ pub struct UpdateSchedule {
     pub schedule: ScheduleId,
     pub expected: ControlRevision,
     pub definition: ScheduleDefinition,
-    /// Omit during ordinary edits to retain the existing approval. An explicit
-    /// empty set approves a role with no dependencies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `None` (`null`) retains the existing approval during ordinary edits.
+    /// `Some(vec![])` explicitly approves a role with no dependencies.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub approved_skills: Option<Vec<AbilityRef>>,
     /// An overdue slot may be retained for catch-up. A replacement due must
     /// match the calendar, be unissued and be at or after the control clock.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub next_slot: Option<Timestamp>,
     pub paused: bool,
 }
@@ -172,7 +173,8 @@ pub struct ScheduleRunReceipt {
     pub lease: LeaseEpoch,
     pub slot: Timestamp,
     pub reserved_next_slot: Option<Timestamp>,
-    /// Absent for historical runs predating schedule-scoped logs.
+    /// Redacted to `None` when the caller is not authorized to observe the
+    /// schedule's Keeper log thread.
     pub keeper_log: Option<ChatThreadId>,
     pub claimed_revision: ControlRevision,
     pub status: ScheduleRunStatus,

@@ -11,14 +11,16 @@ use crate::{
     vector::SearchBudget,
 };
 use notarium_core::{
+    DomainError,
     classes::{ClassEgressFence, ClassifiedDocument, ContentPart, SearchContent, SearchPart},
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::{ChatThreadId, NoteId, SpaceSeq, ThreadEntrySeq},
     model::SnapshotCut,
     ports::{
-        ChatSearchHit, NoteCard, SearchHit, SearchQuery, SearchRecipient, SpaceContext,
+        ChatSearchHit, GetNote, NoteCard, SearchHit, SearchQuery, SearchRecipient, SpaceContext,
         StructuralSnapshot,
     },
+    receipt::CausalBasis,
 };
 use notarium_syntax::chunk::TokenizerBudget;
 use std::{
@@ -28,18 +30,48 @@ use std::{
 };
 
 const MAX_CHAT_PAGES: usize = 8;
+// Bound independent folder paths in each canonical read transaction.
+const HYDRATE_BATCH: usize = 8;
+
+#[derive(Default)]
+pub(super) struct DeliveryLoss {
+    pub notes: bool,
+    pub chats: bool,
+    pub head_advanced: bool,
+}
+
+pub(super) struct OverflowNote {
+    pub note: NoteId,
+    pub cut: SpaceSeq,
+    pub overlay: Option<notarium_core::ids::RevisionId>,
+}
 
 pub(super) struct NoteAdmission<'a> {
+    pub placement: notarium_core::ports::NotePlacementFilter<'a>,
     pub context: &'a SpaceContext,
     pub clock: &'a Clock,
     pub cut: &'a SnapshotCut,
     pub overlay: &'a Overlay,
     pub recipient: Option<&'a dyn SearchRecipient>,
+    pub pinned_project: bool,
+    /// Canonical admission is needed for a recipient or a lagging project-pinned cut.
+    pub preflight: bool,
     /// Recipient decisions made for lexical fallback and graph expansion in this query.
     pub checked: HashMap<NoteId, bool>,
+    pub lost_admission: bool,
 }
 
 impl NoteAdmission<'_> {
+    /// Placement is checked by the live fence even when a separate
+    /// canonical metadata lookup is unnecessary.
+    pub(super) fn scoped(&self) -> bool {
+        self.pinned_project
+            || self.preflight
+            || self.recipient.is_some()
+            || self.placement.folder.is_some()
+            || self.placement.exclude_space_service
+    }
+
     /// Only the admitted weak matches needed to complete the floor contribute
     /// lexical votes and graph seeds. Strict and independent vector votes keep
     /// their original rank.
@@ -88,11 +120,10 @@ impl NoteAdmission<'_> {
         limit: usize,
         remember: bool,
     ) -> Result<Vec<T>, PortError> {
-        let structural = &engine.services.deps.structural;
         let mut unmasked =
             ranked.filter(|item| !self.overlay.get(note(item)).is_some_and(Option::is_none));
         let mut selected = Vec::with_capacity(limit);
-        let batch_size = if self.recipient.is_some() {
+        let batch_size = if self.preflight {
             limit.clamp(32, 200)
         } else {
             limit.clamp(32, 256)
@@ -111,17 +142,22 @@ impl NoteAdmission<'_> {
             let ids: Vec<_> = batch.iter().map(&note).cloned().collect();
             let mut check_ctx = self.context.clone();
             check_ctx.budget = self.clock.remaining()?;
-            let flags = structural.filter_live_visible(&check_ctx, &ids).await?;
-            if flags.len() != ids.len() {
-                return Err(internal("projection_live_batch"));
-            }
+            let flags = engine
+                .live_flags(&check_ctx, self.cut, &ids, self.placement)
+                .await?;
+            // Fallback may have dropped the next weak match on the strength
+            // of an admission that a later placement check now rejects.
+            self.lost_admission |= ids
+                .iter()
+                .zip(&flags)
+                .any(|(id, visible)| !visible && self.checked.get(id) == Some(&true));
             let visible: Vec<_> = batch
                 .into_iter()
                 .zip(flags)
                 .filter_map(|(candidate, visible)| visible.then_some(candidate))
                 .collect();
             let mut metadata = BTreeMap::new();
-            if self.recipient.is_some() {
+            if self.preflight {
                 let projected: Vec<_> = visible
                     .iter()
                     .map(&note)
@@ -143,7 +179,7 @@ impl NoteAdmission<'_> {
                 }
             }
             for candidate in visible {
-                if let Some(recipient) = self.recipient {
+                if self.preflight {
                     let id = note(&candidate);
                     let allowed = if let Some(allowed) = self.checked.get(id) {
                         *allowed
@@ -157,7 +193,10 @@ impl NoteAdmission<'_> {
                             _ => metadata.remove(id),
                         };
                         let allowed = match card {
-                            Some(card) => recipient.admit(card.provenance()).await?,
+                            Some(card) => match self.recipient {
+                                Some(recipient) => recipient.admit(card.provenance()).await?,
+                                None => true,
+                            },
                             None => false,
                         };
                         if remember {
@@ -168,6 +207,8 @@ impl NoteAdmission<'_> {
                     if !allowed {
                         continue;
                     }
+                } else if remember {
+                    self.checked.insert(note(&candidate).clone(), true);
                 }
                 selected.push(candidate);
                 if selected.len() == limit {
@@ -195,7 +236,6 @@ impl NoteAdmission<'_> {
         ids: &[NoteId],
         prefetched: &mut HashMap<NoteId, PrefetchedCandidate>,
     ) -> Result<(), PortError> {
-        let structural = &engine.services.deps.structural;
         let mut to_check = Vec::new();
         for id in ids {
             if prefetched.contains_key(id) {
@@ -212,19 +252,18 @@ impl NoteAdmission<'_> {
         for chunk in to_check.chunks(200) {
             let mut check_ctx = self.context.clone();
             check_ctx.budget = self.clock.remaining()?;
-            let flags = structural.filter_live_visible(&check_ctx, chunk).await?;
-            if flags.len() != chunk.len() {
-                return Err(internal("projection_live_batch"));
-            }
+            let flags = engine
+                .live_flags(&check_ctx, self.cut, chunk, self.placement)
+                .await?;
             let mut projected = Vec::new();
             let mut visible = Vec::new();
             for (id, is_live) in chunk.iter().zip(flags) {
                 if !is_live {
-                    self.checked.insert(id.clone(), false);
+                    self.lost_admission |= self.checked.insert(id.clone(), false) == Some(true);
                     prefetched.insert(id.clone(), PrefetchedCandidate::Denied);
                     continue;
                 }
-                if self.checked.get(id) == Some(&true) {
+                if !self.preflight || self.checked.get(id) == Some(&true) {
                     prefetched.insert(id.clone(), PrefetchedCandidate::CachedAdmitted);
                     continue;
                 }
@@ -291,6 +330,7 @@ pub(super) enum PrefetchedCandidate {
 
 pub(super) struct Hydration<'a> {
     pub admission: NoteAdmission<'a>,
+    pub can_retry: bool,
     pub text: &'a str,
     pub selected: Vec<Candidate>,
     pub embedder: Option<Arc<Embedder>>,
@@ -299,13 +339,46 @@ pub(super) struct Hydration<'a> {
     pub delivery: QueryDelivery<'a>,
 }
 
+pub(super) struct HydratedHit {
+    pub hit: SearchHit,
+    pub excerpt_truncated: bool,
+}
+
 impl SearchEngine {
+    pub(super) async fn live_flags(
+        &self,
+        ctx: &SpaceContext,
+        cut: &SnapshotCut,
+        ids: &[NoteId],
+        placement: notarium_core::ports::NotePlacementFilter<'_>,
+    ) -> Result<Vec<bool>, PortError> {
+        let flags = self
+            .services
+            .deps
+            .structural
+            .filter_live_visible(ctx, ids, placement)
+            .await;
+        match flags {
+            Ok(flags) if flags.len() != ids.len() => Err(internal("projection_live_batch")),
+            Ok(flags) => {
+                self.ensure_cut_not_purged(cut)?;
+                Ok(flags)
+            }
+            Err(PortError::Domain(error)) if super::is_not_ready(&error) => {
+                self.ensure_cut_not_erased(cut)?;
+                Err(error.into())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) async fn hydrate_notes(
         &self,
         task: Hydration<'_>,
-    ) -> Result<(Vec<SearchHit>, bool), PortError> {
+    ) -> Result<(Vec<HydratedHit>, bool, Option<OverflowNote>), PortError> {
         let Hydration {
             admission,
+            can_retry,
             text,
             mut selected,
             embedder,
@@ -313,18 +386,22 @@ impl SearchEngine {
             recall_max_notes,
             delivery,
         } = task;
-        let mut truncated = selected.len() > top_k;
+        // Truncation is decided only after `finish_hits` validates surviving
+        // hits and any `note_overflow` witness against live state.
+        let mut early_overflow = None;
+        let recheck = admission.recipient;
         selected.truncate(top_k);
         let NoteAdmission {
             context,
             clock,
             cut,
             overlay,
+            lost_admission,
             ..
         } = admission;
         let structural = &self.services.deps.structural;
         if selected.is_empty() {
-            return Ok((Vec::new(), truncated));
+            return Ok((Vec::new(), lost_admission, None));
         }
 
         let projected: Vec<_> = selected
@@ -335,15 +412,29 @@ impl SearchEngine {
         let mut ctx = context.clone();
         let hydrate_auth = ctx.auth().clone();
         let mut cards: BTreeMap<NoteId, NoteCard> = BTreeMap::new();
-        if !projected.is_empty() {
+        for projected in projected.chunks(usize::from(notarium_core::ports::PageLimit::MAX)) {
             ctx.budget = clock.remaining()?;
             let hydrated = structural
-                .hydrate(ctx.clone(), cut.clone(), projected.clone())
-                .await?;
+                .hydrate(ctx.clone(), cut.clone(), projected.to_vec())
+                .await;
+            if let Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) = &hydrated
+                && matches!(
+                    diagnostic.reason,
+                    ValidationReason::CursorStale | ValidationReason::NotReady
+                )
+            {
+                // A purge can retire the live lookup before the projector rebinds it.
+                // Only a stale hydration on a still valid cut can retry selection.
+                self.ensure_cut_not_erased(cut)?;
+                if can_retry && diagnostic.reason == ValidationReason::CursorStale {
+                    return Ok((Vec::new(), true, None));
+                }
+            }
+            let hydrated = hydrated?;
             if hydrated.len() != projected.len() {
                 return Err(internal("projection_search_batch"));
             }
-            for (id, card) in projected.into_iter().zip(hydrated) {
+            for (id, card) in projected.iter().cloned().zip(hydrated) {
                 let Some(card) = card else { continue };
                 if card.document.provenance().reference().note_id != id
                     || card.document.provenance().reference().space_id != cut.scope.space_id
@@ -372,6 +463,7 @@ impl SearchEngine {
                 },
             );
         }
+        let mut lost = lost_admission || selected.len() != cards.len();
         let mut ordered = Vec::with_capacity(selected.len());
         for candidate in selected {
             let Some(card) = cards.remove(&candidate.note) else {
@@ -380,7 +472,7 @@ impl SearchEngine {
             ordered.push((candidate, card));
         }
         if ordered.is_empty() {
-            return Ok((Vec::new(), truncated));
+            return Ok((Vec::new(), lost, None));
         }
 
         // Hydrate projected notes in bounded batches (backed by bounded
@@ -388,7 +480,6 @@ impl SearchEngine {
         // compact excerpts before dropping each full document body. When recall
         // pass-1 packing is already saturated, stop before hydrating further
         // batches.
-        const HYDRATE_BATCH: usize = 16;
         const MAX_HYDRATED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
         const MAX_HYDRATED_EXCERPT_BYTES: usize = 16 * 1024 * 1024;
         let mut hits = Vec::new();
@@ -404,8 +495,9 @@ impl SearchEngine {
             (recall.tokens, cap, 0usize)
         });
         let mut ordered = std::collections::VecDeque::from(ordered);
-        'batches: while !ordered.is_empty() {
-            let window_len = HYDRATE_BATCH.min(ordered.len());
+        let mut batch_limit = HYDRATE_BATCH;
+        'batches: while !ordered.is_empty() && hits.len() < top_k {
+            let window_len = batch_limit.min(ordered.len()).min(top_k - hits.len());
             let mut projected_positions = Vec::new();
             let mut projected_ids = Vec::new();
             let mut projected_targets = Vec::new();
@@ -432,7 +524,14 @@ impl SearchEngine {
                         projected_targets,
                         MAX_HYDRATED_BATCH_BYTES,
                     )
-                    .await?;
+                    .await;
+                if matches!(documents, Err(PortError::DeadlineExceeded(_)))
+                    && projected_ids.len() > 1
+                {
+                    batch_limit = 1;
+                    continue;
+                }
+                let documents = documents?;
                 if documents.is_empty() || documents.len() > projected_ids.len() {
                     return Err(internal("canonical_search_batch"));
                 }
@@ -453,6 +552,44 @@ impl SearchEngine {
             for (candidate, _) in ordered.iter().take(batch_len) {
                 if let Some(Some(row)) = overlay.get(&candidate.note) {
                     docs.insert(candidate.note.clone(), Arc::new(row.document.clone()));
+                }
+            }
+            lost |= docs.len() != batch_len;
+            // Preflight already admitted the selected placement, but a move or
+            // edit can attach a second boundary during hydration. Recheck
+            // recipient admission BEFORE excerpt extraction so rejected notes
+            // neither consume `hydrated_bytes` nor trigger byte-budget truncation.
+            if let Some(recipient) = recheck {
+                let mut rejected = Vec::new();
+                for (candidate, card) in ordered.iter_mut().take(batch_len) {
+                    let Some(doc) = docs.get(&candidate.note) else {
+                        continue;
+                    };
+                    if doc.reference().note_id != candidate.note
+                        || doc.reference().space_id != cut.scope.space_id
+                        || doc.revision() != card.document.provenance().revision()
+                        || doc.digest() != card.document.provenance().digest()
+                    {
+                        continue;
+                    }
+                    let meta = doc.metadata();
+                    if !card.document.provenance().covers_revision(&meta) {
+                        let Ok(updated) = ClassEgressFence::search_preflight(meta, &hydrate_auth)
+                        else {
+                            rejected.push(candidate.note.clone());
+                            continue;
+                        };
+                        card.document = updated;
+                    }
+                    if card.document.provenance().has_multiple_placements()
+                        && !recipient.admit(card.document.provenance()).await?
+                    {
+                        rejected.push(candidate.note.clone());
+                    }
+                }
+                for id in rejected {
+                    docs.remove(&id);
+                    lost = true;
                 }
             }
             let batch_items: Vec<_> = ordered.drain(..batch_len).collect();
@@ -484,13 +621,22 @@ impl SearchEngine {
                 clock.remaining()?;
                 return Err(internal("search_hydrate_worker"));
             };
-            let (batch_hits, returned_relevance, next_hydrated_bytes, batch_truncated) = extracted?;
+            let (
+                batch_hits,
+                returned_relevance,
+                next_hydrated_bytes,
+                batch_overflow_note,
+                batch_lost,
+            ) = extracted?;
             relevance = Some(returned_relevance);
             hydrated_bytes = next_hydrated_bytes;
+            lost |= batch_lost;
             let max_note = delivery
                 .recipient
                 .and_then(notarium_core::ports::SearchRecipient::max_note_tokens);
-            for (card, score, chunks) in batch_hits {
+            let mut hit_excerpt_truncated = false;
+            for (card, score, chunks, excerpt_truncated) in batch_hits {
+                hit_excerpt_truncated |= excerpt_truncated;
                 if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
                     && *admitted < recall_max_notes
                 {
@@ -521,14 +667,29 @@ impl SearchEngine {
                         }
                     }
                 }
-                hits.push(SearchHit {
-                    card,
-                    score,
-                    chunks,
+                hits.push(HydratedHit {
+                    hit: SearchHit {
+                        card,
+                        score,
+                        chunks,
+                    },
+                    excerpt_truncated,
                 });
             }
-            if batch_truncated {
-                truncated = true;
+            if let Some(overflow_id) = batch_overflow_note {
+                // Route the dropped whole note through `finish_hits` as a live
+                // overflow witness instead of asserting truncation directly.
+                early_overflow = Some(OverflowNote {
+                    cut: cut.projected_seq,
+                    overlay: overlay
+                        .get(&overflow_id)
+                        .and_then(Option::as_ref)
+                        .map(|row| row.document.revision().clone()),
+                    note: overflow_id,
+                });
+                break 'batches;
+            }
+            if hit_excerpt_truncated {
                 break 'batches;
             }
             if !ordered.is_empty()
@@ -543,12 +704,24 @@ impl SearchEngine {
                         })
                     })
                 {
-                    truncated = true;
+                    // Route the next unhydrated candidate through `finish_hits`
+                    // as a live overflow witness instead of asserting truncation
+                    // without checking whether it is still live and admitted.
+                    if let Some((extra, _)) = ordered.front() {
+                        early_overflow = Some(OverflowNote {
+                            note: extra.note.clone(),
+                            cut: cut.projected_seq,
+                            overlay: overlay
+                                .get(&extra.note)
+                                .and_then(Option::as_ref)
+                                .map(|row| row.document.revision().clone()),
+                        });
+                    }
                     break 'batches;
                 }
             }
         }
-        Ok((hits, truncated))
+        Ok((hits, lost, early_overflow))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -556,19 +729,35 @@ impl SearchEngine {
         &self,
         ctx: &SpaceContext,
         clock: &Clock,
-        hits: Vec<SearchHit>,
+        hits: Vec<HydratedHit>,
         top_k: usize,
         delivery: QueryDelivery<'_>,
+        classes: &std::collections::BTreeSet<notarium_core::classes::DocClass>,
+        note_overflow: Option<OverflowNote>,
         chats: &mut Vec<ChatSearchHit>,
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
-        mut visibility_head: SpaceSeq,
-    ) -> Result<(Vec<SearchHit>, bool), PortError> {
-        if hits.is_empty() && chats.is_empty() && chat_overflow_witness.is_none() {
-            return Ok((Vec::new(), false));
+        placement: notarium_core::ports::NotePlacementFilter<'_>,
+        cut: &SnapshotCut,
+    ) -> Result<(Vec<SearchHit>, bool, DeliveryLoss), PortError> {
+        if hits.is_empty()
+            && note_overflow.is_none()
+            && chats.is_empty()
+            && chat_overflow_witness.is_none()
+        {
+            return Ok((Vec::new(), false, DeliveryLoss::default()));
         }
         let ids: Vec<_> = hits
             .iter()
-            .map(|hit| hit.card.document.provenance().reference().note_id.clone())
+            .map(|item| {
+                item.hit
+                    .card
+                    .document
+                    .provenance()
+                    .reference()
+                    .note_id
+                    .clone()
+            })
+            .chain(note_overflow.as_ref().map(|extra| extra.note.clone()))
             .collect();
         let mut keys: Vec<_> = chats
             .iter()
@@ -581,20 +770,110 @@ impl SearchEngine {
         }
         let mut check_ctx = ctx.clone();
         let canonical = &self.services.deps.canonical;
+        let initial_head = cut.canonical_seq;
+        let mut visibility_head = initial_head;
         let (flags, chat_admission) = loop {
             check_ctx.budget = clock.remaining()?;
-            let flags = if ids.is_empty() {
+            let mut flags = if ids.is_empty() {
                 Vec::new()
             } else {
-                self.services
-                    .deps
-                    .structural
-                    .filter_live_visible(&check_ctx, &ids)
-                    .await?
+                self.live_flags(&check_ctx, cut, &ids, placement).await?
             };
+            if visibility_head != initial_head {
+                // The extra match has no hydrated card. Recheck the revision
+                // selected at the same indexed cut or exact receipt against
+                // classes, egress preflight, and any filtering recipient.
+                if let Some(extra) = &note_overflow
+                    && flags[hits.len()]
+                {
+                    check_ctx.budget = clock.remaining()?;
+                    let staged = check_ctx.with_staged_taint();
+                    let extra_card = if let Some(revision) = &extra.overlay {
+                        let query = GetNote {
+                            note: extra.note.clone(),
+                            revision: Some(revision.clone()),
+                            causal: CausalBasis::Await(Default::default()),
+                        };
+                        let mut rows = canonical
+                            .get_note_metadata_batch(staged, vec![query])
+                            .await?;
+                        if rows.len() != 1 {
+                            return Err(internal("canonical_metadata_batch"));
+                        }
+                        rows.pop().flatten().and_then(|meta| {
+                            ClassEgressFence::search_preflight(meta, ctx.auth()).ok()
+                        })
+                    } else {
+                        canonical
+                            .read_search_candidate_metadata(
+                                &staged,
+                                extra.cut,
+                                vec![extra.note.clone()],
+                            )
+                            .await?
+                            .remove(&extra.note)
+                    };
+                    flags[hits.len()] = match extra_card {
+                        Some(card)
+                            if classes.contains(&card.provenance().class())
+                                && classes.contains(&card.provenance().current_class()) =>
+                        {
+                            match delivery.recipient.filter(|r| r.filters_notes()) {
+                                Some(recipient) => recipient.admit(card.provenance()).await?,
+                                None => true,
+                            }
+                        }
+                        _ => false,
+                    };
+                }
+                // A former head can become historical after its carrier was
+                // read. Recheck exact metadata without tainting rejected hits.
+                let mut fresh = Vec::with_capacity(hits.len());
+                let mut batch_limit = HYDRATE_BATCH;
+                while fresh.len() < hits.len() {
+                    let batch = &hits[fresh.len()..(fresh.len() + batch_limit).min(hits.len())];
+                    check_ctx.budget = clock.remaining()?;
+                    let requests = batch
+                        .iter()
+                        .map(|item| {
+                            let source = item.hit.card.document.provenance();
+                            GetNote {
+                                note: source.reference().note_id.clone(),
+                                revision: Some(source.revision().clone()),
+                                causal: CausalBasis::Await(Default::default()),
+                            }
+                        })
+                        .collect();
+                    match canonical
+                        .get_note_metadata_batch(check_ctx.with_staged_taint(), requests)
+                        .await
+                    {
+                        Err(PortError::DeadlineExceeded(_)) if batch.len() > 1 => batch_limit = 1,
+                        Ok(rows) if rows.len() == batch.len() => fresh.extend(rows),
+                        Ok(_) => return Err(internal("canonical_metadata_batch")),
+                        Err(err) => return Err(err),
+                    }
+                }
+                for ((allowed, item), revision) in flags.iter_mut().zip(&hits).zip(fresh) {
+                    *allowed &= revision.is_some_and(|meta| {
+                        item.hit.card.document.provenance().covers_revision(&meta)
+                            && item
+                                .hit
+                                .chunks
+                                .iter()
+                                .all(|part| part.provenance().covers_revision(&meta))
+                            && ClassEgressFence::search_preflight(meta, ctx.auth()).is_ok()
+                    });
+                }
+            }
             check_ctx.budget = clock.remaining()?;
             let admission = canonical
-                .admit_search_delivery(&self.services.authority, &check_ctx, &keys)
+                .admit_search_delivery(
+                    &self.services.authority,
+                    &check_ctx,
+                    &keys,
+                    placement.folder,
+                )
                 .await?;
             // A port may read each note separately. An unchanged canonical head
             // proves all flags and chat admissions refer to the same live state.
@@ -603,15 +882,41 @@ impl SearchEngine {
             }
             visibility_head = admission.head;
         };
-        if flags.len() != hits.len() {
-            return Err(internal("projection_live_batch"));
-        }
+        // Losing any selected hit or the overflow witness triggers one retry
+        // from the pinned ranking inputs under the caller's original deadline.
+        let notes_lost =
+            flags[..hits.len()].contains(&false) || flags.get(hits.len()) == Some(&false);
+        let lost = DeliveryLoss {
+            notes: notes_lost,
+            chats: keys
+                .iter()
+                .any(|key| !chat_admission.entries.contains_key(key)),
+            head_advanced: visibility_head != initial_head,
+        };
+        let note_overflow_truncated = flags.get(hits.len()) == Some(&true);
+        let mut excerpt_truncated_ids = HashSet::new();
         let mut visible: Vec<_> = hits
             .into_iter()
             .zip(flags)
-            .filter_map(|(hit, ok)| ok.then_some(hit))
+            .filter_map(|(item, ok)| {
+                if !ok {
+                    return None;
+                }
+                if item.excerpt_truncated {
+                    excerpt_truncated_ids.insert(
+                        item.hit
+                            .card
+                            .document
+                            .provenance()
+                            .reference()
+                            .note_id
+                            .clone(),
+                    );
+                }
+                Some(item.hit)
+            })
             .collect();
-        let truncated = delivery
+        let packed_truncated = delivery
             .recall
             .is_some_and(|recall| pack(&mut visible, recall, delivery.recipient, top_k));
         // Commit cross-space taint onto the caller's live auth ONLY for
@@ -620,6 +925,11 @@ impl SearchEngine {
             ClassEgressFence::search_metadata(hit.card.document.provenance().clone(), ctx.auth())
                 .is_ok()
         });
+        let surviving_excerpt_truncated = !excerpt_truncated_ids.is_empty()
+            && visible.iter().any(|hit| {
+                excerpt_truncated_ids.contains(&hit.card.document.provenance().reference().note_id)
+            });
+        let truncated = packed_truncated || note_overflow_truncated || surviving_excerpt_truncated;
         let mut taint_mask = 0u32;
         chats.retain(|chat| {
             if let Some(&entry_mask) = chat_admission
@@ -643,7 +953,7 @@ impl SearchEngine {
             ctx.auth()
                 .mark_chat_read_taint_mask(&chat_admission.space, taint_mask);
         }
-        Ok((visible, truncated || witness_truncated))
+        Ok((visible, truncated || witness_truncated, lost))
     }
 
     #[allow(clippy::type_complexity)]
@@ -660,6 +970,7 @@ impl SearchEngine {
             Vec<ChatSearchHit>,
             bool,
             Option<(ChatThreadId, ThreadEntrySeq)>,
+            bool,
         ),
         PortError,
     > {
@@ -671,6 +982,7 @@ impl SearchEngine {
         let mut context = ctx.clone();
         let mut pages = 0usize;
         let mut page_capped = false;
+        let mut prechecked = false;
         loop {
             let state_page = state.clone();
             let eligible_page = eligible.clone();
@@ -716,17 +1028,18 @@ impl SearchEngine {
             }
             // An isolated page can go directly through the final live fence.
             // Otherwise admit keys without reading content or marking branch taint.
-            if next.is_none() && selected.is_empty() {
+            if pages == 1 && next.is_none() && selected.is_empty() && request.folder.is_none() {
                 selected = keys;
                 scores = page_scores;
                 break;
             }
             context.budget = clock.remaining()?;
+            prechecked = true;
             keys = self
                 .services
                 .deps
                 .carriers
-                .visible_chat_hit_keys(&context, &keys)
+                .visible_chat_hit_keys(&context, &keys, request.folder.as_ref())
                 .await?;
             for key in keys.into_iter().take(limit + 1 - selected.len()) {
                 let score = page_scores
@@ -753,16 +1066,21 @@ impl SearchEngine {
             page_size = 200;
         }
         if selected.is_empty() {
-            return Ok((Vec::new(), page_capped, None));
+            return Ok((Vec::new(), page_capped, None, false));
         }
         context.budget = clock.remaining()?;
-        let (rows, _truncated, overflow_witness) = self
+        let prepared = self
             .services
             .deps
             .carriers
             .prepare_search_chat_hits(&self.services.authority, &context, &selected, request.top_k)
             .await?;
-        let hits = rows
+        let prechecked_lost = prechecked
+            && ((selected.len() > limit && prepared.overflow_witness.is_none())
+                || (!prepared.byte_capped && prepared.hits.len() < selected.len().min(limit)));
+        let chat_lost = prepared.lost || prechecked_lost;
+        let hits = prepared
+            .hits
             .into_iter()
             .filter_map(|chat| {
                 let score = scores.remove(&(chat.thread.clone(), chat.entry))?;
@@ -777,7 +1095,7 @@ impl SearchEngine {
                 })
             })
             .collect();
-        Ok((hits, page_capped, overflow_witness))
+        Ok((hits, page_capped, prepared.overflow_witness, chat_lost))
     }
 }
 
@@ -797,9 +1115,10 @@ fn extract_hydrated_batch(
 ) -> Option<
     Result<
         (
-            Vec<(NoteCard, f64, Vec<SearchPart>)>,
+            Vec<(NoteCard, f64, Vec<SearchPart>, bool)>,
             ChunkRelevance,
             usize,
+            Option<NoteId>,
             bool,
         ),
         PortError,
@@ -808,8 +1127,9 @@ fn extract_hydrated_batch(
     let fallback = RemoteConservativeTokenizerBudget::lexical_fallback();
     let tokenizer: &dyn TokenizerBudget = embedder.map(Embedder::tokenizer).unwrap_or(&fallback);
     let mut batch_hits = Vec::with_capacity(batch_items.len());
-    let mut truncated = false;
-    for (candidate, card) in batch_items {
+    let mut overflow_note = None;
+    let mut batch_lost = false;
+    for (candidate, mut card) in batch_items {
         if budget.cancellation.is_cancelled() || std::time::Instant::now() >= budget.deadline {
             return None;
         }
@@ -824,8 +1144,20 @@ fn extract_hydrated_batch(
             return Some(Err(internal("canonical_search_identity")));
         }
         let shared_metadata = Arc::new(document.metadata());
+        // Hydration can add a write-time boundary if the selected revision
+        // ceased to be the head. Deliver the card with the same proof as its excerpts.
+        if !card.document.provenance().covers_revision(&shared_metadata) {
+            let Ok(metadata) =
+                ClassEgressFence::search_preflight((*shared_metadata).clone(), hydrate_auth)
+            else {
+                batch_lost = true;
+                continue;
+            };
+            card.document = metadata;
+        }
         let owned_doc = Arc::try_unwrap(document).unwrap_or_else(|arc| (*arc).clone());
         let Ok(content) = ClassEgressFence::search(owned_doc, hydrate_auth) else {
+            batch_lost = true;
             continue;
         };
         let descriptors = match hit_chunks(&candidate, &content, tokenizer, &mut relevance, budget)
@@ -854,7 +1186,6 @@ fn extract_hydrated_batch(
                 .saturating_add(hit_bytes)
                 .saturating_add(search_part.text().len());
             if next_bytes > max_hydrated_excerpt_bytes && (has_any_hit || !chunks.is_empty()) {
-                truncated = true;
                 budget_hit = true;
                 break;
             }
@@ -866,16 +1197,22 @@ fn extract_hydrated_batch(
             || (hydrated_bytes.saturating_add(hit_bytes) > max_hydrated_excerpt_bytes
                 && has_any_hit)
         {
-            truncated = true;
+            overflow_note = Some(candidate.note);
             break;
         }
         hydrated_bytes = hydrated_bytes.saturating_add(hit_bytes);
-        batch_hits.push((card, candidate.score, chunks));
+        batch_hits.push((card, candidate.score, chunks, budget_hit));
         if budget_hit {
             break;
         }
     }
-    Some(Ok((batch_hits, relevance, hydrated_bytes, truncated)))
+    Some(Ok((
+        batch_hits,
+        relevance,
+        hydrated_bytes,
+        overflow_note,
+        batch_lost,
+    )))
 }
 
 fn hit_chunks(
@@ -1098,6 +1435,7 @@ mod pack_tests {
             class: DocClass::UserDoc,
             project: None,
             ancestor_folders: vec![],
+            space_ability: false,
             folder_write_locked: false,
             note: Some(note_id.clone()),
         };
@@ -1326,5 +1664,146 @@ mod pack_tests {
         );
         assert_eq!(hits[0].chunks.len(), 1);
         assert_eq!(hits[0].chunks[0].part().tokens(), 6);
+    }
+
+    #[test]
+    fn extract_hydrated_batch_separates_excerpt_truncation_and_overflow_note() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let space_id = SpaceId::from_bytes([7; 16]);
+        let space = Space {
+            id: space_id.clone(),
+            kind: SpaceKind::Personal,
+            lifecycle: SpaceLifecycle::Active,
+        };
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            PrincipalId::from_bytes([9; 16]),
+            GrantId::from_bytes([9; 16]),
+            BTreeMap::from([(
+                space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    write_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+            false,
+        ));
+        let make_pair = |tag: u8, body: &str| {
+            let note_id = NoteId::from_bytes([tag; 16]);
+            let rev = RevisionId::from_bytes([tag; 16]);
+            let digest = ContentDigest::from_bytes(*blake3::hash(body.as_bytes()).as_bytes());
+            let doc = ClassifiedDocument::from_canonical(
+                NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: note_id.clone(),
+                },
+                rev,
+                ResourceFacts {
+                    space: space.clone(),
+                    class: DocClass::UserDoc,
+                    project: None,
+                    ancestor_folders: vec![],
+                    space_ability: false,
+                    folder_write_locked: false,
+                    note: Some(note_id.clone()),
+                },
+                Lifecycle::Active,
+                body.to_owned(),
+                digest,
+            )
+            .unwrap();
+            let card = NoteCard {
+                document: ClassEgressFence::search_metadata(doc.metadata(), &auth).unwrap(),
+                title: format!("T{tag}"),
+                path: format!("p{tag}"),
+                preview: String::new(),
+            };
+            let cand = Candidate::for_test(note_id.clone(), 10.0 - tag as f64);
+            (cand, card, note_id, Arc::new(doc))
+        };
+        let cancel = notarium_core::ports::Cancellation::default();
+        let budget = SearchBudget {
+            cancellation: &cancel,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+
+        // Case 1: first hit fits completely; second hit overflows whole-note budget -> `overflow_note`.
+        let (c1, card1, id1, d1) = make_pair(1, "alpha one");
+        let (c2, card2, id2, d2) = make_pair(2, "alpha two extra bytes");
+        let tight = ("T1".len() + "p1".len() + "alpha one".len()) + 2;
+        let (hits, _, used, overflow, lost) = extract_hydrated_batch(
+            vec![(c1, card1)],
+            HashMap::from([(id1, d1)]),
+            None,
+            ChunkRelevance::new("alpha"),
+            &auth,
+            &space_id,
+            2,
+            0,
+            tight,
+            true,
+            budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!lost);
+        assert!(overflow.is_none());
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].3);
+
+        let (hits2, _, _, overflow2, lost2) = extract_hydrated_batch(
+            vec![(c2, card2)],
+            HashMap::from([(id2.clone(), d2)]),
+            None,
+            ChunkRelevance::new("alpha"),
+            &auth,
+            &space_id,
+            2,
+            used,
+            tight,
+            false,
+            budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!lost2);
+        assert!(hits2.is_empty());
+        assert_eq!(overflow2, Some(id2));
+
+        // Case 2: single multi-chunk hit whose second chunk exceeds `max_hydrated_excerpt_bytes`
+        // keeps chunk 1 and marks `excerpt_truncated = true` (no `overflow_note`).
+        let long_body = format!(
+            "# Section A\n\n{}\n\n# Section B\n\n{}\n",
+            "alpha ".repeat(120),
+            "alpha ".repeat(120)
+        );
+        let (c3, card3, id3, d3) = make_pair(3, &long_body);
+        let (hits3, _, _, overflow3, lost3) = extract_hydrated_batch(
+            vec![(c3, card3)],
+            HashMap::from([(id3, d3)]),
+            None,
+            ChunkRelevance::new("alpha"),
+            &auth,
+            &space_id,
+            4,
+            0,
+            800,
+            true,
+            budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!lost3);
+        assert!(overflow3.is_none());
+        assert_eq!(hits3.len(), 1);
+        assert!(
+            hits3[0].3,
+            "second chunk overflowing byte budget must set excerpt_truncated"
+        );
+        assert_eq!(hits3[0].2.len(), 1);
     }
 }

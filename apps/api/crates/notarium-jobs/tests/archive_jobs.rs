@@ -1647,14 +1647,23 @@ async fn check_import_admission(
         ValidationReason::TitleTooLong
     );
     assert_eq!(note_count(root, ctx.scope()), initial);
-    for path in ["budget/Index.md", "budget/.Abilities/unsafe.md"] {
+    for (path, body) in [
+        ("budget/Index.md", "# Reserved"),
+        ("budget/.Abilities/unsafe.md", "# Reserved"),
+        (".PROJECT-abilities/unsafe.md", "# Reserved"),
+        ("budget/profile.md", "---\nclass: profile\n---\n# Profile"),
+        (
+            "budget/memory.md",
+            "---\nclass: agent-memory\n---\n# Memory",
+        ),
+    ] {
         let job = import(
             jobs,
             store,
             ctx,
             &zip([
                 ("budget/first.md".into(), "# First".into()),
-                (path.into(), "# Reserved".into()),
+                (path.into(), body.into()),
             ]),
         )
         .await;
@@ -1747,6 +1756,88 @@ async fn check_import_admission(
     assert_eq!(failure.reason, ValidationReason::ArchivePathConflict);
     assert_eq!(failure.path.as_deref(), Some("reuse/Seed.md"));
     assert_eq!(note_count(root, ctx.scope()), before);
+
+    // Hidden Profile note collisions during ZIP import must fail closed without
+    // exposing `ArchivePathConflict` or the entry path in `import_diagnostic`
+    // to a Space-wide DirectHuman who lacks Profile read access, while a visible
+    // collision later in the archive still reports `ArchivePathConflict` and an
+    // owner with Profile access still observes `ArchivePathConflict`.
+    // Use `a-secret-profile` so `ORDER BY key` places it strictly BEFORE `reuse`
+    // on page 1, proving cross-page deferral across folder binding into page 2.
+    store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: NoteId::from_bytes(codec::ordered_id_16().unwrap()),
+                    parent: None,
+                    slug: "a-secret-profile".into(),
+                    class: notarium_core::classes::DocClass::Profile,
+                    carrier: "# Secret Profile\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let without_profile = without_class(ctx, notarium_core::classes::DocClass::Profile);
+    let before_hidden = note_count(root, ctx.scope());
+    for entries in [
+        vec![("a-secret-profile.md".into(), "# Probe\n".into())],
+        vec![(
+            "a-secret-profile.md/child.md".into(),
+            "# Probe Dir\n".into(),
+        )],
+    ] {
+        let job = import(jobs, store, &without_profile, &zip(entries)).await;
+        assert_eq!((job.state, job.completed_units), (JobState::Failed, 0));
+        assert!(
+            job.import_diagnostic.is_none(),
+            "hidden Profile collision must not leak path diagnostic: {:?}",
+            job.import_diagnostic
+        );
+        assert_eq!(note_count(root, ctx.scope()), before_hidden);
+    }
+    let cross_page = import(
+        jobs,
+        store,
+        &without_profile,
+        &zip([
+            ("a-secret-profile.md".into(), "# Hidden Probe\n".into()),
+            ("reuse/Seed.md".into(), "# Visible Conflict\n".into()),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        (cross_page.state, cross_page.completed_units),
+        (JobState::Failed, 0)
+    );
+    let cross_diag = cross_page.import_diagnostic.unwrap();
+    assert_eq!(cross_diag.reason, ValidationReason::ArchivePathConflict);
+    assert_eq!(cross_diag.path.as_deref(), Some("reuse/Seed.md"));
+    assert_eq!(note_count(root, ctx.scope()), before_hidden);
+
+    for (entries, expected_path) in [
+        (
+            vec![("a-secret-profile.md".into(), "# Owner Probe\n".into())],
+            "a-secret-profile.md",
+        ),
+        (
+            vec![(
+                "a-secret-profile.md/child.md".into(),
+                "# Owner Dir\n".into(),
+            )],
+            "a-secret-profile.md",
+        ),
+    ] {
+        let job = import(jobs, store, ctx, &zip(entries)).await;
+        assert_eq!((job.state, job.completed_units), (JobState::Failed, 0));
+        let diag = job.import_diagnostic.unwrap();
+        assert_eq!(diag.reason, ValidationReason::ArchivePathConflict);
+        assert_eq!(diag.path.as_deref(), Some(expected_path));
+        assert_eq!(note_count(root, ctx.scope()), before_hidden);
+    }
 
     check_imported_lifecycle_boundary(jobs, store, ctx, &db).await;
 }
@@ -3500,7 +3591,12 @@ fn single_blocking_thread_export_completes_with_notes_and_out_of_line_chat_blobs
             .unwrap()
             .scope;
         let auth = control_service
-            .trusted_none(PerimeterAttestation::attest_checked(), budget())
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
             .await
             .unwrap();
         let ctx = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
@@ -3519,6 +3615,41 @@ fn single_blocking_thread_export_completes_with_notes_and_out_of_line_chat_blobs
         // CAS chat body (> INLINE_MAX_BYTES) so export exercises both Blob and
         // Chat CAS streaming while competing for the sole Tokio blocking thread.
         let folder = store.read_space(&scope.space_id).await.unwrap().root_folder_id;
+        let root_before = store
+            .resolve_folder_path(ctx.clone(), Some(folder.clone()), String::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut mark_root = mutation(
+            &ctx,
+            MarkProject {
+                folder: folder.clone(),
+                project_slug: "root-export-proj".into(),
+                display_name: Some("Root Export Project".into()),
+            },
+        );
+        mark_root.preconditions.revision = Some(root_before.revision);
+        store.mark_project(ctx.clone(), mark_root).await.unwrap();
+        store
+            .create_note_at(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: NoteId::from_bytes(codec::ordered_id_16().unwrap()),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: Some(folder.clone()),
+                            suffix: ".project-abilities".to_owned(),
+                        },
+                        class: notarium_core::classes::DocClass::Skill,
+                        slug: "root-skill".into(),
+                        carrier: SKILL_CARRIER.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
         store
             .create_note(
                 ctx.clone(),
@@ -3634,6 +3765,13 @@ fn single_blocking_thread_export_completes_with_notes_and_out_of_line_chat_blobs
         let mut note_text = String::new();
         note_entry.read_to_string(&mut note_text).unwrap();
         assert!(note_text.contains("Body text."));
+        drop(note_entry);
+        let mut root_skill_entry = archive
+            .by_name(".project-abilities/root-skill.md")
+            .expect("exported root project ability under .project-abilities/");
+        let mut root_skill_text = String::new();
+        root_skill_entry.read_to_string(&mut root_skill_text).unwrap();
+        assert_eq!(root_skill_text, SKILL_CARRIER);
 
         drop(jobs);
         control.close().await;

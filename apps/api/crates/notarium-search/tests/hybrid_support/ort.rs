@@ -103,12 +103,13 @@ impl StructuralReadPort for Projections {
         self.0[&ctx.scope().space_id].acquire_snapshot(ctx, causal)
     }
 
-    fn is_live_visible<'a>(
+    fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
-        self.0[&ctx.scope().space_id].is_live_visible(ctx, note)
+        notes: &'a [NoteId],
+        placement: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
+        self.0[&ctx.scope().space_id].filter_live_visible(ctx, notes, placement)
     }
 
     fn hydrate(

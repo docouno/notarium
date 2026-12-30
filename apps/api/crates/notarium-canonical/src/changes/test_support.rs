@@ -77,7 +77,7 @@ impl CanonicalStore {
             };
             let prep = self.prepare_blob(spec.carrier.as_bytes())?;
             let ticket = self
-                .stage_blob_for_batch(scope, active_epoch, &prep)
+                .stage_blob_for_batch(scope, active_epoch, &prep, None)
                 .await?;
             total_staged_bytes = total_staged_bytes.saturating_add(ticket.compressed_size);
             staged_items.push((spec, prep.digest, ticket, raw_fields, diagnostics));
@@ -315,6 +315,7 @@ impl CanonicalStore {
                         let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                             NoteRevisionMetadata {
                                 folder_page: false,
+                                memory_slot: None,
                                 note_id: spec.note_id.clone(),
                                 parent_folder_id: parent_id,
                                 is_root_child,
@@ -362,6 +363,7 @@ impl CanonicalStore {
                             rev_id: rev_id.clone(),
                             lifecycle: spec.lifecycle,
                             doc_class: Some(spec.doc_class),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         });
                         summaries.push(ChangedNoteSummaryV1 {
                             note_id: spec.note_id.clone(),
@@ -400,6 +402,7 @@ impl CanonicalStore {
                         receipt_sanitized_blob: resp.clone(),
                         receipt_owner_note_ids: owner_notes,
                         response_bytes: resp,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -625,12 +628,14 @@ impl CanonicalStore {
                             rev_id,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -742,8 +747,8 @@ impl CanonicalStore {
                             sqlx::query(
                                 "INSERT INTO revision_purge_fences (
                                     space_id, history_incarnation, note_id, purge_seq,
-                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec
-                                ) VALUES (?, ?, ?, ?, 'purged', NULL, ?, ?)",
+                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec, was_project_memory
+                                ) VALUES (?, ?, ?, ?, 'purged', NULL, ?, ?, 0)",
                             )
                             .bind(ctx.scope.space_id.as_str())
                             .bind(ctx.scope.incarnation.as_bytes().as_slice())
@@ -802,8 +807,8 @@ impl CanonicalStore {
                             sqlx::query(
                                 "INSERT INTO revision_purge_fences (
                                     space_id, history_incarnation, note_id, purge_seq,
-                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec
-                                ) VALUES ($1, $2, $3, $4, 'purged', NULL, $5, $6)",
+                                    old_identity_state, successor_note_id, created_at_sec, created_at_nsec, was_project_memory
+                                ) VALUES ($1, $2, $3, $4, 'purged', NULL, $5, $6, 0)",
                             )
                             .bind(ctx.scope.space_id.as_str())
                             .bind(ctx.scope.incarnation.as_bytes().as_slice())
@@ -844,12 +849,14 @@ impl CanonicalStore {
                             rev_id: purge_rev,
                             lifecycle: Lifecycle::Purged,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -907,8 +914,9 @@ impl CanonicalStore {
                                 "INSERT INTO change_log (
                                     space_id, space_seq, history_incarnation, command_id,
                                     command_first_seq, command_last_seq, entity_type, entity_id,
-                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
-                                ) VALUES (?, ?, ?, ?, ?, ?, 'folder', ?, 'edit', ?, 'active', NULL, NULL, ?)",
+                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms,
+                                    folder_effects
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'folder', ?, 'edit', ?, 'active', NULL, NULL, ?, 0)",
                             )
                             .bind(scope_cl.space_id.as_str())
                             .bind(s as i64)
@@ -947,8 +955,9 @@ impl CanonicalStore {
                                 "INSERT INTO change_log (
                                     space_id, space_seq, history_incarnation, command_id,
                                     command_first_seq, command_last_seq, entity_type, entity_id,
-                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
-                                ) VALUES ($1, $2, $3, $4, $5, $6, 'folder', $7, 'edit', $8, 'active', NULL, NULL, $9)",
+                                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms,
+                                    folder_effects
+                                ) VALUES ($1, $2, $3, $4, $5, $6, 'folder', $7, 'edit', $8, 'active', NULL, NULL, $9, 0)",
                             )
                             .bind(scope_cl.space_id.as_str())
                             .bind(s as i64)
@@ -1443,10 +1452,144 @@ async fn seed_metadata_budget_counts_only_visible_page_items_across_phases() {
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::BudgetExceeded
     ));
+    Box::pin(check_hidden_seed_run(&store, &ctx, epoch)).await;
     runtime.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&path);
     assert!(
         matches!(mixed, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
         if diagnostic.reason == ValidationReason::BudgetExceeded)
     );
+}
+
+#[cfg(test)]
+async fn check_hidden_seed_run(
+    store: &CanonicalStore,
+    ctx: &notarium_core::ports::SpaceContext,
+    epoch: LeaseEpoch,
+) {
+    use crate::{CreateFolderSpec, domain::common::CommandDeadline};
+    use notarium_core::ports::{PageLimit, SeedPosition};
+
+    let folder = |id, parent, name: &str| CreateFolderSpec {
+        scope: ctx.scope().clone(),
+        active_epoch: epoch,
+        folder_id: FolderId::from_bytes([id; 16]),
+        parent,
+        slug: name.into(),
+        display_name: name.into(),
+        is_project: true,
+        project_slug: Some(name.into()),
+        actor: ctx.auth().principal().clone(),
+        timestamp: None,
+    };
+    let (team, _, _) = store.create_folder(folder(11, None, "team")).await.unwrap();
+    let (docs, _, _) = store
+        .create_folder(folder(12, Some(team.folder_id.clone()), "docs"))
+        .await
+        .unwrap();
+    let id = |i: u128| NoteId::from_bytes(i.to_be_bytes());
+    let notes = |start: u128, end: u128, title: &str| {
+        let notes = (start..=end)
+            .map(|i| SyntheticNoteSpec {
+                note_id: id(i),
+                parent_folder: Some(if i == 1 || i == 520 {
+                    team.folder_id.clone()
+                } else {
+                    docs.folder_id.clone()
+                }),
+                slug: format!("seed-{i}"),
+                title: title.into(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: "# seed\n".into(),
+                fields: BTreeMap::new(),
+            })
+            .collect();
+        store.commit_synthetic_note_batch_for_test(
+            ctx.scope(),
+            epoch,
+            ctx.auth().principal(),
+            notes,
+        )
+    };
+    for start in (1..=520).step_by(100) {
+        notes(start, (start + 99).min(520), "seed").await.unwrap();
+    }
+    let restricted = ctx.clone().restrict_to_project(&team).unwrap();
+    let caller = super::ChangeCaller::Space(&restricted);
+    let deadline = CommandDeadline::start(&restricted.budget, "seed");
+    let read = |cut, after| {
+        store.read_seed_page::<6144>(
+            &caller,
+            ctx.scope().clone(),
+            cut,
+            after,
+            PageLimit::new(1).unwrap(),
+            &deadline,
+        )
+    };
+    let (first, taint) = read(None, None).await.unwrap();
+    taint.discard();
+    let next = first.next.unwrap();
+    assert!(matches!(&next.after, SeedPosition::NotesAfter(note) if note == &id(1)));
+    let (last, taint) = read(Some(first.cutoff.after), Some(next.after))
+        .await
+        .unwrap();
+    taint.discard();
+    assert_eq!(last.cutoff, first.cutoff);
+    assert_eq!(last.notes[0].document.reference().note_id, id(520));
+    assert!(last.next.is_none());
+
+    // Nine edits during CAS require two snapshots. Unrelated writes
+    // between those snapshots must not invalidate the first eight again.
+    let space_id = ctx.scope().space_id.clone();
+    let mut placements = store
+        .with_read_tx(|tx| {
+            Box::pin(async move {
+                let space = load_space_record(tx, &space_id).await?;
+                let mut cache = super::FolderAncestryCache::default();
+                let mut pending = Vec::new();
+                for i in 2..11 {
+                    let live = cache
+                        .live_note_facts(tx, &space.space, &id(i), false)
+                        .await?
+                        .unwrap();
+                    pending.push(super::SeedPlacement {
+                        at: space.last_seq,
+                        live,
+                        requires_head: false,
+                    });
+                }
+                Ok(pending)
+            })
+        })
+        .await
+        .unwrap();
+    use super::SeedRefresh;
+    for (start, end, expected) in [
+        (2, 10, SeedRefresh::Pending),
+        (
+            11,
+            11,
+            SeedRefresh::Ready {
+                skipped_changed: false,
+            },
+        ),
+    ] {
+        notes(start, end, "edited").await.unwrap();
+        let space_id = ctx.scope().space_id.clone();
+        placements = store
+            .with_read_tx(|tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &space_id).await?;
+                    assert_eq!(
+                        super::refresh_seed_placements(tx, &space, &mut placements, None).await?,
+                        expected
+                    );
+                    Ok(placements)
+                })
+            })
+            .await
+            .unwrap();
+    }
 }

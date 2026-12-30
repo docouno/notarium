@@ -5,7 +5,7 @@ use notarium_core::{
     error::ValidationReason,
     ids::*,
     model::*,
-    ports::{ServiceAuthority, ServicePurpose},
+    ports::{BranchEgressScope, ServiceAuthority, ServicePurpose},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,6 +52,7 @@ fn proposal_confirmation_separates_latches_and_keeps_the_live_scope_ceiling() {
         space_id: note.space.id.clone(),
         folder_id: note.ancestor_folders[0].clone(),
     };
+    note.project = Some(project.folder_id.clone());
     let original =
         EngineAuthContext::for_human(verified(grants(SpaceRole::Owner), credential.clone()))
             .restrict_to_project(&project)
@@ -130,21 +131,18 @@ fn folder_metadata_obeys_project_scope_and_shared_branch_taint() {
         )
         .unwrap();
     keeper
-        .check_folder_read(&first, &root, &[])
+        .check_folder_read(&first, Some(&root))
         .unwrap()
         .commit(&keeper);
-    keeper
-        .check_folder_read(&first, &child, std::slice::from_ref(&root))
-        .unwrap()
-        .commit(&keeper);
-    assert!(keeper.check_folder_read(&first, &child, &[]).is_err());
+    assert!(keeper.check_folder_read(&first, Some(&child)).is_err());
+    assert!(keeper.check_folder_read(&first, None).is_err());
     let mut closed = first.clone();
     closed.lifecycle = SpaceLifecycle::Archived;
-    assert!(keeper.check_folder_read(&closed, &root, &[]).is_err());
+    assert!(keeper.check_folder_read(&closed, Some(&root)).is_err());
     let mut wanted = grants(SpaceRole::Owner);
     wanted.get_mut(&first.id).unwrap().read_classes.clear();
     let unreadable = owner.for_pat(wanted).unwrap();
-    assert!(unreadable.check_folder_read(&first, &root, &[]).is_err());
+    assert!(unreadable.check_folder_read(&first, Some(&root)).is_err());
     assert_eq!(
         unreadable.can_view_chat(&first, None, false),
         Err(DomainError::ResourceNotFound)
@@ -164,7 +162,7 @@ fn folder_metadata_obeys_project_scope_and_shared_branch_taint() {
     let sibling = agent.clone();
     let memory = facts(1, DocClass::AgentMemory);
     sibling.authorize_direct_write(&memory, &memory).unwrap();
-    let pending = agent.check_folder_read(&second, &child, &[]).unwrap();
+    let pending = agent.check_folder_read(&second, Some(&child)).unwrap();
     assert!(
         !sibling.taint().is_tainted(),
         "pure check_folder_read must not mutate taint before commit"
@@ -177,11 +175,12 @@ fn folder_metadata_obeys_project_scope_and_shared_branch_taint() {
 #[test]
 fn a_project_pin_retains_the_credential_and_refuses_a_relocated_destination() {
     let owner = human(SpaceRole::Owner, true);
-    let inside = facts(1, DocClass::UserDoc);
+    let mut inside = facts(1, DocClass::UserDoc);
     let project = FolderRef {
         space_id: inside.space.id.clone(),
         folder_id: inside.ancestor_folders[0].clone(),
     };
+    inside.project = Some(project.folder_id.clone());
     let pinned = owner.restrict_to_project(&project).unwrap();
     assert_eq!(pinned.principal(), owner.principal());
     assert_eq!(pinned.grant(), owner.grant());
@@ -191,17 +190,19 @@ fn a_project_pin_retains_the_credential_and_refuses_a_relocated_destination() {
     pinned.authorize_direct_write(&inside, &inside).unwrap();
     let mut moved = inside.clone();
     moved.ancestor_folders = vec![FolderId::from_bytes([4; 16])];
+    moved.project = Some(moved.ancestor_folders[0].clone());
     assert_eq!(
         pinned.authorize_direct_write(&inside, &moved),
         Err(DomainError::ResourceNotFound)
     );
-    assert!(
+    assert_eq!(
         pinned
             .restrict_to_project(&FolderRef {
                 space_id: project.space_id.clone(),
                 folder_id: moved.ancestor_folders[0].clone(),
             })
-            .is_err()
+            .unwrap_err(),
+        DomainError::ResourceNotFound
     );
 }
 fn facts(space: u8, class: DocClass) -> ResourceFacts {
@@ -214,6 +215,7 @@ fn facts(space: u8, class: DocClass) -> ResourceFacts {
         class,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([3; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     }
@@ -276,19 +278,23 @@ fn only_explicitly_authorized_direct_humans_mutate_abilities() {
     }
 }
 
-#[test]
-fn provider_wrappers_are_rechecked_against_current_class_lifecycle_and_provenance() {
-    let auth = human(SpaceRole::Owner, true);
-    let policy = ProviderPolicy {
+fn shared_provider_policy(space: &SpaceId) -> ProviderPolicy {
+    ProviderPolicy {
         provider: ProviderResourceId::from_bytes([1; 16]),
         audience: ProviderAudience::Shared {
-            space: SpaceId::from_bytes([1; 16]),
+            space: space.clone(),
             attached: true,
             space_consented: true,
             sender_consented: true,
         },
         allowed_classes: DocClass::all(),
-    };
+    }
+}
+
+#[test]
+fn provider_wrappers_are_rechecked_against_current_class_lifecycle_and_provenance() {
+    let auth = human(SpaceRole::Owner, true);
+    let policy = shared_provider_policy(&SpaceId::from_bytes([1; 16]));
     let original = doc(facts(1, DocClass::UserDoc));
     let admitted = ProviderMessage::Document(
         ClassEgressFence::provider(original.clone(), &auth, &policy).unwrap(),
@@ -390,7 +396,7 @@ fn provider_wrappers_are_rechecked_against_current_class_lifecycle_and_provenanc
 }
 
 #[test]
-fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
+fn project_consent_excludes_space_and_other_project_abilities() {
     let inst_id = SpaceId::from_bytes([0xEE; 16]);
     let space = SpaceId::from_bytes([1; 16]);
     let mut all_grants = grants(SpaceRole::Owner);
@@ -441,6 +447,7 @@ fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
             class: DocClass::Skill,
             project,
             ancestor_folders: ancestors,
+            space_ability: false,
             folder_write_locked: false,
             note: Some(note_ref.note_id.clone()),
         };
@@ -475,6 +482,14 @@ fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
         ),
         (make_skill(shared_space.clone(), None, vec![]), false),
         (make_skill(instance_space, None, vec![]), true),
+        (
+            make_skill(
+                shared_space.clone(),
+                Some(sibling.folder_id.clone()),
+                vec![sibling.folder_id.clone(), primary.folder_id.clone()],
+            ),
+            false,
+        ),
         (
             make_skill(
                 shared_space,
@@ -579,23 +594,17 @@ fn scope_narrowing_cannot_widen_roles_classes_or_write_space() {
             BTreeSet::new(),
         )
         .unwrap();
-    assert!(keeper.check_read(&facts(2, DocClass::AgentMemory)).is_ok());
-    assert!(
-        keeper
-            .authorize_direct_write(
-                &facts(2, DocClass::AgentMemory),
-                &facts(2, DocClass::AgentMemory)
-            )
-            .is_ok()
-    );
+    let mut memory = facts(2, DocClass::AgentMemory);
+    memory.project = Some(memory.ancestor_folders[0].clone());
+    assert!(keeper.check_read(&memory).is_ok());
+    assert!(keeper.authorize_direct_write(&memory, &memory).is_ok());
     assert!(keeper.check_read(&facts(1, DocClass::AgentMemory)).is_err());
-    assert!(
-        keeper
-            .authorize_direct_write(&facts(2, DocClass::UserDoc), &facts(2, DocClass::UserDoc))
-            .is_err()
-    );
-    let mut elsewhere = facts(2, DocClass::AgentMemory);
-    elsewhere.ancestor_folders.clear();
+    let ordinary = ResourceFacts {
+        class: DocClass::UserDoc,
+        ..memory
+    };
+    assert!(keeper.authorize_direct_write(&ordinary, &ordinary).is_err());
+    let elsewhere = facts(2, DocClass::AgentMemory);
     assert!(keeper.check_read(&elsewhere).is_err());
     assert!(
         keeper
@@ -780,12 +789,25 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
     resource
         .ancestor_folders
         .push(FolderId::from_bytes([3; 16]));
+    resource.project = Some(resource.ancestor_folders[0].clone());
     assert_eq!(
         child.check_read(&resource),
         Err(DomainError::ResourceNotFound)
     );
     resource.ancestor_folders.clear();
+    resource.project = None;
     resource.note = Some(approved.note_id.clone());
+    // Stray skills outside the Space .abilities directory are never exposed to
+    // a project-pinned Keeper even when listed in readonly_abilities.
+    assert_eq!(
+        parent.check_read(&resource),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        child.check_read(&resource),
+        Err(DomainError::ResourceNotFound)
+    );
+    resource.space_ability = true;
     assert!(parent.check_read(&resource).is_ok());
     assert!(child.check_read(&resource).is_ok());
     assert_eq!(
@@ -874,9 +896,7 @@ fn metadata_visibility_checks_do_not_taint_and_keeper_reads_only_pinned_project_
     assert!(!agent.human_management());
     let external = facts(2, DocClass::UserDoc);
     agent.can_view_resource(&external).unwrap();
-    agent
-        .can_view_folder(&external.space, &FolderId::from_bytes([3; 16]), &[])
-        .unwrap();
+    agent.can_view_folder(&external.space, None).unwrap();
     assert!(!agent.taint().is_tainted());
     let local = facts(1, DocClass::AgentMemory);
     agent.authorize_direct_write(&local, &local).unwrap();
@@ -1212,6 +1232,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
         class: DocClass::AgentMemory,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([2; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -1250,6 +1271,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
             class: DocClass::Skill,
             project: None,
             ancestor_folders: vec![FolderId::from_bytes([2; 16])],
+            space_ability: false,
             folder_write_locked: false,
             note: Some(NoteId::from_bytes([5; 16])),
         },
@@ -1585,11 +1607,13 @@ fn preflight_taint_drops_write_roles_and_project_only_abilities_stay_confined() 
         )
         .unwrap();
     let mut in_a = facts(1, DocClass::Skill);
+    in_a.project = Some(proj_a.clone());
     in_a.ancestor_folders = vec![proj_a];
     in_a.note = Some(ab.note_id.clone());
     assert!(approved.check_read(&in_a).is_ok());
 
     let mut in_b = facts(1, DocClass::Skill);
+    in_b.project = Some(proj_b.clone());
     in_b.ancestor_folders = vec![proj_b];
     in_b.note = Some(ab.note_id);
     assert_eq!(
@@ -1649,6 +1673,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
         class: DocClass::Skill,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x22; 16])),
     };
@@ -1657,7 +1682,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
         .unwrap()
         .commit(&shared_run);
     shared_run
-        .check_folder_read(&inst_space, &FolderId::from_bytes([0x21; 16]), &[])
+        .check_folder_read(&inst_space, None)
         .unwrap()
         .commit(&shared_run);
     assert!(
@@ -1752,6 +1777,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
         folder_id: proj_a.clone(),
     };
     let mut space_ab_skill = facts(1, DocClass::Skill);
+    space_ab_skill.space_ability = true;
     space_ab_skill.note = Some(NoteId::from_bytes([0x65; 16]));
     let mut proj_a_skill = facts(1, DocClass::Skill);
     proj_a_skill.project = Some(proj_a.clone());
@@ -1898,140 +1924,83 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
     proj_b_skill.project = Some(proj_b.clone());
     proj_b_skill.ancestor_folders = vec![proj_b];
     assert!(!owner_via_provider.can_view_skill_for_shadowing(&proj_b_skill, false));
+    proj_b_skill.ancestor_folders.push(proj_a_ref.folder_id);
+    proj_b_skill.note = space_ab_skill.note;
+    assert!(!owner_via_provider.can_view_skill_for_shadowing(&proj_b_skill, false));
+    assert!(unpinned_keeper.can_view_resource(&proj_b_skill).is_err());
 }
 
 #[test]
-fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() {
-    use notarium_core::ports::{BranchEgressScope, NoteBucketEgressWitness, NoteEgressWitness};
+fn branch_egress_scope_enforces_monotonic_covers_and_hard_caps() {
+    use notarium_core::ports::{ClassEgressScope, FolderEgressScope};
 
     let secondary = SpaceId::from_bytes([2; 16]);
     let proj = FolderId::from_bytes([3; 16]);
-    let mut scope = BranchEgressScope::default();
-    for i in 0..(BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5) {
-        let mut bytes = [0u8; 16];
-        bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
-        scope.insert_note_witness(NoteEgressWitness {
-            reference: NoteRef {
-                space_id: secondary.clone(),
-                note_id: NoteId::from_bytes(bytes),
-            },
-            class: DocClass::UserDoc,
-            project: Some(proj.clone()),
-        });
-    }
-    assert_eq!(
-        scope.notes.len(),
-        BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5,
-        "client-side inserts must not silently discard exact witnesses before server verification"
-    );
-    let (to_verify_notes, to_verify_folders) = scope.plan_bucket_collapse();
-    assert_eq!(
-        to_verify_notes.len(),
-        BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5
-    );
-    assert!(to_verify_folders.is_empty());
-    // Missing watermark fails closed.
-    assert_eq!(
-        scope.collapse_oversized_buckets_with_watermarks(&BTreeMap::new()),
-        Err(DomainError::validation(ValidationReason::SourceMismatch))
-    );
-    let inc1 = HistoryIncarnation::from_bytes([0x11; 16]);
-    let inc2 = HistoryIncarnation::from_bytes([0x22; 16]);
-    let watermarks = BTreeMap::from([(secondary.clone(), (inc1, SpaceSeq::new(42).unwrap()))]);
-    scope
-        .collapse_oversized_buckets_with_watermarks(&watermarks)
-        .unwrap();
-    assert!(
-        scope.notes.is_empty(),
-        "dense bucket must collapse with watermark"
-    );
-    assert_eq!(scope.note_buckets.len(), 1);
-    assert_eq!(
-        scope.note_buckets.iter().next().unwrap().verified_at_seq,
-        SpaceSeq::new(42).unwrap()
-    );
-    assert_eq!(
-        scope
-            .note_buckets
-            .iter()
-            .next()
-            .unwrap()
-            .verified_incarnation,
-        inc1
-    );
-    assert!(scope.spaces().contains(&secondary));
-    // Incarnation drift against an existing collapsed bucket fails closed.
-    let drifted = BTreeMap::from([(secondary.clone(), (inc2, SpaceSeq::new(42).unwrap()))]);
-    assert_eq!(
-        scope.check_bucket_incarnations(&drifted),
-        Err(DomainError::validation(ValidationReason::SourceMismatch))
-    );
-    // Subsequent note in the same bucket is identified for live verification before skipping JSON write.
-    let mut delta = BranchEgressScope::default();
-    delta.insert_note_witness(NoteEgressWitness {
-        reference: NoteRef {
-            space_id: secondary.clone(),
-            note_id: NoteId::from_bytes([0xFE; 16]),
-        },
+    let mut parent = BranchEgressScope::default();
+    parent.insert_class_scope(ClassEgressScope {
+        space_id: secondary.clone(),
+        project: Some(proj.clone()),
         class: DocClass::UserDoc,
+    });
+    parent.insert_folder_scope(FolderEgressScope {
+        space_id: secondary.clone(),
         project: Some(proj.clone()),
     });
-    assert!(scope.contains_all(&delta));
-    assert_eq!(scope.witnesses_covered_by_buckets(&delta).0.len(), 1);
-    // Merging a bucket with a newer watermark preserves the conservative minimum watermark.
-    let mut newer = BranchEgressScope::default();
-    newer.insert_note_bucket(NoteBucketEgressWitness {
+    parent.insert_disclosed_note(NoteRef {
         space_id: secondary.clone(),
-        class: DocClass::UserDoc,
-        project: Some(proj.clone()),
-        verified_incarnation: inc1,
-        verified_at_seq: SpaceSeq::new(99).unwrap(),
+        note_id: NoteId::from_bytes([0x01; 16]),
     });
-    scope.merge_from(&newer);
-    assert_eq!(scope.note_buckets.len(), 1);
-    assert_eq!(
-        scope.note_buckets.iter().next().unwrap().verified_at_seq,
-        SpaceSeq::new(42).unwrap()
-    );
-    // Merging a bucket with an older watermark lowers the conservative minimum watermark.
-    let mut older = BranchEgressScope::default();
-    older.insert_note_bucket(NoteBucketEgressWitness {
+
+    // Space-wide `project: None` does NOT absorb `project: Some(proj)`.
+    let mut child = parent.clone();
+    child.insert_class_scope(ClassEgressScope {
         space_id: secondary.clone(),
-        class: DocClass::UserDoc,
-        project: Some(proj.clone()),
-        verified_incarnation: inc1,
-        verified_at_seq: SpaceSeq::new(17).unwrap(),
-    });
-    scope.merge_from(&older);
-    assert_eq!(scope.note_buckets.len(), 1);
-    assert_eq!(
-        scope.note_buckets.iter().next().unwrap().verified_at_seq,
-        SpaceSeq::new(17).unwrap()
-    );
-    // A bucket with a different incarnation is NOT covered by contains_all and stays distinct on merge.
-    let mut other_inc = BranchEgressScope::default();
-    other_inc.insert_note_bucket(NoteBucketEgressWitness {
-        space_id: secondary.clone(),
-        class: DocClass::UserDoc,
-        project: Some(proj),
-        verified_incarnation: inc2,
-        verified_at_seq: SpaceSeq::new(99).unwrap(),
-    });
-    assert!(!scope.contains_all(&other_inc));
-    // EncryptedNote inside a collapsed bucket is still strictly rejected.
-    let mut bad = BranchEgressScope::default();
-    bad.note_buckets.insert(NoteBucketEgressWitness {
-        space_id: secondary,
-        class: DocClass::EncryptedNote,
         project: None,
-        verified_incarnation: inc1,
-        verified_at_seq: SpaceSeq::new(1).unwrap(),
+        class: DocClass::UserDoc,
+    });
+    child.insert_folder_scope(FolderEgressScope {
+        space_id: secondary.clone(),
+        project: None,
+    });
+    assert!(child.covers(&parent));
+    assert!(!parent.covers(&child));
+    assert_eq!(child.class_scopes.len(), 2);
+    assert_eq!(child.folder_scopes.len(), 2);
+
+    // Pure merge preserves both project-scoped and space-wide entries.
+    let mut merged = BranchEgressScope::default();
+    merged.merge_from(&parent);
+    merged.merge_from(&child);
+    assert_eq!(merged, child);
+    assert!(merged.spaces().contains(&secondary));
+
+    // EncryptedNote in class_scopes is strictly rejected.
+    let mut bad_enc = BranchEgressScope::default();
+    bad_enc.insert_class_scope(ClassEgressScope {
+        space_id: secondary.clone(),
+        project: None,
+        class: DocClass::EncryptedNote,
     });
     assert_eq!(
-        bad.validate(BranchEgressScope::MAX_WITNESSES),
+        bad_enc.validate(),
         Err(DomainError::validation(
             ValidationReason::ClassEgressForbidden
         ))
+    );
+
+    // Exceeding MAX_DISCLOSED_NOTES fails closed with BudgetExceeded.
+    let mut over_cap = BranchEgressScope::default();
+    for i in 0..=BranchEgressScope::MAX_DISCLOSED_NOTES {
+        let mut bytes = [0u8; 16];
+        bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        over_cap.insert_disclosed_note(NoteRef {
+            space_id: secondary.clone(),
+            note_id: NoteId::from_bytes(bytes),
+        });
+    }
+    assert_eq!(
+        over_cap.validate(),
+        Err(DomainError::validation(ValidationReason::BudgetExceeded))
     );
 }
 
@@ -2152,6 +2121,7 @@ fn keeper_read_classes_exclude_encrypted_notes() {
         class: DocClass::EncryptedNote,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([0x66; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x66; 16])),
     };
@@ -2240,17 +2210,13 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
             .contains(&DocClass::EncryptedNote),
         "first for_in_app_provider call must strip EncryptedNote from primary_classes"
     );
-    assert!(
-        narrowed
-            .can_view_folder(&space, &proj_a, &[proj_a.clone(), root.clone()])
-            .is_ok()
-    );
+    assert!(narrowed.can_view_folder(&space, Some(&proj_a)).is_ok());
     assert_eq!(
-        narrowed.can_view_folder(&space, &root, std::slice::from_ref(&root)),
+        narrowed.can_view_folder(&space, Some(&root)),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        narrowed.can_view_folder(&space, &proj_b, &[proj_b.clone(), root.clone()]),
+        narrowed.can_view_folder(&space, Some(&proj_b)),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
@@ -2364,7 +2330,7 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
         Some(proj_a.clone()),
     );
     assert_eq!(
-        no_skill_ctx.can_view_folder(&space, &proj_b, &[proj_b.clone(), root.clone()]),
+        no_skill_ctx.can_view_folder(&space, Some(&proj_b)),
         Err(DomainError::ResourceNotFound),
         "sibling project proj_b must be denied when primary_project is pinned to proj_a"
     );
@@ -2436,7 +2402,7 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
         "restrict_read_classes dropping Skill must drop instance_space"
     );
     assert_eq!(
-        no_skill_narrowed.can_view_folder(&inst_space, &root, std::slice::from_ref(&root)),
+        no_skill_narrowed.can_view_folder(&inst_space, None),
         Err(DomainError::ResourceNotFound)
     );
     let revoked_primary = EngineAuthContext::for_human(
@@ -2598,7 +2564,6 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     let primary_id = SpaceId::from_bytes([0x81; 16]);
     let secondary_id = SpaceId::from_bytes([0x82; 16]);
     let inst_id = SpaceId::from_bytes([0x83; 16]);
-    let root = FolderId::from_bytes([0x84; 16]);
     let proj_a = FolderId::from_bytes([0x85; 16]);
     let primary_space = Space {
         id: primary_id.clone(),
@@ -2941,11 +2906,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         "narrowing away the pinned Space must preserve explicit project-pin monotonicity"
     );
     assert_eq!(
-        narrowed_without_pinned_space.can_view_folder(
-            &primary_space,
-            &proj_a,
-            &[proj_a.clone(), root]
-        ),
+        narrowed_without_pinned_space.can_view_folder(&primary_space, Some(&proj_a)),
         Err(DomainError::ResourceNotFound)
     );
 
@@ -3200,6 +3161,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         class: DocClass::Skill,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -3494,7 +3456,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         Ok(())
     );
 
-    // Typed `BranchEgressScope` witness validators must enforce caller authority
+    // Typed `BranchEgressScope` validators must enforce caller authority
     // (read_classes, project_root confinement, Space-wide access, Keeper exclusion)
     // in addition to provider policy.
     let space_obj = Space {
@@ -3510,107 +3472,105 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
             folder_id: proj_a.clone(),
         })
         .unwrap();
-    let note_in_b = notarium_core::ports::NoteEgressWitness {
-        reference: NoteRef {
-            space_id: primary_id.clone(),
-            note_id: NoteId::from_bytes([0x73; 16]),
-        },
+    let note_in_b_ref = NoteRef {
+        space_id: primary_id.clone(),
+        note_id: NoteId::from_bytes([0x73; 16]),
+    };
+    let note_in_b = notarium_core::ports::ResolvedDisclosedNote {
         class: DocClass::UserDoc,
         project: Some(proj_b.clone()),
+        space_ability: false,
     };
-    let skill_note_witness = notarium_core::ports::NoteEgressWitness {
-        reference: NoteRef {
-            space_id: primary_id.clone(),
-            note_id: NoteId::from_bytes([0x74; 16]),
-        },
+    let skill_note_ref = NoteRef {
+        space_id: primary_id.clone(),
+        note_id: NoteId::from_bytes([0x74; 16]),
+    };
+    let skill_note = notarium_core::ports::ResolvedDisclosedNote {
         class: DocClass::Skill,
         project: Some(proj_a.clone()),
+        space_ability: false,
     };
     assert_eq!(
-        ClassEgressFence::validate_note_witness(
+        ClassEgressFence::validate_disclosed_note(
             &pinned_auth,
             &space_obj,
+            &note_in_b_ref,
             &note_in_b,
             &skill_policy
         ),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_note_witness(
+        ClassEgressFence::validate_disclosed_note(
             &no_skill_auth,
             &space_obj,
-            &skill_note_witness,
+            &skill_note_ref,
+            &skill_note,
             &skill_policy
         ),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_note_witness(
+        ClassEgressFence::validate_disclosed_note(
             &pinned_auth,
             &space_obj,
-            &skill_note_witness,
+            &skill_note_ref,
+            &skill_note,
             &skill_policy
         ),
         Ok(())
     );
-    let inc = HistoryIncarnation::from_bytes([1; 16]);
-    let bucket_b = notarium_core::ports::NoteBucketEgressWitness {
+    let class_b = notarium_core::ports::ClassEgressScope {
         space_id: primary_id.clone(),
+        project: Some(proj_b.clone()),
         class: DocClass::UserDoc,
-        project: Some(proj_b.clone()),
-        verified_incarnation: inc,
-        verified_at_seq: SpaceSeq::ZERO,
     };
-    let bucket_skill = notarium_core::ports::NoteBucketEgressWitness {
+    let class_skill_a = notarium_core::ports::ClassEgressScope {
         space_id: primary_id.clone(),
-        class: DocClass::Skill,
         project: Some(proj_a.clone()),
-        verified_incarnation: inc,
-        verified_at_seq: SpaceSeq::ZERO,
+        class: DocClass::Skill,
     };
     assert_eq!(
-        ClassEgressFence::validate_note_bucket_witness(
-            &pinned_auth,
-            &space_obj,
-            &bucket_b,
-            &skill_policy
-        ),
+        ClassEgressFence::validate_class_scope(&pinned_auth, &space_obj, &class_b, &skill_policy),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_note_bucket_witness(
+        ClassEgressFence::validate_class_scope(
             &no_skill_auth,
             &space_obj,
-            &bucket_skill,
+            &class_skill_a,
             &skill_policy
         ),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_note_bucket_witness(
+        ClassEgressFence::validate_class_scope(
             &pinned_auth,
             &space_obj,
-            &bucket_skill,
+            &class_skill_a,
             &skill_policy
         ),
         Ok(())
     );
-    let folder_in_a = notarium_core::ports::FolderEgressWitness {
-        reference: FolderRef {
-            space_id: primary_id.clone(),
-            folder_id: proj_a.clone(),
-        },
-        project: Some(proj_a.clone()),
+    assert_eq!(
+        ClassEgressFence::validate_class_scope(
+            &keeper_base,
+            &space_obj,
+            &class_skill_a,
+            &skill_policy
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+    let folder_in_a = notarium_core::ports::FolderEgressScope {
+        space_id: primary_id.clone(),
+        project: Some(proj_a),
     };
-    let folder_in_b = notarium_core::ports::FolderEgressWitness {
-        reference: FolderRef {
-            space_id: primary_id.clone(),
-            folder_id: proj_b.clone(),
-        },
-        project: Some(proj_b.clone()),
+    let folder_in_b = notarium_core::ports::FolderEgressScope {
+        space_id: primary_id.clone(),
+        project: Some(proj_b),
     };
     assert_eq!(
-        ClassEgressFence::validate_folder_witness(
+        ClassEgressFence::validate_folder_scope(
             &pinned_auth,
             &space_obj,
             &folder_in_a,
@@ -3619,7 +3579,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         Ok(())
     );
     assert_eq!(
-        ClassEgressFence::validate_folder_witness(
+        ClassEgressFence::validate_folder_scope(
             &pinned_auth,
             &space_obj,
             &folder_in_b,
@@ -3627,77 +3587,36 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         ),
         Err(DomainError::ResourceNotFound)
     );
-    assert_eq!(
-        ClassEgressFence::validate_folder_bucket_witness(
-            &pinned_auth,
-            &space_obj,
-            &notarium_core::ports::FolderBucketEgressWitness {
-                space_id: primary_id.clone(),
-                project: Some(proj_a),
-                verified_incarnation: inc,
-                verified_at_seq: SpaceSeq::ZERO,
-            },
-            &skill_policy
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        ClassEgressFence::validate_folder_bucket_witness(
-            &pinned_auth,
-            &space_obj,
-            &notarium_core::ports::FolderBucketEgressWitness {
-                space_id: primary_id.clone(),
-                project: Some(proj_b),
-                verified_incarnation: inc,
-                verified_at_seq: SpaceSeq::ZERO,
-            },
-            &skill_policy
-        ),
-        Err(DomainError::ResourceNotFound)
-    );
-    // Witness validators must reject mismatched `(space, witness)` space_ids with `SourceMismatch`.
+    // Scope validators must reject mismatched `(space, scope)` space_ids with `SourceMismatch`.
     let other_space_obj = Space {
         id: SpaceId::from_bytes([0x7F; 16]),
         kind: SpaceKind::Personal,
         lifecycle: SpaceLifecycle::Active,
     };
     assert_eq!(
-        ClassEgressFence::validate_note_witness(
+        ClassEgressFence::validate_disclosed_note(
             &human_for_keeper,
             &other_space_obj,
-            &skill_note_witness,
+            &skill_note_ref,
+            &skill_note,
             &skill_policy
         ),
         Err(DomainError::validation(ValidationReason::SourceMismatch))
     );
     assert_eq!(
-        ClassEgressFence::validate_note_bucket_witness(
+        ClassEgressFence::validate_class_scope(
             &human_for_keeper,
             &other_space_obj,
-            &bucket_skill,
+            &class_skill_a,
             &skill_policy
         ),
         Err(DomainError::validation(ValidationReason::SourceMismatch))
     );
     assert_eq!(
-        ClassEgressFence::validate_folder_witness(
+        ClassEgressFence::validate_folder_scope(
             &human_for_keeper,
             &other_space_obj,
             &folder_in_a,
-            &skill_policy
-        ),
-        Err(DomainError::validation(ValidationReason::SourceMismatch))
-    );
-    assert_eq!(
-        ClassEgressFence::validate_folder_bucket_witness(
-            &human_for_keeper,
-            &other_space_obj,
-            &notarium_core::ports::FolderBucketEgressWitness {
-                space_id: primary_id.clone(),
-                project: None,
-                verified_incarnation: inc,
-                verified_at_seq: SpaceSeq::ZERO,
-            },
             &skill_policy
         ),
         Err(DomainError::validation(ValidationReason::SourceMismatch))
@@ -3793,30 +3712,65 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         memory_only_write.folder_mutation_class(&primary_id),
         Err(DomainError::SpaceReadOnly)
     );
+    let space_wide_folder = notarium_core::ports::FolderEgressScope {
+        space_id: primary_id.clone(),
+        project: None,
+    };
+    let space_wide_skill = notarium_core::ports::ClassEgressScope {
+        space_id: primary_id.clone(),
+        project: None,
+        class: DocClass::Skill,
+    };
     assert_eq!(
-        ClassEgressFence::validate_space_wide_witness(&pinned_auth, &space_obj, &skill_policy),
+        ClassEgressFence::validate_folder_scope(
+            &pinned_auth,
+            &space_obj,
+            &space_wide_folder,
+            &skill_policy
+        ),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_space_wide_witness(&human_for_keeper, &space_obj, &skill_policy),
+        ClassEgressFence::validate_folder_scope(
+            &human_for_keeper,
+            &space_obj,
+            &space_wide_folder,
+            &skill_policy
+        ),
         Ok(())
     );
     assert_eq!(
-        ClassEgressFence::validate_skill_space_witness(&no_skill_auth, &space_obj, &skill_policy),
+        ClassEgressFence::validate_class_scope(
+            &no_skill_auth,
+            &space_obj,
+            &space_wide_skill,
+            &skill_policy
+        ),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_skill_space_witness(&pinned_auth, &space_obj, &skill_policy),
+        ClassEgressFence::validate_class_scope(
+            &pinned_auth,
+            &space_obj,
+            &space_wide_skill,
+            &skill_policy
+        ),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_skill_space_witness(&keeper_base, &space_obj, &skill_policy),
+        ClassEgressFence::validate_class_scope(
+            &keeper_base,
+            &space_obj,
+            &space_wide_skill,
+            &skill_policy
+        ),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        ClassEgressFence::validate_skill_space_witness(
+        ClassEgressFence::validate_class_scope(
             &human_for_keeper,
             &space_obj,
+            &space_wide_skill,
             &skill_policy
         ),
         Ok(())
@@ -4044,6 +3998,7 @@ fn normalize_invariants_and_external_narrowing_tiers() {
         class: DocClass::UserDoc,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -4890,6 +4845,7 @@ fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
         note: Some(NoteId::from_bytes([0xE8; 16])),
         ancestor_folders: vec![proj_other.clone()],
         class: DocClass::UserDoc,
+        space_ability: false,
         folder_write_locked: false,
     };
     let out_of_proj_archived = ResourceFacts {
@@ -4984,6 +4940,7 @@ fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
         note: Some(NoteId::from_bytes([0xEA; 16])),
         ancestor_folders: Vec::new(),
         class: DocClass::Profile,
+        space_ability: false,
         folder_write_locked: false,
     };
     assert_eq!(
@@ -5022,6 +4979,7 @@ fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
         note: Some(NoteId::from_bytes([0xEB; 16])),
         ancestor_folders: Vec::new(),
         class: DocClass::EncryptedNote,
+        space_ability: false,
         folder_write_locked: false,
     };
     let readable_unwritable = ResourceFacts {
@@ -5052,5 +5010,667 @@ fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
     assert_eq!(
         blind_memory_caller.authorize_direct_write(&blind_memory, &blind_memory),
         Ok(())
+    );
+}
+
+#[test]
+fn nested_project_membership_and_disclosure_are_exact_but_selection_is_recursive() {
+    let owner = human(SpaceRole::Owner, true);
+    let mut nested = facts(1, DocClass::UserDoc);
+    let project = |id| FolderRef {
+        space_id: nested.space.id.clone(),
+        folder_id: FolderId::from_bytes([id; 16]),
+    };
+    let root = project(3);
+    let team = project(4);
+    let docs = project(5);
+    nested.ancestor_folders = vec![
+        docs.folder_id.clone(),
+        team.folder_id.clone(),
+        root.folder_id.clone(),
+    ];
+    nested.project = Some(docs.folder_id.clone());
+    let mut ordinary = nested.clone();
+    ordinary.project = Some(team.folder_id.clone());
+    let mut history = doc(ordinary.clone());
+    history
+        .bind_current(nested.clone(), Lifecycle::Active)
+        .unwrap();
+    let live = doc(nested.clone());
+    let metadata = live.metadata();
+    let policy = shared_provider_policy(&nested.space.id);
+    let prior = ProviderMessage::Document(
+        ClassEgressFence::provider(doc(ordinary.clone()), &owner, &policy).unwrap(),
+    );
+    let current = ProviderCurrentContent::Note(metadata.clone());
+    assert_eq!(
+        ClassEgressFence::revalidate(&prior, &owner, &policy, &current),
+        Err(DomainError::validation(ValidationReason::SourceMismatch))
+    );
+    let team_auth = owner.restrict_to_project(&team).unwrap();
+    team_auth
+        .authorize_direct_write(&ordinary, &ordinary)
+        .unwrap();
+    assert!(history.explicit_read(&owner).is_ok());
+    let docs_auth = owner.restrict_to_project(&docs).unwrap();
+    // The original placement of a superseded head gates access, but
+    // the structural search filter matches the selected and live paths.
+    let mut previous = ordinary.clone();
+    previous.ancestor_folders.remove(0);
+    previous.note = Some(metadata.reference().note_id.clone());
+    let mut selected = metadata.clone();
+    selected.bind_original(previous, Lifecycle::Active).unwrap();
+    assert!(selected.in_project_subtree(&docs, &owner));
+    assert!(!selected.in_project_subtree(&docs, &docs_auth));
+    assert!(!selected.in_project(&docs));
+    assert!(live.path_requires_space_wide(&owner));
+    assert!(!metadata.path_requires_space_wide(&docs_auth));
+    assert!(!doc(ordinary.clone()).path_requires_space_wide(&owner));
+    let mut branch = BranchEgressScope::default();
+    branch.record_note_metadata(&metadata);
+    assert!(branch.folder_scopes.is_empty());
+    // Defensive check: `record_note_metadata` conservatively inserts Active
+    // `DocClass::Skill` notes into `disclosed_notes` instead of silently dropping
+    // them or adding `class_scopes(Skill)`.
+    let mut skill_placement = ordinary.clone();
+    skill_placement.class = DocClass::Skill;
+    skill_placement.note = Some(NoteId::from_bytes([0x51; 16]));
+    let skill_meta = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: skill_placement.space.id.clone(),
+            note_id: NoteId::from_bytes([0x51; 16]),
+        },
+        RevisionId::from_bytes([0x52; 16]),
+        skill_placement,
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x53; 32]),
+    )
+    .unwrap();
+    let mut skill_branch = BranchEgressScope::default();
+    skill_branch.record_note_metadata(&skill_meta);
+    assert!(
+        skill_branch
+            .disclosed_notes
+            .contains(skill_meta.reference())
+    );
+    assert!(
+        !skill_branch
+            .class_scopes
+            .iter()
+            .any(|c| c.class == DocClass::Skill)
+    );
+    branch.record_note_document(&history);
+    assert!(
+        branch
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: nested.space.id.clone(),
+                project: None,
+            })
+    );
+    for project in [&root, &team, &docs] {
+        let auth = owner.restrict_to_project(project).unwrap();
+        let exact = project == &docs;
+        assert!(metadata.in_project_subtree(project, &owner));
+        assert_eq!(metadata.in_project_subtree(project, &auth), exact);
+        assert_eq!(metadata.in_project_subtree(project, &docs_auth), exact);
+        assert_eq!(current.in_project(project), exact);
+        assert_eq!(auth.can_view_resource(&nested).is_ok(), exact);
+        assert_eq!(auth.authorize_direct_write(&nested, &nested).is_ok(), exact);
+        assert_eq!(
+            ClassEgressFence::provider(live.clone(), &auth, &policy).is_ok(),
+            exact
+        );
+        assert_eq!(
+            auth.can_view_chat(&nested.space, nested.project.as_ref(), false)
+                .is_ok(),
+            exact,
+        );
+        assert_eq!(
+            auth.authorize_direct_write(&ordinary, &nested),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert_eq!(
+            auth.authorize_direct_write(&nested, &ordinary),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert!(!history.in_project(project));
+        assert_eq!(
+            history.explicit_read(&auth),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert!(ClassEgressFence::provider(history.clone(), &auth, &policy).is_err());
+    }
+}
+
+#[test]
+fn a_root_project_pin_excludes_space_services_and_space_metadata() {
+    use notarium_core::ports::FolderEgressScope;
+
+    let owner = human(SpaceRole::Owner, true);
+    let mut resource = facts(1, DocClass::AgentMemory);
+    let space = resource.space.clone();
+    let root = FolderRef {
+        space_id: space.id.clone(),
+        folder_id: resource.ancestor_folders[0].clone(),
+    };
+    let pinned = owner.restrict_to_project(&root).unwrap();
+    assert!(
+        pinned
+            .check_folder_read(&space, Some(&root.folder_id))
+            .is_ok()
+    );
+    assert_eq!(
+        pinned.check_space_wide_read(&space),
+        Err(DomainError::ResourceNotFound)
+    );
+    for class in [DocClass::AgentMemory, DocClass::Profile, DocClass::Skill] {
+        let mut resource = facts(1, class);
+        if class == DocClass::Skill {
+            resource
+                .ancestor_folders
+                .insert(0, FolderId::from_bytes([8; 16]));
+        }
+        let service = doc(resource.clone());
+        assert!(!service.metadata().in_project_subtree(&root, &owner));
+        assert!(!service.in_project(&root));
+        assert_eq!(
+            service.explicit_read(&pinned),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert_eq!(
+            pinned.authorize_direct_write(&resource, &resource),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert!(service.explicit_read(&owner).is_ok());
+    }
+    resource.project = Some(root.folder_id.clone());
+    pinned.authorize_direct_write(&resource, &resource).unwrap();
+    assert!(doc(resource).metadata().in_project_subtree(&root, &pinned));
+
+    let history = HistoryScope {
+        space_id: space.id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([1; 16]),
+    };
+    let policy = shared_provider_policy(&space.id);
+    let digest = ContentDigest::from_bytes([1; 32]);
+    let child = FolderId::from_bytes([9; 16]);
+    for current in [
+        ProviderCurrentContent::Space {
+            history: history.clone(),
+            space: space.clone(),
+            digest,
+        },
+        ProviderCurrentContent::SpaceProjects {
+            history: history.clone(),
+            space: space.clone(),
+            digest,
+        },
+        ProviderCurrentContent::Folder {
+            history,
+            reference: FolderRef {
+                space_id: space.id.clone(),
+                folder_id: child.clone(),
+            },
+            revision: RevisionId::from_bytes([2; 16]),
+            digest,
+            space: space.clone(),
+            lifecycle: Lifecycle::Active,
+            project: Some(child.clone()),
+            ancestor_folders: vec![child, root.folder_id.clone()],
+            ancestor_revisions: vec![
+                RevisionId::from_bytes([2; 16]),
+                RevisionId::from_bytes([3; 16]),
+            ],
+        },
+    ] {
+        assert!(!current.in_project(&root));
+        let content = CanonicalMetadataContent::from_canonical(current, "metadata".into()).unwrap();
+        assert_eq!(
+            ClassEgressFence::mcp_metadata(&content, &pinned),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert!(ClassEgressFence::provider_metadata(content.clone(), &pinned, &policy).is_err());
+        assert!(ClassEgressFence::provider_metadata(content, &owner, &policy).is_ok());
+    }
+    let old = FolderEgressScope {
+        space_id: root.space_id.clone(),
+        project: None,
+    };
+    assert!(!old.matches_project(&root));
+    assert_eq!(
+        ClassEgressFence::validate_folder_scope(&pinned, &space, &old, &policy),
+        Err(DomainError::ResourceNotFound)
+    );
+}
+
+#[test]
+fn visible_paths_keep_the_project_leaf_and_hide_every_parent_above_it() {
+    let owner = human(SpaceRole::Owner, true);
+    let mut note = facts(1, DocClass::UserDoc);
+    let space = &note.space.id;
+    let [api, docs, team, company, root] =
+        [1u8, 2, 3, 4, 5].map(|id| FolderId::from_bytes([id; 16]));
+    let pin = |id: &FolderId| {
+        owner
+            .restrict_to_project(&FolderRef {
+                space_id: space.clone(),
+                folder_id: id.clone(),
+            })
+            .unwrap()
+    };
+    let nested = pin(&docs);
+    let flat = pin(&company);
+    let root_only = pin(&root);
+    note.project = Some(docs.clone());
+    note.ancestor_folders = vec![api.clone(), docs.clone(), team, company, root];
+    let chain = &note.ancestor_folders;
+    let path = "Company/Équipe/Docs/api/note.md";
+    assert_eq!(owner.visible_note_path(&note, path).unwrap(), path);
+    assert_eq!(
+        nested.visible_note_path(&note, path).unwrap(),
+        "Docs/api/note.md"
+    );
+    assert_eq!(nested.visible_ancestor_count(space, chain).unwrap(), 2);
+    assert_eq!(
+        nested
+            .visible_folder_path(space, &chain[1..], "Company/Équipe/Docs")
+            .unwrap(),
+        "Docs"
+    );
+    assert_eq!(
+        nested.visible_folder_path(space, &chain[2..], "Company/Équipe"),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        nested.visible_folder_path(space, &chain[1..], "Docs"),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        root_only
+            .visible_folder_path(space, &chain[4..], "")
+            .unwrap(),
+        ""
+    );
+    assert_eq!(
+        flat.visible_folder_path(space, &chain[3..], "Company")
+            .unwrap(),
+        "Company"
+    );
+    assert_eq!(
+        root_only.visible_note_path(&note, path),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        flat.visible_note_path(&note, path),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    let mut skill = facts(1, DocClass::Skill);
+    skill.space_ability = true;
+    skill.ancestor_folders = vec![FolderId::from_bytes([6; 16]), chain[4].clone()];
+    skill.note = Some(NoteId::from_bytes([7; 16]));
+    let approved = NoteRef {
+        space_id: space.clone(),
+        note_id: skill.note.clone().unwrap(),
+    };
+    let keeper = owner
+        .for_keeper(
+            AgentRunId::from_bytes([8; 16]),
+            space.clone(),
+            Some(docs),
+            [approved].into(),
+        )
+        .unwrap();
+    let skill_path = ".abilities/example.md";
+    assert_eq!(
+        keeper.visible_note_path(&skill, skill_path).unwrap(),
+        skill_path
+    );
+    assert_eq!(
+        nested.visible_note_path(&skill, skill_path),
+        Err(DomainError::ResourceNotFound)
+    );
+}
+
+#[test]
+fn folder_proof_cannot_carry_a_hidden_parent_across_a_scope_change() {
+    let owner = human(SpaceRole::Owner, true);
+    let space = facts(1, DocClass::UserDoc).space;
+    let docs = FolderRef {
+        space_id: space.id.clone(),
+        folder_id: FolderId::from_bytes([7; 16]),
+    };
+    let pinned = owner.restrict_to_project(&docs).unwrap();
+    let policy = shared_provider_policy(&space.id);
+    let proof = |wide: bool| {
+        let mut ancestors = vec![docs.folder_id.clone()];
+        let path = if wide {
+            ancestors.extend([FolderId::from_bytes([6; 16]), FolderId::from_bytes([5; 16])]);
+            "Team/Docs"
+        } else {
+            "Docs"
+        };
+        let current = ProviderCurrentContent::Folder {
+            history: HistoryScope {
+                space_id: space.id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([1; 16]),
+            },
+            reference: docs.clone(),
+            revision: RevisionId::from_bytes([2; 16]),
+            digest: ContentDigest::from_bytes([3; 32]),
+            space: space.clone(),
+            lifecycle: Lifecycle::Active,
+            project: Some(docs.folder_id.clone()),
+            ancestor_revisions: vec![RevisionId::from_bytes([2; 16]); ancestors.len()],
+            ancestor_folders: ancestors,
+        };
+        CanonicalMetadataContent::from_canonical(current, path.into()).unwrap()
+    };
+    let full = proof(true);
+    let clipped = proof(false);
+    assert_eq!(full.current().origin(), clipped.current().origin());
+    assert_eq!(
+        ClassEgressFence::mcp_metadata(&clipped, &pinned).unwrap(),
+        "Docs"
+    );
+    assert_eq!(
+        ClassEgressFence::mcp_metadata(&full, &pinned),
+        Err(DomainError::ResourceNotFound)
+    );
+    let broad_message = ProviderMessage::Metadata(
+        ClassEgressFence::provider_metadata(full, &owner, &policy).unwrap(),
+    );
+    assert!(!broad_message.in_project(&docs));
+    assert_eq!(
+        ClassEgressFence::revalidate(&broad_message, &pinned, &policy, clipped.current()),
+        Err(DomainError::ResourceNotFound)
+    );
+    let pinned_message = ProviderMessage::Metadata(
+        ClassEgressFence::provider_metadata(clipped.clone(), &pinned, &policy).unwrap(),
+    );
+    assert!(pinned_message.in_project(&docs));
+    ClassEgressFence::revalidate(&pinned_message, &pinned, &policy, clipped.current()).unwrap();
+    let mut branch = BranchEgressScope::default();
+    branch.record_provider_message(&pinned_message);
+    assert!(
+        !branch
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.id.clone(),
+                project: None,
+            })
+    );
+    branch.record_provider_message(&broad_message);
+    assert!(
+        branch
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.id.clone(),
+                project: None,
+            })
+    );
+}
+
+#[test]
+fn only_search_indexing_can_export_canonical_ancestor_ids() {
+    let mut resource = facts(1, DocClass::UserDoc);
+    let project = FolderRef {
+        space_id: resource.space.id.clone(),
+        folder_id: FolderId::from_bytes([6; 16]),
+    };
+    resource.project = Some(project.folder_id.clone());
+    resource
+        .ancestor_folders
+        .insert(0, project.folder_id.clone());
+    let auth = human(SpaceRole::Owner, true)
+        .restrict_to_project(&project)
+        .unwrap();
+    let snapshot = doc(resource.clone());
+    let content = ClassEgressFence::search(snapshot.clone(), &auth).unwrap();
+    assert_eq!(
+        content
+            .into_recorded_ancestor_folders(&ServiceAuthority::admit(ServicePurpose::Projection)),
+        Err(DomainError::validation(ValidationReason::InvalidAuthority))
+    );
+    let authority = ServiceAuthority::admit(ServicePurpose::Search);
+    let content = ClassEgressFence::index_for_search(snapshot, &authority).unwrap();
+    assert_eq!(
+        content.into_recorded_ancestor_folders(&authority).unwrap(),
+        resource.ancestor_folders
+    );
+}
+
+#[test]
+fn authorize_space_owner_enforces_human_owner_active_and_non_instance() {
+    let active_shared = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let active_personal = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Personal,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let archived = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Archived,
+    };
+    let instance_space = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Instance,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let missing_space = Space {
+        id: SpaceId::from_bytes([99; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let missing_instance_space = Space {
+        id: SpaceId::from_bytes([98; 16]),
+        kind: SpaceKind::Instance,
+        lifecycle: SpaceLifecycle::Active,
+    };
+
+    let owner = human(SpaceRole::Owner, true);
+    owner.authorize_space_owner(&active_shared).unwrap();
+    owner.authorize_space_owner(&active_personal).unwrap();
+    assert_eq!(
+        owner.authorize_space_owner(&archived),
+        Err(DomainError::SpaceReadOnly)
+    );
+    assert_eq!(
+        owner.authorize_space_owner(&instance_space),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        owner.authorize_space_owner(&missing_space),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        owner.authorize_space_owner(&missing_instance_space),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        human(SpaceRole::Editor, true).authorize_space_owner(&archived),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        human(SpaceRole::Viewer, true).authorize_space_owner(&archived),
+        Err(DomainError::AccessDenied)
+    );
+
+    let instance_marked = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([1; 16]),
+            GrantId::from_bytes([1; 16]),
+            grants(SpaceRole::Owner),
+            true,
+        )
+        .with_human_management(true)
+        .with_instance_space(Some(active_shared.id.clone())),
+    );
+    assert_eq!(
+        instance_marked.authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+
+    let project = FolderRef {
+        space_id: active_shared.id.clone(),
+        folder_id: FolderId::from_bytes([7; 16]),
+    };
+    let pinned = owner.restrict_to_project(&project).unwrap();
+    assert_eq!(
+        pinned.authorize_space_owner(&active_shared),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    assert_eq!(
+        human(SpaceRole::Editor, true).authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        human(SpaceRole::Viewer, true).authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+
+    let pat = human(SpaceRole::Owner, true)
+        .for_pat(grants(SpaceRole::Owner))
+        .unwrap();
+    assert_eq!(
+        pat.authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+
+    let tainted = human(SpaceRole::Owner, true);
+    tainted.taint().mark_external_read();
+    assert_eq!(
+        tainted.authorize_space_owner(&active_shared),
+        Err(DomainError::CrossSpaceTainted)
+    );
+}
+
+#[test]
+fn canonical_metadata_content_in_project_rejects_exposed_parent_ancestors() {
+    let space = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let root = FolderId::from_bytes([10; 16]);
+    let secret_parent = FolderId::from_bytes([11; 16]);
+    let project_id = FolderId::from_bytes([12; 16]);
+    let sub = FolderId::from_bytes([13; 16]);
+    let project = FolderRef {
+        space_id: space.id.clone(),
+        folder_id: project_id.clone(),
+    };
+    let history = HistoryScope {
+        space_id: space.id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([2; 16]),
+    };
+
+    let exposed = CanonicalMetadataContent::from_canonical(
+        ProviderCurrentContent::Folder {
+            reference: FolderRef {
+                space_id: space.id.clone(),
+                folder_id: sub.clone(),
+            },
+            history: history.clone(),
+            revision: RevisionId::from_bytes([3; 16]),
+            digest: ContentDigest::from_bytes([7; 32]),
+            lifecycle: Lifecycle::Active,
+            project: Some(project_id.clone()),
+            ancestor_folders: vec![sub.clone(), project_id.clone(), secret_parent, root],
+            ancestor_revisions: vec![
+                RevisionId::from_bytes([3; 16]),
+                RevisionId::from_bytes([4; 16]),
+                RevisionId::from_bytes([5; 16]),
+                RevisionId::from_bytes([6; 16]),
+            ],
+            space: space.clone(),
+        },
+        r#"{"path":"secret/alpha/sub"}"#.into(),
+    )
+    .unwrap();
+    assert!(
+        exposed.current().in_project(&project),
+        "raw placement still lies inside project"
+    );
+    assert!(
+        !exposed.in_project(&project),
+        "metadata payload exposing ancestors above project must fail CanonicalMetadataContent::in_project"
+    );
+
+    let confined = CanonicalMetadataContent::from_canonical(
+        ProviderCurrentContent::Folder {
+            reference: FolderRef {
+                space_id: space.id.clone(),
+                folder_id: sub.clone(),
+            },
+            history,
+            revision: RevisionId::from_bytes([3; 16]),
+            digest: ContentDigest::from_bytes([7; 32]),
+            lifecycle: Lifecycle::Active,
+            project: Some(project_id.clone()),
+            ancestor_folders: vec![sub, project_id],
+            ancestor_revisions: vec![
+                RevisionId::from_bytes([3; 16]),
+                RevisionId::from_bytes([4; 16]),
+            ],
+            space,
+        },
+        r#"{"path":"alpha/sub"}"#.into(),
+    )
+    .unwrap();
+    assert!(
+        confined.in_project(&project),
+        "project-confined folder metadata must pass CanonicalMetadataContent::in_project"
+    );
+}
+
+#[test]
+fn ability_mute_and_version_reject_unknown_fields() {
+    use notarium_core::ports::{AbilityIdentity, AbilityScope, AbilityVersion, SetAbilityMute};
+
+    let valid_version = serde_json::json!({
+        "scope": AbilityScope::System,
+        "revision": RevisionId::from_bytes([1; 16]),
+    });
+    let parsed_version: AbilityVersion = serde_json::from_value(valid_version).unwrap();
+    assert_eq!(parsed_version.scope, AbilityScope::System);
+
+    let extra_version = serde_json::json!({
+        "scope": AbilityScope::System,
+        "revision": RevisionId::from_bytes([1; 16]),
+        "legacy": true,
+    });
+    assert!(
+        serde_json::from_value::<AbilityVersion>(extra_version).is_err(),
+        "AbilityVersion must reject unknown fields"
+    );
+
+    let valid_mute = serde_json::json!({
+        "ability": AbilityIdentity::System { name: "helper".into() },
+        "muted": true,
+        "expected": {
+            "scope": AbilityScope::System,
+            "revision": RevisionId::from_bytes([2; 16]),
+        },
+    });
+    let parsed_mute: SetAbilityMute = serde_json::from_value(valid_mute).unwrap();
+    assert!(parsed_mute.muted);
+
+    let legacy_mute = serde_json::json!({
+        "ability": AbilityIdentity::System { name: "helper".into() },
+        "muted": true,
+        "expected": null,
+        "expected_revision": RevisionId::from_bytes([2; 16]),
+    });
+    assert!(
+        serde_json::from_value::<SetAbilityMute>(legacy_mute).is_err(),
+        "SetAbilityMute must reject legacy expected_revision field"
     );
 }

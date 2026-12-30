@@ -463,7 +463,7 @@ async fn pg_chat_staging_releases_the_locked_session_on_cancel() {
 
 #[tokio::test]
 async fn local_chat_staging_cannot_publish_after_cancellation_or_lease_turnover() {
-    use notarium_canonical::chats::preparation_test::pause_once;
+    use notarium_canonical::test_pause::pause_once;
     use tokio::sync::Barrier;
 
     let root = TempDataRoot::new("local-chat-stage");

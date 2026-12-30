@@ -106,7 +106,7 @@ pub(super) async fn align_for_handoff(
         let active = active_plain(&target)?;
         // Isolated (degree-0) notes legitimately carry `None` cluster membership;
         // missing note identity across aligned cuts remains an error.
-        let inherited = |dense| -> Result<Option<crate::index::ClusterKey<'_>>, PortError> {
+        let inherited = |dense| -> Result<Option<crate::index::ClusterKey>, PortError> {
             let note = graph.note_id_str(dense).ok_or_else(invalid_cluster)?;
             let old = source.lookup_str(note).ok_or_else(invalid_cluster)?;
             Ok(source.cluster_key(old))
@@ -229,6 +229,7 @@ pub(super) async fn load_clusters(
                 .ok_or_else(invalid_cluster)?;
             if bitmap.cardinality() != row.member_count
                 || bitmap.get_serialized_size_in_bytes::<Portable>() != row.members_roaring.len()
+                || bitmap.maximum().is_some_and(|max| max >= node_count)
             {
                 return Err(invalid_cluster());
             }
@@ -372,7 +373,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let path = root.space_fast_index(generation, &scope.space_id, seq);
+        let path = root.space_fast_index_with_nonce(
+            generation,
+            &scope.space_id,
+            seq,
+            "00000000000000000000000000000001",
+        );
         let mut builder = FastIndexBuilder::default();
         builder.reserve_dense(2, 0);
         let (base, _) = builder

@@ -107,6 +107,7 @@ async fn vault_move_rechecks_the_active_lease_in_the_writer() {
             ctx.clone(),
             &binding,
             original.clone(),
+            Vec::new(),
             VaultPath {
                 relative: "target.md".into(),
                 key: "target.md".into(),
@@ -326,13 +327,11 @@ async fn hold_git_lock(fixture: &Fixture, status: &mut watch::Receiver<VaultStat
     lock
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_a_folder_name_skips_removed_arrivals() {
     release_arrivals(false).await;
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_a_folder_name_skips_arrivals_moved_with_their_directory() {
     tokio::time::timeout(Duration::from_secs(20), release_arrivals(true))
@@ -340,14 +339,13 @@ async fn releasing_a_folder_name_skips_arrivals_moved_with_their_directory() {
         .expect("moving the directory must release its former conflicts");
 }
 
-#[cfg(target_os = "linux")]
 async fn release_arrivals(move_group: bool) {
+    use notarium_core::ports::{DeleteDisposition, DeleteNote};
     use notarium_vault::ConflictReason;
 
     let fixture = Fixture::open().await;
     let owner = fixture.create("taken", 101).await;
-    let occupied = fixture.root.join("taken.md");
-    let folder = fixture.root.join("taken");
+    let folder = fixture.root.join("taken.md");
     let group = if move_group {
         folder.join("group")
     } else {
@@ -356,7 +354,14 @@ async fn release_arrivals(move_group: bool) {
     fs::create_dir_all(&group).unwrap();
     let worker = fixture.start().await;
     let mut status = worker.status();
-    ready(&mut status, |_| disk_id(&occupied).as_ref() == Some(&owner)).await;
+    // Directory `taken.md/` prevents materializing note `taken` at `taken.md`.
+    ready(&mut status, |state| {
+        state
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "taken.md" && issue.reason == ConflictReason::NameCollision)
+    })
+    .await;
 
     let removed: Vec<_> = (0..16).map(|i| group.join(format!("{i}.md"))).collect();
     let live = folder.join("live.md");
@@ -364,7 +369,7 @@ async fn release_arrivals(move_group: bool) {
         fs::write(path, "# Arrival\n").unwrap();
     }
     let blocked = ready(&mut status, |state| {
-        state.conflicts.len() == removed.len() + 1
+        state.conflicts.len() == removed.len() + 2
     })
     .await;
     assert!(
@@ -396,15 +401,41 @@ async fn release_arrivals(move_group: bool) {
         for path in &removed {
             fs::remove_file(path).unwrap();
         }
-        ready(&mut status, |state| state.conflicts.len() == 1).await
+        ready(&mut status, |state| state.conflicts.len() == 2).await
     };
-    assert_eq!(before.conflicts.len(), 1, "{before:?}");
-    assert_eq!(before.conflicts[0].path, "taken/live.md");
+    assert_eq!(before.conflicts.len(), 2, "{before:?}");
+    assert!(
+        before
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "taken.md" && issue.reason == ConflictReason::NameCollision)
+    );
+    assert!(before.conflicts.iter().any(|issue| {
+        issue.path == "taken.md/live.md" && issue.reason == ConflictReason::NameCollision
+    }));
     assert_eq!(disk_id(&live), None);
 
-    // The remaining import proves that the worker drained the waiting group.
-    fs::remove_file(occupied).unwrap();
-    let settled = ready(&mut status, |_| disk_id(&live).is_some()).await;
+    // Trashing the canonical owner releases `taken.md` and proves that the worker
+    // drained the removed/moved arrivals from the waiting group.
+    fixture
+        .store
+        .delete_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 102),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: owner,
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let settled = ready(&mut status, |state| {
+        state.conflicts.is_empty() && disk_id(&live).is_some()
+    })
+    .await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     let checks = settled.work.path_checks - before.work.path_checks;
     assert!(checks < removed.len() as u64, "{checks} path checks");

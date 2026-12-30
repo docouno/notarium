@@ -1882,16 +1882,13 @@ async fn interactive_management_and_account_guards(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project_ok.space_id.clone(), project_ok.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "project".into(),
-            folder: project_ok.clone(),
-            name: "Allowed project".into(),
-        },
+        project_info(project_ok.clone(), "Allowed project", "project"),
     );
     fixture.catalog.folder_entries.lock().unwrap().insert(
         (project_ok.space_id.clone(), project_ok.folder_id.clone()),
         CatalogFolder {
             reference: project_ok.clone(),
+            project: Some(project_ok.folder_id.clone()),
             space: shared.space.clone(),
             lifecycle: Lifecycle::Active,
             ancestor_folders: vec![],
@@ -1935,9 +1932,11 @@ async fn interactive_management_and_account_guards(pg: bool) {
                 class: DocClass::Skill,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
             },
+            fixed_memory: false,
         },
     );
 
@@ -1990,7 +1989,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
                     input: SetAbilityMute {
                         ability: ability_ref.identity,
                         muted: true,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -2349,6 +2348,72 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
         0
     );
 
+    // No-op `set-account-disabled` when a prior principal revocation is still
+    // pending in the outbox must succeed and flush the pending event, while a
+    // corrupted replay claiming non-empty command-owned events on an unchanged
+    // account revision must fail closed with `InvalidState`.
+    let second_rev = service
+        .account(actor.clone(), second.account.id.clone())
+        .await
+        .unwrap()
+        .revision;
+    fixture.revoker.fail.store(true, Ordering::SeqCst);
+    unknown(
+        service
+            .set_disabled(
+                actor.clone(),
+                AccountMutation {
+                    identity: command(&owner.id, &second.account.id, 97, second_rev),
+                    input: SetAccountDisabled {
+                        account: second.account.id.clone(),
+                        disabled: true,
+                    },
+                },
+            )
+            .await,
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        1
+    );
+    let disabled_rev = service
+        .account(actor.clone(), second.account.id.clone())
+        .await
+        .unwrap()
+        .revision;
+    assert!(disabled_rev > second_rev);
+    fixture.revoker.fail.store(false, Ordering::SeqCst);
+    let noop_disable_cmd = AccountMutation {
+        identity: command(&owner.id, &second.account.id, 98, disabled_rev),
+        input: SetAccountDisabled {
+            account: second.account.id.clone(),
+            disabled: true,
+        },
+    };
+    let noop_commit = service
+        .set_disabled(actor.clone(), noop_disable_cmd.clone())
+        .await
+        .expect(
+            "no-op set-account-disabled with pending principal revocation must succeed and flush",
+        );
+    assert_eq!(noop_commit.revision, disabled_rev);
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        0,
+        "no-op set-account-disabled must deliver the pending principal revocation"
+    );
+    let noop_replay = service
+        .set_disabled(actor.clone(), noop_disable_cmd)
+        .await
+        .expect("intact no-op set-account-disabled replay must succeed");
+    assert!(noop_replay.replayed);
+
     // Explicitly project-pinned callers must be rejected from space management
     // and from global/instance ability mutes even when targeting an unpinned Space.
     let personal_space = owner.personal_space.clone().expect("personal space");
@@ -2383,7 +2448,7 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
                             name: "research".into(),
                         },
                         muted: true,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )
@@ -2409,7 +2474,7 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
                             },
                         },
                         muted: true,
-                        expected_revision: None
+                        expected: None,
                     },
                 },
             )

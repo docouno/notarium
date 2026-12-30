@@ -180,6 +180,25 @@ pub(crate) fn folder_lifecycle(tag: u8) -> Option<Lifecycle> {
     }
 }
 
+/// Exactly one permission partition per retained note. FolderSubtree remains
+/// independent so a Space reader can still select nested project contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotePartition {
+    NearestProject(u32),
+    UnassignedOrdinary,
+    SpaceService,
+}
+
+impl From<NotePartition> for PostingKey {
+    fn from(partition: NotePartition) -> Self {
+        match partition {
+            NotePartition::NearestProject(folder) => Self::NearestProject(folder),
+            NotePartition::UnassignedOrdinary => Self::UnassignedOrdinary,
+            NotePartition::SpaceService => Self::SpaceService,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PostingKey {
     Active,
@@ -189,6 +208,10 @@ pub enum PostingKey {
     DocClass(DocClass),
     FolderDirect(u32),
     FolderSubtree(u32),
+    NearestProject(u32),
+    UnassignedOrdinary,
+    SpaceService,
+    CoverNotes,
     Tag(String),
     FieldOk(String),
     FieldBad(String),
@@ -198,6 +221,17 @@ pub enum PostingKey {
 }
 
 impl PostingKey {
+    pub(super) fn structural(&self) -> bool {
+        matches!(
+            self,
+            Self::FolderSubtree(_)
+                | Self::NearestProject(_)
+                | Self::UnassignedOrdinary
+                | Self::SpaceService
+                | Self::CoverNotes
+        )
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         match self {
             Self::Active => vec![1],
@@ -207,6 +241,10 @@ impl PostingKey {
             Self::DocClass(class) => vec![5, class_tag(*class)],
             Self::FolderDirect(folder) => encode_fixed(6, &folder.to_be_bytes()),
             Self::FolderSubtree(folder) => encode_fixed(7, &folder.to_be_bytes()),
+            Self::NearestProject(folder) => encode_fixed(8, &folder.to_be_bytes()),
+            Self::UnassignedOrdinary => vec![8, 0],
+            Self::SpaceService => vec![8, 1],
+            Self::CoverNotes => vec![15],
             Self::Tag(tag) => encode_fixed(9, tag.as_bytes()),
             Self::FieldOk(key) => encode_fixed(10, key.as_bytes()),
             Self::FieldBad(key) => encode_fixed(11, key.as_bytes()),
@@ -404,6 +442,7 @@ pub struct IndexNote<'a> {
     pub id: &'a NoteId,
     pub header: NoteSortHeader,
     pub ancestors: &'a [u32],
+    pub partition: NotePartition,
     pub trashed_ancestor: bool,
     pub fields: &'a BTreeMap<String, FieldObservation<FieldValue>>,
     pub tags: &'a [String],
@@ -433,6 +472,7 @@ impl IndexNote<'_> {
         };
         add(lifecycle);
         add(PostingKey::DocClass(self.header.doc_class));
+        add(self.partition.into());
         let parent = self.header.parent_dense_folder_id;
         add(PostingKey::FolderDirect(parent));
         add(PostingKey::FolderSubtree(parent));

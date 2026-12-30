@@ -24,6 +24,20 @@ use std::{
 };
 pub static AUTH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+pub fn project_info(folder: FolderRef, name: &str, slug: impl Into<String>) -> ProjectInfo {
+    let project_slug = slug.into();
+    ProjectInfo {
+        folder,
+        name: name.into(),
+        path: project_slug.clone(),
+        project_slug,
+        is_root: false,
+        archived: false,
+        parent_folder_id: Some(FolderId::from_bytes([0; 16])),
+        revision: RevisionId::from_bytes([1; 16]),
+    }
+}
+
 pub fn budget() -> CallBudget {
     CallBudget {
         request: RequestId::from_bytes([1; 16]),
@@ -109,6 +123,8 @@ pub struct Catalog {
     pub abilities_calls: AtomicUsize,
     pub project_calls: AtomicUsize,
     pub space_read_fault: AtomicU8,
+    pub advance_on_full_batch: AtomicBool,
+    pub fail_next_visible_notes_batch: Mutex<Option<(usize, PortError)>>,
     pub space_reads: AtomicUsize,
     lifecycle_receipts:
         Mutex<BTreeMap<CommandKey, (ContentDigest, HistoryScope, SpaceLifecycle, CatalogSpace)>>,
@@ -118,7 +134,7 @@ pub struct Catalog {
     pub note_entries: Mutex<BTreeMap<(SpaceId, NoteId), CatalogNote>>,
     pub folder_entries: Mutex<BTreeMap<(SpaceId, FolderId), CatalogFolder>>,
     pub pin_deadline: Mutex<Option<std::time::Instant>>,
-    pub memory_calls: AtomicUsize,
+    pub memory_parent_override: Mutex<Option<FolderId>>,
 }
 struct TestSchedulePin {
     history: HistoryScope,
@@ -226,6 +242,7 @@ impl ControlCatalogPort for Catalog {
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
         Box::pin(async move {
@@ -235,6 +252,10 @@ impl ControlCatalogPort for Catalog {
                 .values()
                 .filter(|value| {
                     value.folder.space_id == ctx.scope().space_id
+                        && visibility.includes(value.archived)
+                        && ctx
+                            .auth()
+                            .can_access_project(&value.folder.space_id, &value.folder.folder_id)
                         && after
                             .as_ref()
                             .is_none_or(|after| value.folder.folder_id > *after)
@@ -273,6 +294,7 @@ impl ControlCatalogPort for Catalog {
                 class: notarium_core::classes::DocClass::UserDoc,
                 project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             })?;
@@ -282,6 +304,19 @@ impl ControlCatalogPort for Catalog {
                 .get(&(project.space_id.clone(), project.folder_id.clone()))
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound.into())
+        })
+    }
+    fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo> {
+        Box::pin(async move {
+            let project = self
+                .project_entries
+                .lock()
+                .unwrap()
+                .values()
+                .find(|entry| entry.folder.space_id == ctx.scope().space_id && entry.is_root)
+                .map(|entry| entry.folder.clone())
+                .ok_or(DomainError::ResourceNotFound)?;
+            self.project(ctx, project).await
         })
     }
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
@@ -472,6 +507,27 @@ impl ControlCatalogPort for Catalog {
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         Box::pin(async move {
+            let injected = {
+                let mut guard = self.fail_next_visible_notes_batch.lock().unwrap();
+                match guard.as_mut() {
+                    Some((skip, _)) if *skip > 0 => {
+                        *skip -= 1;
+                        None
+                    }
+                    Some(_) => guard.take().map(|(_, error)| error),
+                    None => None,
+                }
+            };
+            if let Some(error) = injected {
+                return Err(error);
+            }
+            if notes.len() == MAX_CATALOG_VISIBILITY_BATCH
+                && self.advance_on_full_batch.swap(false, Ordering::SeqCst)
+            {
+                let mut entries = self.entries.lock().unwrap();
+                let record = &mut entries.get_mut(&notes[0].space_id).unwrap().2;
+                record.last_seq = SpaceSeq::new(record.last_seq.get() + 1).unwrap();
+            }
             // Mirror the production catalog's visibility request limit.
             if notes.len() > MAX_CATALOG_VISIBILITY_BATCH {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -489,17 +545,19 @@ impl ControlCatalogPort for Catalog {
             Ok(out)
         })
     }
-    fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
+    fn locate_notes(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, Vec<CatalogNote>> {
         Box::pin(async move {
             let entries = self.note_entries.lock().unwrap();
+            let mut out = Vec::new();
             for space_id in ctx.auth().spaces().keys() {
                 if let Some(value) = entries.get(&(space_id.clone(), note.clone()))
+                    && value.lifecycle == Lifecycle::Active
                     && ctx.auth().can_view_resource(&value.facts).is_ok()
                 {
-                    return Ok(value.clone());
+                    out.push(value.clone());
                 }
             }
-            Err(DomainError::ResourceNotFound.into())
+            Ok(out)
         })
     }
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder> {
@@ -511,11 +569,8 @@ impl ControlCatalogPort for Catalog {
                 .get(&(folder.space_id, folder.folder_id))
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound)?;
-            ctx.auth().can_view_folder(
-                &value.space,
-                &value.reference.folder_id,
-                &value.ancestor_folders,
-            )?;
+            ctx.auth()
+                .can_view_folder(&value.space, value.project.as_ref())?;
             Ok(value)
         })
     }
@@ -533,11 +588,7 @@ impl ControlCatalogPort for Catalog {
                     && value.lifecycle == Lifecycle::Active
                     && ctx
                         .auth()
-                        .can_view_folder(
-                            &value.space,
-                            &value.reference.folder_id,
-                            &value.ancestor_folders,
-                        )
+                        .can_view_folder(&value.space, value.project.as_ref())
                         .is_ok()
                 {
                     out.insert(folder);
@@ -550,8 +601,8 @@ impl ControlCatalogPort for Catalog {
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        _expected: RevisionId,
-    ) -> PortFuture<'_, ()> {
+        check: FolderWriteCheck,
+    ) -> PortFuture<'_, bool> {
         Box::pin(async move {
             let reference = FolderRef {
                 space_id: ctx.scope().space_id.clone(),
@@ -564,7 +615,10 @@ impl ControlCatalogPort for Catalog {
                 .get(&(reference.space_id.clone(), reference.folder_id.clone()))
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound)?;
-            if value.lifecycle != Lifecycle::Active {
+            if value.lifecycle == Lifecycle::Purged
+                || (matches!(check, FolderWriteCheck::Live(_))
+                    && value.lifecycle != Lifecycle::Active)
+            {
                 return Err(DomainError::ResourceNotFound.into());
             }
             let grant = ctx
@@ -587,13 +641,14 @@ impl ControlCatalogPort for Catalog {
             let resource = ResourceFacts {
                 space: value.space,
                 class,
-                project: None,
+                project: value.project,
                 ancestor_folders: value.ancestor_folders,
+                space_ability: false,
                 folder_write_locked: value.write_locked,
                 note: None,
             };
             ctx.auth().authorize_direct_write(&resource, &resource)?;
-            Ok(())
+            Ok(false)
         })
     }
     fn change_lifecycle(
@@ -634,73 +689,71 @@ impl ControlCatalogPort for Catalog {
     }
     fn inspect_memory_target(
         &self,
-        _: AccountContext,
-        _: MemoryTarget,
-        _: String,
-    ) -> PortFuture<'_, MemoryTargetSnapshot> {
-        Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
-    }
-    fn resolve_or_ensure_memory_target(
-        &self,
         ctx: AccountContext,
         target: MemoryTarget,
         category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget> {
+    ) -> PortFuture<'_, MemoryTargetSnapshot> {
         Box::pin(async move {
-            self.memory_calls.fetch_add(1, Ordering::SeqCst);
-            let (space, ancestors) = match &target {
+            let (entry, parent, ancestors) = match &target {
                 MemoryTarget::User { owner } => {
                     let entries = self.entries.lock().unwrap();
-                    let space = entries
+                    let entry = entries
                         .values()
                         .find(|(id, _, value)| {
                             id == owner && value.space.kind == SpaceKind::Personal
                         })
                         .ok_or(DomainError::ResourceNotFound)?
                         .2
-                        .space
                         .clone();
-                    (space, vec![])
+                    let root = FolderId::from_bytes([0xee; 16]);
+                    (entry, root, vec![])
                 }
                 MemoryTarget::Project { folder } => {
-                    let space = self
+                    let entry = self
                         .entries
                         .lock()
                         .unwrap()
                         .get(&folder.space_id)
                         .ok_or(DomainError::ResourceNotFound)?
                         .2
-                        .space
                         .clone();
-                    (space, vec![folder.folder_id.clone()])
+                    (
+                        entry,
+                        folder.folder_id.clone(),
+                        vec![folder.folder_id.clone()],
+                    )
                 }
             };
             let facts = ResourceFacts {
-                space: space.clone(),
+                space: entry.space.clone(),
                 class: notarium_core::classes::DocClass::AgentMemory,
-                project: None,
+                project: ancestors.first().cloned(),
                 ancestor_folders: ancestors,
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             };
             ctx.auth().authorize_direct_write(&facts, &facts)?;
             let digest = blake3::hash(format!("{target:?}:{category}").as_bytes());
             let reference = NoteRef {
-                space_id: space.id,
+                space_id: entry.space.id,
                 note_id: NoteId::from_bytes(digest.as_bytes()[..16].try_into().unwrap()),
             };
-            self.note_entries.lock().unwrap().insert(
-                (reference.space_id.clone(), reference.note_id.clone()),
-                CatalogNote {
-                    reference: reference.clone(),
-                    lifecycle: Lifecycle::Active,
-                    facts,
+            let effective_parent = self
+                .memory_parent_override
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(parent);
+            Ok(MemoryTargetSnapshot {
+                resolved: ResolvedMemoryTarget {
+                    target,
+                    note: reference,
+                    category,
                 },
-            );
-            Ok(ResolvedMemoryTarget {
-                target,
-                note: reference,
-                category,
+                scope: entry.history,
+                parent: effective_parent,
+                revision: None,
             })
         })
     }
@@ -852,6 +905,17 @@ impl Observer {
             }
             Self::Postgres(c) => {
                 sqlx::query(sql).execute(c).await.unwrap();
+            }
+        }
+    }
+    #[allow(dead_code)]
+    pub async fn execute_with_arg(&mut self, sql: &'static str, arg: &str) {
+        match self {
+            Self::Sqlite(c) => {
+                sqlx::query(sql).bind(arg).execute(c).await.unwrap();
+            }
+            Self::Postgres(c) => {
+                sqlx::query(sql).bind(arg).execute(c).await.unwrap();
             }
         }
     }

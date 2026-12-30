@@ -26,6 +26,19 @@ owner. Initial admission reads the room and its history in one snapshot
 within the caller's budget. After handoff, the peer has its own handshake
 timeout. Autonomous agent and keeper edits enter through canonical commands.
 
+Room admission and durable updates use the note's current nearest project.
+Moving a folder or marking it as a project can change that assignment while
+the note revision stays the same. A peer who loses access receives a policy
+close (1008). The room processes pending membership changes before queued
+frames and checks existing peers against the placement used for a new
+arrival's presence snapshot. It also checks the sender's current access
+before applying an awareness update, even if the notification of a move
+has yet to arrive. The writer rechecks queued updates before admission.
+Recovery can settle the already acknowledged log prefix under its original lease and
+lineage when the former editor no longer has access. An editor admitted in
+the new project sees those edits on joining. Archiving a project alone
+does not change access.
+
 Send binary payloads with `CollabPeerSession::send` and read authorized events
 with `recv`, or call `CollabPeerSession::split` to obtain independent
 `(CollabPeerSender, CollabPeerReceiver)` halves for full-duplex adapters without
@@ -82,8 +95,12 @@ incarnation and lineage epoch received with `LineageReady`. On a mismatch
 the server sends tag 102 and closes with 4409 before state-vector sync. The
 client can use the current Markdown and a verified base revision, when
 available, for a three-way merge. The server verifies the base against the
-same note and Space in the same history. Restore can change the incarnation
-even when a note retains the same numerical lineage.
+same note and Space in the same history. A historical base is confirmed
+only when the reader can see both the recorded and current placements.
+If the advertised head becomes historical while a Ready or Mismatch frame
+is queued, delivery applies the same check to that revision.
+Restore can change the incarnation even when a note retains the same
+numerical lineage.
 
 The peer write sequence starts at 1 and counts accepted write messages on one
 connection. The room update sequence is scoped to the lease. An Editor that

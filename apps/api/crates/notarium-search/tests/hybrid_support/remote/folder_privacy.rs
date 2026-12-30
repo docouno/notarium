@@ -51,7 +51,7 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .await
         .unwrap();
     let id = sample_note_id(tag);
-    let (written, _) = store
+    let (written, revisions) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             lease,
@@ -96,7 +96,10 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
                 &authority,
                 ctx.budget.clone(),
                 scope.clone(),
-                id.clone(),
+                notarium_core::ports::NoteRevision {
+                    note: id.clone(),
+                    revision: revisions[0].1.clone()
+                },
                 None
             )
             .await
@@ -225,8 +228,9 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
             .unwrap();
         let mut view = projection.snapshot.write().unwrap();
         view.folder(parent.clone(), destination.clone());
-        view.advance(moved.receipt.seq());
-        moved.receipt.seq()
+        let seq = moved.receipt().unwrap().seq();
+        view.advance(seq);
+        seq
     };
 
     // The grant starts inside the project. Move the whole subtree back out
@@ -243,7 +247,10 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
                 &authority,
                 ctx.budget.clone(),
                 scope.clone(),
-                id.clone(),
+                notarium_core::ports::NoteRevision {
+                    note: id.clone(),
+                    revision: revisions[0].1.clone()
+                },
                 Some(project.folder_id.clone())
             )
             .await
@@ -275,7 +282,8 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
     assert_eq!(slots(), 1);
     let mut semantic = query("vectorprobe");
     semantic.folder = Some(project.folder_id.clone());
-    let hits = engine.search(ctx.clone(), semantic).await.unwrap().hits;
+    let pinned = ctx.clone().restrict_to_project(&project).unwrap();
+    let hits = engine.search(pinned, semantic).await.unwrap().hits;
     assert_eq!(hits[0].card.title, "Child note");
 
     let before = crate::files(&vector_dir);
@@ -303,7 +311,7 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
             .iter()
             .map(|other| note(other, &folder, "Outside", "irrelevant")),
     );
-    let (added, _) = store
+    let (added, added_revisions) = store
         .commit_synthetic_note_batch_for_test(&scope, lease, &owner, batch)
         .await
         .unwrap();
@@ -374,6 +382,17 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .map(|chunk| chunk.metadata.note.clone())
         .collect();
     assert_eq!(interim, BTreeSet::from([id.clone()]));
+    // An intra-project move ingested while an EmbedBatch is actively in flight
+    // must not trigger an extra remote sweep or re-embed.
+    let intra_move_seq = move_to(&destination).await;
+    latest = latest.max(intra_move_seq);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while layout.search_manifest().unwrap().unwrap().tantivy_seq < intra_move_seq {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+    })
+    .await
+    .unwrap();
     provider.release_part.notify_one();
     ready(latest).await;
     assert_eq!(provider.parts.load(Ordering::SeqCst), baseline + 3);
@@ -433,6 +452,46 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
     assert_eq!(slots(), 0);
     assert_eq!(provider.parts.load(Ordering::SeqCst), baseline + 2);
 
+    // A folder edit can change the nearest project of existing notes. Their
+    // old grant stops matching even though their revisions did not change.
+    let entered = ready(move_to(&project.folder_id).await).await;
+    assert_eq!(slots(), 2);
+    let before_mark = provider.parts.load(Ordering::SeqCst);
+    let marked = crate::hybrid_support::mark_project(&store, &ctx, &child, "nested").await;
+    {
+        let mut view = projection.snapshot.write().unwrap();
+        view.mark_project(&child);
+        view.advance(marked);
+    }
+    for (expected, allowed) in [(&project.folder_id, false), (&child, true)] {
+        assert_eq!(
+            store
+                .can_index_remote_search_note(
+                    &authority,
+                    ctx.budget.clone(),
+                    scope.clone(),
+                    notarium_core::ports::NoteRevision {
+                        note: id.clone(),
+                        revision: added_revisions
+                            .iter()
+                            .find(|(key, _)| key == &id)
+                            .unwrap()
+                            .1
+                            .clone()
+                    },
+                    Some(expected.clone()),
+                )
+                .await
+                .unwrap(),
+            allowed
+        );
+    }
+    let split = ready(marked).await;
+    assert_eq!(split.tantivy_commit, entered.tantivy_commit);
+    assert_eq!(provider.parts.load(Ordering::SeqCst), before_mark);
+    assert_eq!(slots(), 0);
+    assert!(semantic().await.is_empty());
+
     engine.shutdown().await;
     move_from_space_root_into_denied_project(store, root).await;
 }
@@ -490,7 +549,7 @@ async fn move_from_space_root_into_denied_project(store: Arc<CanonicalStore>, ro
         .await
         .unwrap();
     let id = sample_note_id(tag);
-    let (written, _) = store
+    let (written, revisions) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             lease,
@@ -574,27 +633,51 @@ async fn move_from_space_root_into_denied_project(store: Arc<CanonicalStore>, ro
             .unwrap();
         let mut view = projection.snapshot.write().unwrap();
         view.folder(movable.clone(), destination.clone());
-        view.advance(moved.receipt.seq());
-        moved.receipt.seq()
+        let seq = moved.receipt().unwrap().seq();
+        view.advance(seq);
+        seq
     };
 
-    // Moving a folder from the Space root (no enclosing project) into a denied
-    // project while its Space-root grant is held must not leak plaintext to the
-    // remote provider.
-    resolver.hold_grant.store(true, Ordering::SeqCst);
-    move_to(&root_folder).await;
-    tokio::time::timeout(Duration::from_secs(12), resolver.grant_started.notified())
-        .await
-        .unwrap();
-    let entered_denied = move_to(&denied).await;
-    assert!(
-        !store
-            .can_index_remote_search_note(&authority, ctx.budget.clone(), scope.clone(), id, None)
+    // Both a move and a mark can change an unscoped note's project while
+    // the old grant is held. Neither can release the queued plaintext.
+    for mark_root in [false, true] {
+        resolver.hold_grant.store(true, Ordering::SeqCst);
+        move_to(&root_folder).await;
+        tokio::time::timeout(Duration::from_secs(12), resolver.grant_started.notified())
             .await
-            .unwrap()
-    );
-    resolver.release_grant.notify_one();
-    ready(entered_denied).await;
+            .unwrap();
+        let changed = if mark_root {
+            *resolver.deny_project.write().unwrap() = Some(FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: root_folder.clone(),
+            });
+            let seq = crate::hybrid_support::mark_project(&store, &ctx, &root_folder, "home").await;
+            let mut view = projection.snapshot.write().unwrap();
+            view.mark_project(&root_folder);
+            view.advance(seq);
+            seq
+        } else {
+            move_to(&denied).await
+        };
+        assert!(
+            !store
+                .can_index_remote_search_note(
+                    &authority,
+                    ctx.budget.clone(),
+                    scope.clone(),
+                    notarium_core::ports::NoteRevision {
+                        note: id.clone(),
+                        revision: revisions[0].1.clone()
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+        );
+        resolver.release_grant.notify_one();
+        ready(changed).await;
+        assert_eq!(provider.parts.load(Ordering::SeqCst), 0);
+    }
 
     let vector_dir = isolated_root.search(&scope.space_id, SearchIndexKind::Vector);
     let epoch = std::fs::read_dir(&vector_dir)

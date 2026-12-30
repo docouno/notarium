@@ -7,7 +7,7 @@ use notarium_canonical::vault::{VaultHandoff, VaultNote, VaultObservation};
 use notarium_core::{
     classes::DocClass,
     error::PortError,
-    ids::{ContentDigest, NoteId, RevisionId},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId},
     ports::{FilenamePin, RoomFenceState},
 };
 
@@ -26,8 +26,18 @@ use crate::{
 #[derive(Clone, PartialEq, Eq)]
 enum Abandon {
     Done,
+    Recovered,
     ConflictRecorded,
     Active(Option<PathBuf>),
+}
+
+// Degrade an unvalidatable staging slot during recovery to a local conflict.
+fn replay_slot(intent: &Intent) -> Result<Option<PathBuf>, VaultError> {
+    match publication::slot(intent) {
+        Ok(slot) => Ok(Some(slot)),
+        Err(error) if path_error(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl Worker<'_> {
@@ -35,15 +45,16 @@ impl Worker<'_> {
         &mut self,
         expected: Option<VaultObservation>,
         actual: VaultObservation,
+        watch_fence: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<(), VaultError> {
-        self.store
-            .put_vault_observation(
-                self.config.context.clone(),
-                &self.binding,
-                expected.clone(),
-                actual.clone(),
-            )
-            .await?;
+        Box::pin(self.store.put_vault_observation(
+            self.config.context.clone(),
+            &self.binding,
+            expected.clone(),
+            actual.clone(),
+            watch_fence,
+        ))
+        .await?;
         self.clear_move_claims(&actual.note)?;
         if let Some(expected) = expected
             && expected.path.key != actual.path.key
@@ -66,9 +77,50 @@ impl Worker<'_> {
         );
     }
 
+    fn staged_note_intent(&self, old: &VaultObservation) -> Option<Intent> {
+        self.journal
+            .intents_at(Path::new(&old.path.relative))
+            .find(|intent| {
+                matches!(&intent.action, Action::Publish(action)
+                    if action.purpose == PublishPurpose::Note && !action.abandoned
+                        && action.desired.note == old.note && action.staged.is_some())
+            })
+            .cloned()
+    }
+
+    // Keep an installed stage until both names of a move can be withdrawn.
+    fn note_stage_blocked(
+        &mut self,
+        note: &NoteId,
+        path: &Path,
+        installed: impl Fn(&FileStamp) -> bool,
+    ) -> Result<bool, VaultError> {
+        let Some(retire) = self.journal.intents_at(path).find_map(|intent| {
+            if let Action::Publish(action) = &intent.action
+                && action.purpose == PublishPurpose::Note
+                && !action.abandoned
+                && &action.desired.note == note
+                && action.staged.as_ref().is_some_and(&installed)
+            {
+                return Some(&action.retire);
+            }
+            None
+        }) else {
+            return Ok(false);
+        };
+        let retire = retire.as_ref().map(|(path, _)| path.clone());
+        if !self.publication_path_allowed(path)? {
+            return Ok(true);
+        }
+        if let Some(source) = retire {
+            return Ok(!self.publication_path_allowed(&source)?);
+        }
+        Ok(false)
+    }
+
     // A save, move or deletion can invalidate the source of a replacement
     // or rename. None denotes a confirmed absence of the old name.
-    pub(super) fn release_changed_source(
+    pub(super) async fn release_changed_source(
         &mut self,
         id: &NoteId,
         source: &Path,
@@ -95,21 +147,33 @@ impl Worker<'_> {
             })
             .cloned()
             .collect();
+        if !pending.is_empty()
+            && let Some(stamp) = stamp
+            && self.note_stage_blocked(id, source, |stage| same_file_content(stage, stamp))?
+        {
+            return Ok(false);
+        }
         for mut intent in pending {
-            match self.abandon_preparation(&mut intent)? {
-                Abandon::Done => {}
-                Abandon::ConflictRecorded => return Ok(false),
-                Abandon::Active(preserved) => {
-                    self.conflict(
-                        &intent.target,
-                        ConflictReason::UnresolvedPublication,
-                        preserved,
-                    )?;
-                    return Ok(false);
-                }
+            if !self.release_note_intent(&mut intent).await? {
+                return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    async fn release_note_intent(&mut self, intent: &mut Intent) -> Result<bool, VaultError> {
+        match self.abandon_intent(intent).await? {
+            Abandon::Done | Abandon::Recovered => Ok(true),
+            Abandon::ConflictRecorded => Ok(false),
+            Abandon::Active(preserved) => {
+                self.conflict(
+                    &intent.target,
+                    ConflictReason::UnresolvedPublication,
+                    preserved,
+                )?;
+                Ok(false)
+            }
+        }
     }
 
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
@@ -182,6 +246,23 @@ impl Worker<'_> {
         let Some(current) = self.store.read_vault_note(&self.config.context, id).await? else {
             self.journal.clear_conversion_name(id)?;
             self.clear_move_claims(id)?;
+            if let Some(old) = &previous {
+                let path = Path::new(&old.path.relative);
+                let vault = self.vault;
+                if self.note_stage_blocked(id, path, |stage| {
+                    matches!(vault.matches_stamp(path, Some(stage)), Ok(true))
+                })? {
+                    return Ok(());
+                }
+                // Trash can precede replay. Use the last confirmation before
+                // dropping the binding, even if the destination has vanished.
+                if let Some(intent) = self.staged_note_intent(old)
+                    && self.recover_observed_installation(&intent, old, None)?
+                    && self.journal.intent(intent.id).is_some()
+                {
+                    return Ok(());
+                }
+            }
             self.release_former_targets(id, None, None).await?;
             if let Some(previous) = previous {
                 self.retire_observation(previous).await?;
@@ -320,7 +401,10 @@ impl Worker<'_> {
                 Err(error) => return Err(error.into()),
             };
             if let Some(observed) = observed {
-                if !self.release_changed_source(id, &old_path, Some(&observed.stamp))? {
+                if !self
+                    .release_changed_source(id, &old_path, Some(&observed.stamp))
+                    .await?
+                {
                     return Ok(());
                 }
                 if old.file.identity != file_identity(&observed.stamp.identity)
@@ -418,11 +502,25 @@ impl Worker<'_> {
                 }
                 if old_path == target {
                     if observed.bytes == bytes.as_bytes() {
-                        let actual = observation(&current, &target, &observed.stamp)?;
+                        let ancestors = published_ancestors(
+                            &target,
+                            Some(&preferred),
+                            previous.as_ref(),
+                            &current,
+                        );
+                        let actual = observation(&current, &target, ancestors, &observed.stamp)?;
                         if &actual == old {
                             return Ok(());
                         }
-                        return match self.confirm_observation(previous, actual).await {
+                        // An identical save or a metadata edit can replace the
+                        // only proof that an earlier publication was installed.
+                        if let Some(intent) = self.staged_note_intent(old) {
+                            self.recover_observed_installation(&intent, old, None)?;
+                            if self.journal.intent(intent.id).is_some() {
+                                return Ok(());
+                            }
+                        }
+                        return match self.confirm_observation(previous, actual, None).await {
                             Err(VaultError::Canonical(PortError::Domain(_))) => {
                                 self.conflict(&target, ConflictReason::CanonicalDiverged, None)
                             }
@@ -439,9 +537,13 @@ impl Worker<'_> {
                 return Ok(());
             }
         }
-        self.place_note(target, &current, bytes, previous, expected, retire)
-            .await
-            .map(|_| ())
+        let ancestors =
+            published_ancestors(&target, Some(&preferred), previous.as_ref(), &current).to_vec();
+        Box::pin(self.place_note(
+            target, &current, ancestors, bytes, previous, expected, retire,
+        ))
+        .await
+        .map(|_| ())
     }
 
     // A series of canonical renames can exchange names while the vault
@@ -558,7 +660,11 @@ impl Worker<'_> {
             };
             guards.push(guard);
         }
-        let intent = self.plan_withdrawal(Path::new(&old.path.relative), &stamp, &old.note)?;
+        let Some(intent) =
+            self.plan_withdrawal(Path::new(&old.path.relative), &stamp, &old.note)?
+        else {
+            return Ok(());
+        };
         let Some(captured) = self.take_withdrawal(&intent)? else {
             return Ok(());
         };
@@ -650,16 +756,88 @@ impl Worker<'_> {
         None
     }
 
-    async fn place_note(
+    fn is_empty_staged_move(&self, intent: &Intent) -> std::io::Result<bool> {
+        let Action::Publish(action) = &intent.action else {
+            return Ok(false);
+        };
+        if action.purpose != PublishPurpose::Note
+            || action.expected.is_some()
+            || action.staged.is_none()
+            || action.retire.is_none()
+            || action.abandoned
+            || intent.disposing
+        {
+            return Ok(false);
+        }
+        let slot = publication::slot(intent)?;
+        Ok(self.vault.entry_kind(&intent.target)?.is_none()
+            && self.vault.entry_kind(&slot)?.is_none()
+            && self.vault.recovered_capture(&slot)?.is_none())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn place_note(
         &mut self,
         target: PathBuf,
         current: &VaultNote,
+        ancestors: Vec<FolderId>,
         bytes: String,
         previous: Option<VaultObservation>,
         expected: Option<FileStamp>,
         retire: Option<(PathBuf, FileStamp)>,
     ) -> Result<bool, VaultError> {
-        let desired = desired(current, bytes.as_bytes());
+        let desired = desired(current, ancestors, bytes.as_bytes());
+        // Even a no-replace stage with both names missing can have a SQL
+        // confirmation. Resolve it before taking the local rename guard.
+        if let Ok(Some(mut intent)) = self.placement_intent(&target)
+            && let Action::Publish(prior) = &intent.action
+            && prior.purpose == PublishPurpose::Note
+        {
+            let superseded = prior.desired.note == desired.note
+                && (prior.abandoned || !prior.desired.same_revision_bytes(&desired));
+            let empty = match publication::is_empty_preparation(self.vault, &self.journal, &intent)
+            {
+                Ok(empty) => empty,
+                Err(error) if path_error(&error) => {
+                    self.conflict(&target, ConflictReason::UnsafePath, None)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let empty_staged_move = !empty
+                && prior.desired.note == desired.note
+                && match self.is_empty_staged_move(&intent) {
+                    Ok(empty) => empty,
+                    Err(error) if path_error(&error) => {
+                        self.conflict(&target, ConflictReason::UnsafePath, None)?;
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+            if superseded || empty || empty_staged_move {
+                match self.abandon_intent(&mut intent).await? {
+                    Abandon::Done => {}
+                    Abandon::Recovered => {
+                        if superseded {
+                            self.deferred.insert(desired.note);
+                            if let Some((old_path, _)) = retire {
+                                self.retry_paths.insert(old_path);
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    Abandon::ConflictRecorded => return Ok(false),
+                    Abandon::Active(preserved) => {
+                        self.conflict(
+                            &intent.target,
+                            ConflictReason::UnresolvedPublication,
+                            preserved,
+                        )?;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
         let rename_guard = if retire.is_some() {
             let Some(guard) = self.try_rename_guard(&desired.note) else {
                 return Ok(false);
@@ -702,10 +880,11 @@ impl Worker<'_> {
             note: desired.note.clone(),
             revision: desired.revision.clone(),
             path: vault_path(&intent.target)?,
+            ancestors: desired.ancestors.clone(),
             file: file_stamp(&stamp),
             carrier_digest: desired.carrier_digest,
         };
-        match self.confirm_observation(previous, actual).await {
+        match self.confirm_observation(previous, actual, None).await {
             Ok(()) => {
                 self.finish_publication(intent, captured)?;
                 return Ok(true);
@@ -785,7 +964,19 @@ impl Worker<'_> {
             .store
             .vault_observation_for(ctx, &self.binding, &note)
             .await?;
-        let withdrawal = self.plan_withdrawal_as(&intent.target, &stamp, withdrawal_owner)?;
+        // An independent withdrawal of the installed name would strand the
+        // move. Keep its parent responsible for the original name and owner.
+        if let Action::Publish(action) = &intent.action
+            && let Some((path, _)) = &action.retire
+            && !self.publication_path_allowed(path)?
+        {
+            self.finish_publication_inner(intent, captured, owner_override, clear_quarantine)?;
+            return Ok(false);
+        }
+        let Some(withdrawal) = self.plan_withdrawal_as(&intent.target, &stamp, withdrawal_owner)?
+        else {
+            return Ok(false);
+        };
         if let Some(old) = old
             && intent.target == Path::new(&old.path.relative)
             && !same_file(&old.file, &stamp)
@@ -799,6 +990,23 @@ impl Worker<'_> {
             self.recover_withdrawal(&withdrawal).await?;
         }
         Ok(false)
+    }
+
+    fn placement_intent(&self, target: &Path) -> Result<Option<Intent>, ConflictReason> {
+        let mut existing = self.journal.intents_for_key(target);
+        let first = existing.next();
+        if existing.next().is_some()
+            || first.is_some_and(|intent| {
+                intent.target != target || matches!(intent.action, Action::Withdraw { .. })
+            })
+            || self
+                .journal
+                .retiring_intents_for_key(target)
+                .any(|intent| intent.target != target)
+        {
+            return Err(ConflictReason::UnresolvedPublication);
+        }
+        Ok(first.cloned())
     }
 
     pub(super) fn place(
@@ -825,29 +1033,20 @@ impl Worker<'_> {
             }
             return Err(error.into());
         }
-        if self
-            .journal
-            .intents_for_key(&target)
-            .chain(self.journal.retiring_intents_for_key(&target))
-            .any(|intent| intent.target != target)
+        let mut previous = match self.placement_intent(&target) {
+            Ok(previous) => previous,
+            Err(reason) => {
+                self.conflict(&target, reason, None)?;
+                return Ok(None);
+            }
+        };
+        if let Some(intent) = &mut previous
+            && !matches!(&intent.action, Action::Publish(prior)
+                if prior.purpose == PublishPurpose::Note && prior.staged.is_some())
         {
-            self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
-            return Ok(None);
-        }
-        let existing: Vec<Intent> = self.journal.intents_at(&target).cloned().collect();
-        if existing.len() > 1
-            || existing
-                .iter()
-                .any(|intent| matches!(intent.action, Action::Withdraw { .. }))
-        {
-            self.conflict(&target, ConflictReason::UnresolvedPublication, None)?;
-            return Ok(None);
-        }
-        let mut previous = existing.into_iter().next();
-        if let Some(intent) = &mut previous {
             match publication::is_empty_preparation(self.vault, &self.journal, intent) {
                 Ok(true) => match self.abandon_preparation(intent)? {
-                    Abandon::Done => previous = None,
+                    Abandon::Done | Abandon::Recovered => previous = None,
                     Abandon::ConflictRecorded => return Ok(None),
                     Abandon::Active(_) => {}
                 },
@@ -867,7 +1066,8 @@ impl Worker<'_> {
             // Conflict copies follow the external bytes, which may change
             // repeatedly without advancing the canonical revision.
             let superseded = matches!(&intent.action, Action::Publish(prior)
-                if prior.desired.note == desired.note && prior.purpose == purpose
+                if purpose != PublishPurpose::Note
+                    && prior.desired.note == desired.note && prior.purpose == purpose
                     && (prior.abandoned || prior.desired.revision != desired.revision
                         || purpose == PublishPurpose::ConflictCopy));
             if !superseded {
@@ -875,7 +1075,7 @@ impl Worker<'_> {
                 return Ok(None);
             }
             match self.abandon_preparation(intent)? {
-                Abandon::Done => previous = None,
+                Abandon::Done | Abandon::Recovered => previous = None,
                 Abandon::ConflictRecorded => return Ok(None),
                 Abandon::Active(preserved) => {
                     self.conflict(&target, ConflictReason::UnresolvedPublication, preserved)?;
@@ -931,6 +1131,14 @@ impl Worker<'_> {
         }
     }
 
+    fn replay_slot_or_conflict(&mut self, intent: &Intent) -> Result<Option<PathBuf>, VaultError> {
+        let slot = replay_slot(intent)?;
+        if slot.is_none() {
+            self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+        }
+        Ok(slot)
+    }
+
     // Before and after SQL confirmation, a successful probe can revoke
     // the location of this operation's displaced file. A different slot
     // or an inconclusive probe must not erase a retained location.
@@ -955,7 +1163,8 @@ impl Worker<'_> {
         if owns_slot
             && let Some(previous) = self.journal.conflicts().get(path.as_ref())
             && let Some(saved) = &previous.preserved_path
-            && saved.file_name() == publication::slot(intent)?.file_name()
+            && let Some(slot) = replay_slot(intent)?
+            && saved.file_name() == slot.file_name()
         {
             self.journal.set_conflict(DiskConflict {
                 path: path.into_owned(),
@@ -998,21 +1207,6 @@ impl Worker<'_> {
         }
     }
 
-    async fn conversion_owner_for(
-        &self,
-        note: &NoteId,
-    ) -> Result<Option<CaptureOwner>, VaultError> {
-        Ok(self
-            .store
-            .vault_handoff_for(&self.config.context, &self.binding, note)
-            .await?
-            .and_then(|handoff| {
-                handoff
-                    .new_note
-                    .map(|next| CaptureOwner::conversion(Some(handoff.old_note), next.note))
-            }))
-    }
-
     async fn abandon_intent(&mut self, intent: &mut Intent) -> Result<Abandon, VaultError> {
         if !matches!(&intent.action, Action::Publish(_)) {
             return Ok(Abandon::Active(None));
@@ -1020,14 +1214,51 @@ impl Worker<'_> {
         if !self.recover_stage_if_missing(intent)? {
             return Ok(Abandon::ConflictRecorded);
         }
-        let owner = match &intent.action {
-            Action::Publish(action)
-                if action.purpose == PublishPurpose::Note && action.staged.is_some() =>
-            {
-                self.conversion_owner_for(&action.desired.note).await?
+        let mut owner = None;
+        if let Action::Publish(action) = &intent.action
+            && action.purpose == PublishPurpose::Note
+            && action.staged.is_some()
+        {
+            let ctx = &self.config.context;
+            let note = &action.desired.note;
+            let mut handoff = self
+                .store
+                .vault_handoff_for(ctx, &self.binding, note)
+                .await?;
+            let mut installed = None;
+            if handoff.is_none() && !action.abandoned {
+                installed = self
+                    .store
+                    .vault_observation_for(ctx, &self.binding, note)
+                    .await?;
+                if installed.is_none() {
+                    // A purge or conversion can transfer the observation
+                    // between the two reads.
+                    handoff = self
+                        .store
+                        .vault_handoff_for(ctx, &self.binding, note)
+                        .await?;
+                }
             }
-            _ => None,
-        };
+            if let Some(handoff) = handoff {
+                owner = handoff
+                    .new_note
+                    .map(|next| CaptureOwner::conversion(Some(handoff.old_note), next.note));
+                installed = Some(handoff.observation);
+            }
+            // A missing destination cannot turn a confirmed installation
+            // back into a preparation, even after its proof changed hands.
+            if !action.abandoned
+                && let Some(installed) = installed
+                && self.recover_observed_installation(intent, &installed, owner.clone())?
+            {
+                return Ok(if self.journal.intent(intent.id).is_some() {
+                    Abandon::ConflictRecorded
+                } else {
+                    Abandon::Recovered
+                });
+            }
+        }
         self.abandon_preparation_checked(intent, owner)
     }
 
@@ -1092,7 +1323,9 @@ impl Worker<'_> {
         let Action::Publish(action) = &intent.action else {
             unreachable!("checked above")
         };
-        let slot = publication::slot(intent)?;
+        let Some(slot) = self.replay_slot_or_conflict(intent)? else {
+            return Ok(Abandon::ConflictRecorded);
+        };
         let staged = if action.purpose == PublishPurpose::ConflictCopy
             && action.staged.is_some()
             && !intent.disposing
@@ -1206,14 +1439,16 @@ impl Worker<'_> {
         });
         // Make the withdrawal durable before retiring its parent. Only the
         // child may remain when the old name is actually removed.
-        let retirement = if let Some((path, stamp)) = &action.retire {
-            Some(self.plan_withdrawal_as(path, stamp, owner.clone())?)
-        } else {
-            None
+        let retirement = match &action.retire {
+            Some((path, stamp)) => self.plan_withdrawal_as(path, stamp, owner.clone())?,
+            None => None,
         };
         if let Some(captured) = captured {
             let cleaned = self.clean_captured(intent.id, &intent.target, captured, owner)?;
             clear_quarantine &= cleaned;
+        }
+        if action.retire.is_some() && retirement.is_none() {
+            return Ok(());
         }
         clear_quarantine &= !self
             .journal
@@ -1232,8 +1467,21 @@ impl Worker<'_> {
         expected: &FileStamp,
         note: &NoteId,
     ) -> Result<bool, VaultError> {
-        let intent = self.plan_withdrawal(path, expected, note)?;
+        let Some(intent) = self.plan_withdrawal(path, expected, note)? else {
+            return Ok(false);
+        };
         self.finish_withdrawal(&intent)
+    }
+
+    pub(super) fn publication_path_allowed(&mut self, path: &Path) -> Result<bool, VaultError> {
+        match self.vault.validate_publication_path(path) {
+            Ok(()) => Ok(true),
+            Err(error) if path_error(&error) => {
+                self.conflict(path, ConflictReason::UnsafePath, None)?;
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn plan_withdrawal(
@@ -1241,7 +1489,7 @@ impl Worker<'_> {
         path: &Path,
         expected: &FileStamp,
         note: &NoteId,
-    ) -> Result<Intent, VaultError> {
+    ) -> Result<Option<Intent>, VaultError> {
         self.plan_withdrawal_as(path, expected, CaptureOwner::Note(note.clone()))
     }
 
@@ -1250,7 +1498,10 @@ impl Worker<'_> {
         path: &Path,
         expected: &FileStamp,
         owner: CaptureOwner,
-    ) -> Result<Intent, VaultError> {
+    ) -> Result<Option<Intent>, VaultError> {
+        if !self.publication_path_allowed(path)? {
+            return Ok(None);
+        }
         let existing = self
             .journal
             .intents_at(path)
@@ -1277,15 +1528,22 @@ impl Worker<'_> {
                     self.journal.save_intent(&intent)?;
                 }
             }
-            return Ok(intent);
+            return Ok(Some(intent));
         }
-        Ok(self.journal.plan_intent(
+        match self.journal.plan_intent(
             path.to_owned(),
             Action::Withdraw {
                 expected: expected.clone(),
                 owner,
             },
-        )?)
+        ) {
+            Ok(intent) => Ok(Some(intent)),
+            Err(error) if path_error(&error) => {
+                self.conflict(path, ConflictReason::UnsafePath, None)?;
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn take_withdrawal(&mut self, intent: &Intent) -> Result<Option<CapturedFile>, VaultError> {
@@ -1340,7 +1598,8 @@ impl Worker<'_> {
         let path = intent.target.to_string_lossy();
         if let Some(previous) = self.journal.conflicts().get(path.as_ref())
             && let Some(saved) = &previous.preserved_path
-            && saved.file_name() == publication::slot(intent)?.file_name()
+            && let Some(slot) = replay_slot(intent)?
+            && saved.file_name() == slot.file_name()
         {
             let reason = previous.reason;
             self.journal.set_conflict(DiskConflict {
@@ -1383,7 +1642,7 @@ impl Worker<'_> {
             .journal
             .intents_at(&intent.target)
             .all(|other| other.id == intent.id);
-        let own_slot = publication::slot(intent)?;
+        let own_slot = replay_slot(intent)?;
         let preserve_conflict = !clear_quarantine
             && self
                 .journal
@@ -1392,10 +1651,11 @@ impl Worker<'_> {
                 .is_some_and(|issue| {
                     issue.reason == ConflictReason::ClaimedPurgedIdentity
                         || (super::disk::is_blocking_conflict(issue.reason)
-                            && issue
-                                .preserved_path
-                                .as_ref()
-                                .is_some_and(|saved| saved.file_name() != own_slot.file_name()))
+                            && issue.preserved_path.as_ref().is_some_and(|saved| {
+                                own_slot
+                                    .as_ref()
+                                    .is_none_or(|slot| saved.file_name() != slot.file_name())
+                            }))
                 });
         // Preserve the last replay owner until the conflict unlink is durable.
         // A crash in the opposite order leaves a permanent publication barrier.
@@ -1433,10 +1693,22 @@ impl Worker<'_> {
     // Only an active owner at this exact path can cancel an unexecuted
     // withdrawal. A captured file still requires normal recovery.
     fn cancel_unapplied_withdrawal(&mut self, intent: &Intent) -> Result<bool, VaultError> {
-        let slot = publication::slot(intent)?;
-        if !intent.disposing
-            && matches!(self.vault.entry_kind_exact(&intent.target), Ok(Some(_)))
-            && matches!(self.vault.entry_kind(&slot), Ok(None))
+        if intent.disposing || !matches!(self.vault.entry_kind_exact(&intent.target), Ok(Some(_))) {
+            return Ok(false);
+        }
+        self.cancel_withdrawal_at_present_target(intent)
+    }
+
+    pub(super) fn cancel_withdrawal_at_present_target(
+        &mut self,
+        intent: &Intent,
+    ) -> Result<bool, VaultError> {
+        let Some(slot) = replay_slot(intent)? else {
+            self.finish_intent(intent, false)?;
+            self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+            return Ok(true);
+        };
+        if matches!(self.vault.entry_kind(&slot), Ok(None))
             && matches!(self.vault.recovered_capture(&slot), Ok(None))
         {
             self.finish_intent(intent, false)?;
@@ -1683,7 +1955,9 @@ impl Worker<'_> {
         let relative = PathBuf::from(&old.path.relative);
         match self.read_retired_file(&relative) {
             Ok(Some(file)) if same_file(&old.file, &file.stamp) => {
-                let intent = self.plan_withdrawal(&relative, &file.stamp, &old.note)?;
+                let Some(intent) = self.plan_withdrawal(&relative, &file.stamp, &old.note)? else {
+                    return Ok(());
+                };
                 self.withdraw_bound(&intent, old).await
             }
             Ok(Some(_)) => {
@@ -1741,7 +2015,10 @@ impl Worker<'_> {
             .unwrap_or("note");
         let filename = carrier::conflict_filename(slug, &current.note.revision)?;
         let conflict = target.with_file_name(filename.as_str());
-        let copy = desired(current, source.as_bytes());
+        let preferred = note_path(&current.folders, &current.slug).ok();
+        let ancestors =
+            published_ancestors(target, preferred.as_deref(), Some(old), current).to_vec();
+        let copy = desired(current, ancestors.clone(), source.as_bytes());
         let copy_exists = if self.journal.has_conflict_copy(&conflict, &copy) {
             match self.read_disk(&conflict) {
                 Ok(file) => file.is_some_and(|observed| observed.stamp.digest == copy.disk_digest),
@@ -1782,16 +2059,16 @@ impl Worker<'_> {
         } else {
             (None, Some((relative.to_owned(), stamp.clone())))
         };
-        if self
-            .place_note(
-                target.to_owned(),
-                current,
-                bytes,
-                Some(old.clone()),
-                expected,
-                retire,
-            )
-            .await?
+        if Box::pin(self.place_note(
+            target.to_owned(),
+            current,
+            ancestors,
+            bytes,
+            Some(old.clone()),
+            expected,
+            retire,
+        ))
+        .await?
         {
             // The input is now safe at its last witnessed name. A newer
             // canonical placement still needs normal pin and owner checks.
@@ -1920,33 +2197,41 @@ impl Worker<'_> {
         stamp: &FileStamp,
         carrier: &NoteCarrier,
         claims: super::disk::Claims,
+        bound_note: Option<&NoteId>,
     ) -> Result<Option<BTreeSet<NoteId>>, VaultError> {
         let locator = vault_path(path)?;
         // The SQL handoff can already be complete while a displaced inode
         // remains in recovery. A renamed file can also lose its ID header.
-        if self.journal.has_capture_identity(stamp.identity) {
+        if self.journal.has_capture_identity(stamp.identity) || claims.ambiguous {
+            self.inventory_incomplete |= claims.purge;
             self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
             return Ok(None);
         }
-        let Some(owners) = self.displaced_owners(stamp).await? else {
-            self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
-            return Ok(None);
-        };
-        if let Some(handoff) = claims.first {
-            if claims.ambiguous {
-                // Path and inode can point to different interrupted
-                // operations. Neither one alone authorizes withdrawal.
-                self.inventory_incomplete |= claims.purge;
-                self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
-                return Ok(None);
-            }
-            if handoff.new_note.is_none()
+        let withdrawal = claims.first.as_ref().filter(|handoff| {
+            handoff.new_note.is_none()
                 && carrier
                     .asserted_id
                     .as_ref()
                     .is_none_or(|id| *id == handoff.old_note)
                 && same_file(&handoff.observation.file, stamp)
-            {
+        });
+        // A retained move indexes its installed stage under the purged owner.
+        // Wait for retirement before treating that inode as displaced.
+        if let Some(handoff) = withdrawal
+            && self.note_stage_blocked(&handoff.old_note, path, |stage| {
+                same_file_content(stage, stamp)
+            })?
+        {
+            self.inventory_incomplete = true;
+            return Ok(None);
+        }
+        let Some(owners) = self.displaced_owners(stamp).await? else {
+            self.inventory_incomplete |= claims.purge;
+            self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
+            return Ok(None);
+        };
+        if let Some(handoff) = &claims.first {
+            if withdrawal.is_some() {
                 if !self.withdraw(path, stamp, &handoff.old_note)? {
                     self.inventory_incomplete = true;
                 }
@@ -1983,6 +2268,16 @@ impl Worker<'_> {
             }
             return Ok(None);
         }
+        if let Some(note) = carrier.asserted_id.as_ref()
+            && bound_note != Some(note)
+            && self
+                .store
+                .vault_is_purge_fenced(&self.config.context, &self.binding, note)
+                .await?
+        {
+            self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
+            return Ok(None);
+        }
         if self.has_prior_bindings
             && self
                 .store
@@ -2004,7 +2299,10 @@ impl Worker<'_> {
     fn withdraw_handoff(&mut self, path: &Path, handoff: &VaultHandoff) -> Result<(), VaultError> {
         match self.read_retired_file(path) {
             Ok(Some(file)) if same_file(&handoff.observation.file, &file.stamp) => {
-                if !self.withdraw(path, &file.stamp, &handoff.old_note)? {
+                let blocked = self.note_stage_blocked(&handoff.old_note, path, |stage| {
+                    same_file_content(stage, &file.stamp)
+                })?;
+                if blocked || !self.withdraw(path, &file.stamp, &handoff.old_note)? {
                     self.inventory_incomplete = true;
                 }
             }
@@ -2193,7 +2491,11 @@ impl Worker<'_> {
             self.conflict(target, ConflictReason::InvalidCarrier, None)?;
             return Ok(ConversionPublication::Pending);
         };
-        let mut desired = desired(&current, bytes.as_bytes());
+        let mut desired = desired(
+            &current,
+            handoff.observation.ancestors.clone(),
+            bytes.as_bytes(),
+        );
         desired.conversion_path = note_path(&current.folders, &current.slug).ok();
         // The worker may have replaced the source just before the writer
         // converted the previous binding, or previous conversion intents
@@ -2252,7 +2554,7 @@ impl Worker<'_> {
                 }
                 Ok(None) => {
                     match self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))? {
-                        Abandon::Done => {}
+                        Abandon::Done | Abandon::Recovered => {}
                         Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
                         Abandon::Active(preserved) => {
                             self.conflict(
@@ -2367,6 +2669,9 @@ impl Worker<'_> {
         {
             // Persist the successor conversion plan carrying the transferred
             // expected stamp before retiring any prior intent.
+            if !self.publication_path_allowed(target)? {
+                return Ok(ConversionPublication::Pending);
+            }
             publication::plan(
                 &mut self.journal,
                 target.to_owned(),
@@ -2383,7 +2688,7 @@ impl Worker<'_> {
         }
         for mut prior in prior_conversions.into_iter().chain(abandoned_notes) {
             match self.abandon_preparation_as(&mut prior, Some(transfer_owner.clone()))? {
-                Abandon::Done => {}
+                Abandon::Done | Abandon::Recovered => {}
                 Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
                 Abandon::Active(preserved) => {
                     self.conflict(target, ConflictReason::UnresolvedPublication, preserved)?;
@@ -2426,6 +2731,7 @@ impl Worker<'_> {
             note: desired.note.clone(),
             revision: desired.revision.clone(),
             path: vault_path(&intent.target)?,
+            ancestors: desired.ancestors.clone(),
             file: file_stamp(&stamp),
             carrier_digest: desired.carrier_digest,
         };
@@ -2514,27 +2820,47 @@ impl Worker<'_> {
         let Action::Publish(action) = &intent.action else {
             return Ok(false);
         };
+        if action.staged.is_none() {
+            return Ok(false);
+        }
+        let Some(installed) = self
+            .store
+            .vault_observation_for(&self.config.context, &self.binding, &action.desired.note)
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.recover_observed_installation(intent, &installed, None)
+    }
+
+    fn recover_observed_installation(
+        &mut self,
+        intent: &Intent,
+        installed: &VaultObservation,
+        owner_override: Option<CaptureOwner>,
+    ) -> Result<bool, VaultError> {
+        let Action::Publish(action) = &intent.action else {
+            return Ok(false);
+        };
         let desired = &action.desired;
         let Some(stage) = &action.staged else {
             return Ok(false);
         };
-        let installed = self
-            .store
-            .vault_observation_for(&self.config.context, &self.binding, &desired.note)
-            .await?;
-        if !installed.is_some_and(|old| {
-            old.revision == desired.revision
-                && intent.target == Path::new(&old.path.relative)
-                && same_file(&old.file, stage)
-        }) {
+        if installed.note != desired.note
+            || installed.revision != desired.revision
+            || intent.target != Path::new(&installed.path.relative)
+            || !same_file(&installed.file, stage)
+        {
             return Ok(false);
         }
+        let Some(slot) = self.replay_slot_or_conflict(intent)? else {
+            return Ok(true);
+        };
         // Keep the plaintext witness until the conversion has a valid
         // encrypted destination. An absent path cannot authorize cleanup.
         if action.purpose == PublishPurpose::Conversion
             && !self.encrypted_destination(&intent.target, &desired.note)?
         {
-            let slot = publication::slot(intent)?;
             let reason = ConflictReason::UnresolvedPublication;
             match publication::capture_if_changed(self.vault, &slot, stage) {
                 Ok(path) => self.publication_conflict(intent, reason, path)?,
@@ -2543,7 +2869,6 @@ impl Worker<'_> {
             }
             return Ok(true);
         }
-        let slot = publication::slot(intent)?;
         match publication::recover_installation(
             self.vault,
             stage.clone(),
@@ -2555,7 +2880,12 @@ impl Worker<'_> {
                     self.vault.check_stamp(&intent.target, Some(stage)),
                     Ok(crate::filesystem::StampMatch::Matched)
                 );
-                self.finish_publication_inner(intent.clone(), captured, None, clear_quarantine)?;
+                self.finish_publication_inner(
+                    intent.clone(),
+                    captured,
+                    owner_override,
+                    clear_quarantine,
+                )?;
             }
             Ok(Placement::Conflict(path)) => {
                 self.conflict(&intent.target, ConflictReason::ChangedWhilePublishing, path)?
@@ -2621,7 +2951,16 @@ impl Worker<'_> {
                     {
                         continue;
                     }
-                    match publication::is_empty_preparation(self.vault, &self.journal, &intent) {
+                    let empty =
+                        publication::is_empty_preparation(self.vault, &self.journal, &intent)
+                            .and_then(|empty| {
+                                if empty {
+                                    Ok(true)
+                                } else {
+                                    self.is_empty_staged_move(&intent)
+                                }
+                            });
+                    match empty {
                         Ok(true) => {
                             self.abandon_intent(&mut intent).await?;
                             continue;
@@ -2694,8 +3033,11 @@ impl Worker<'_> {
                                 target_handoff.filter(|handoff| handoff.new_note.is_none())
                             && let Some(expected) = action.expected.as_ref()
                             && !same_file(&handoff.observation.file, expected)
+                            && self
+                                .plan_withdrawal(&intent.target, expected, &handoff.old_note)?
+                                .is_none()
                         {
-                            self.plan_withdrawal(&intent.target, expected, &handoff.old_note)?;
+                            continue;
                         }
                         if let Abandon::Active(preserved) = self.abandon_intent(&mut intent).await?
                         {
@@ -2718,9 +3060,9 @@ impl Worker<'_> {
                         if has_blocking {
                             match publication::stage_status(self.vault, &intent) {
                                 Ok(publication::StageStatus::Unapplied) => {
-                                    let slot_name = publication::slot(&intent)?
-                                        .file_name()
-                                        .map(std::ffi::OsStr::to_os_string);
+                                    let Some(slot) = self.replay_slot_or_conflict(&intent)? else {
+                                        continue;
+                                    };
                                     let own_reason = self
                                         .journal
                                         .conflicts()
@@ -2730,7 +3072,7 @@ impl Worker<'_> {
                                                 .preserved_path
                                                 .as_ref()
                                                 .and_then(|saved| saved.file_name())
-                                                == slot_name.as_deref()
+                                                == slot.file_name()
                                         })
                                         .map(|issue| issue.reason);
                                     if let Some(reason) = own_reason {
@@ -2785,10 +3127,27 @@ impl Worker<'_> {
     }
 }
 
-fn desired(current: &VaultNote, bytes: &[u8]) -> DesiredFile {
+fn published_ancestors<'a>(
+    target: &Path,
+    preferred: Option<&Path>,
+    previous: Option<&'a VaultObservation>,
+    current: &'a VaultNote,
+) -> &'a [FolderId] {
+    if let Some(old) = previous
+        && Path::new(&old.path.relative) == target
+        && preferred.is_none_or(|pref| pref != target)
+    {
+        &old.ancestors
+    } else {
+        &current.ancestors
+    }
+}
+
+fn desired(current: &VaultNote, ancestors: Vec<FolderId>, bytes: &[u8]) -> DesiredFile {
     DesiredFile {
         note: current.note.note.clone(),
         revision: current.note.revision.clone(),
+        ancestors,
         carrier_digest: current.carrier_digest,
         disk_digest: digest(bytes),
         conversion_path: None,
@@ -2798,12 +3157,14 @@ fn desired(current: &VaultNote, bytes: &[u8]) -> DesiredFile {
 fn observation(
     current: &VaultNote,
     target: &Path,
+    ancestors: &[FolderId],
     stamp: &FileStamp,
 ) -> Result<VaultObservation, VaultError> {
     Ok(VaultObservation {
         note: current.note.note.clone(),
         revision: current.note.revision.clone(),
         path: vault_path(target)?,
+        ancestors: ancestors.to_vec(),
         file: file_stamp(stamp),
         carrier_digest: current.carrier_digest,
     })

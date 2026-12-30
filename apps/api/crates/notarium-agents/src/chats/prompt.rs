@@ -826,6 +826,7 @@ mod tests {
             },
             entries: Vec::new(),
             next_ancestor: None,
+            leaf_egress: None,
         };
         // Seventy-five 64 KiB quote-heavy messages (< COMPACTION_ENTRIES = 80)
         // stay far below 10M tokens, yet JSON-escape to ~9.6 MiB (> 8 MiB wire limit)
@@ -948,6 +949,7 @@ mod tests {
             },
             entries: Vec::new(),
             next_ancestor: None,
+            leaf_egress: None,
         };
         let mut req_for_fixed = CompletionRequest {
             intent: notarium_core::ids::CommandKey::from_bytes([17; 16]),
@@ -1057,6 +1059,7 @@ mod tests {
             },
             entries: Vec::new(),
             next_ancestor: None,
+            leaf_egress: None,
         };
         let m1 = CompletionMessage {
             role: CompletionRole::User,

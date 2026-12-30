@@ -1,4 +1,4 @@
-use super::{ChatProposalWitness, RevocationLease};
+use super::{ChatProposalWitness, ConfirmedEffectKind, RevocationLease};
 use crate::{
     DomainError, DomainResult,
     auth::{EngineAuthContext, SecretString},
@@ -8,6 +8,7 @@ use crate::{
     receipt::CommandIdentity,
 };
 use std::{
+    collections::BTreeMap,
     fmt,
     future::Future,
     pin::Pin,
@@ -434,11 +435,60 @@ impl SpaceContext {
             witness,
             identity: identity.clone(),
             destination: None,
+            source_project: None,
+            link_target_project: None,
+            create_link_targets: None,
         }));
         Ok(self)
     }
     pub fn confirmed_chat_step(&self) -> Option<&Arc<ConfirmedChatStep>> {
         self.confirmed_chat_step.as_ref()
+    }
+    /// Keep explicit create-link targets in the confirmed plan, including
+    /// the observed absence of a project. Authored title links are unbound.
+    pub fn with_confirmed_create_link_targets(
+        mut self,
+        targets: BTreeMap<NoteId, ConfirmedProject>,
+    ) -> DomainResult<Self> {
+        let step = self
+            .confirmed_chat_step
+            .as_mut()
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
+        if !step.witness.effect_kind().is_create() || step.create_link_targets.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
+        Arc::make_mut(step).create_link_targets = Some(targets);
+        Ok(self)
+    }
+    /// Bind the exact project assignments observed for a source note and
+    /// an optional stable link target. An unassigned note is a real observation.
+    /// Create and move steps carry their assignments in the destination.
+    pub fn with_confirmed_note_projects(
+        mut self,
+        source: ConfirmedProject,
+        link_target: Option<ConfirmedProject>,
+    ) -> DomainResult<Self> {
+        let step = self
+            .confirmed_chat_step
+            .as_mut()
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
+        let kind = step.witness.effect_kind();
+        if step.source_project.is_some()
+            || !matches!(
+                kind,
+                ConfirmedEffectKind::EditNote
+                    | ConfirmedEffectKind::TrashNote
+                    | ConfirmedEffectKind::RenameNote
+                    | ConfirmedEffectKind::Link
+            )
+            || (link_target.is_some() && kind != ConfirmedEffectKind::Link)
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
+        let step = Arc::make_mut(step);
+        step.source_project = Some(source);
+        step.link_target_project = link_target;
+        Ok(self)
     }
     pub fn with_confirmed_note_destination(
         mut self,
@@ -452,7 +502,11 @@ impl SpaceContext {
             .as_mut()
             .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
         let step = Arc::make_mut(step);
-        if step.destination.is_some() {
+        let kind = step.witness.effect_kind();
+        if step.destination.is_some()
+            || !(kind.is_create() || kind.is_move())
+            || kind.is_move() != destination.move_source.is_some()
+        {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority));
         }
         step.destination = Some(destination);
@@ -591,17 +645,39 @@ impl fmt::Debug for AuthorityGuard {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CanonicalEffect {
     ExternalCorpusWrite,
     AgentRuntimeWrite,
     AbilityAuthoring,
     ConfirmedProposal,
     ChatInput,
+    ChatInputWithSpaces(Vec<SpaceId>),
     ChatClaim,
     ChatRollback,
     ChatRedaction,
     ChatStop,
+}
+
+/// Observed project membership for a confirmed chat step target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfirmedProject {
+    Unassigned,
+    Project(FolderId),
+}
+impl ConfirmedProject {
+    pub fn from_option(project: Option<FolderId>) -> Self {
+        match project {
+            Some(id) => Self::Project(id),
+            None => Self::Unassigned,
+        }
+    }
+    pub fn as_option(&self) -> Option<&FolderId> {
+        match self {
+            Self::Unassigned => None,
+            Self::Project(id) => Some(id),
+        }
+    }
 }
 
 /// The step identity and source witness travel together on the trusted writer
@@ -611,6 +687,9 @@ pub struct ConfirmedChatStep {
     witness: ChatProposalWitness,
     identity: CommandIdentity,
     destination: Option<ConfirmedNoteDestination>,
+    source_project: Option<ConfirmedProject>,
+    link_target_project: Option<ConfirmedProject>,
+    create_link_targets: Option<BTreeMap<NoteId, ConfirmedProject>>,
 }
 impl ConfirmedChatStep {
     pub fn witness(&self) -> &ChatProposalWitness {
@@ -622,6 +701,22 @@ impl ConfirmedChatStep {
     pub fn destination(&self) -> Option<&ConfirmedNoteDestination> {
         self.destination.as_ref()
     }
+    pub fn move_source(&self) -> Option<&ConfirmedMoveSource> {
+        self.destination()?.move_source.as_ref()
+    }
+    /// Absent when the step does not target a pre-existing source note.
+    pub fn source_project(&self) -> Option<&ConfirmedProject> {
+        self.source_project
+            .as_ref()
+            .or_else(|| self.move_source().map(|source| &source.project))
+    }
+    /// Absent for authored names without a stable target.
+    pub fn link_target_project(&self) -> Option<&ConfirmedProject> {
+        self.link_target_project.as_ref()
+    }
+    pub fn create_link_targets(&self) -> Option<&BTreeMap<NoteId, ConfirmedProject>> {
+        self.create_link_targets.as_ref()
+    }
 }
 
 /// The exact approved folder anchor and the path components observed absent.
@@ -632,9 +727,20 @@ pub struct ConfirmedNoteDestination {
     pub anchor_revision: RevisionId,
     pub anchor_path: String,
     pub anchor_ancestors: Vec<FolderId>,
+    pub anchor_ancestor_revisions: Vec<RevisionId>,
+    pub anchor_project: Option<FolderId>,
     pub missing_suffix: String,
-    pub move_source: Option<(NoteId, RevisionId)>,
+    pub move_source: Option<ConfirmedMoveSource>,
 }
+
+/// A move may keep its revision while a new project changes its scope.
+#[derive(Clone, Debug)]
+pub struct ConfirmedMoveSource {
+    pub note: NoteId,
+    pub revision: RevisionId,
+    pub project: ConfirmedProject,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServicePurpose {
     Projection,

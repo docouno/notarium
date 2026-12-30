@@ -66,6 +66,7 @@ impl SqliteVerifier {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     manifest: Manifest,
     with_index: bool,
@@ -73,6 +74,7 @@ struct Request {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Report {
     Verified { facts: SqliteFacts, peak: u64 },
     Rejected(ValidationReason),

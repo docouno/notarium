@@ -19,6 +19,7 @@ use notarium_core::{
     query::FieldSchema,
     value::Timestamp,
 };
+use notarium_syntax::ability::FolderName;
 
 use crate::{
     BoxFuture, CanonicalStore,
@@ -465,6 +466,7 @@ impl CanonicalStore {
                 let mut ancestors = Vec::new();
                 let mut visited = HashSet::new();
                 let mut project = None;
+                let mut child_name = FolderName::Ordinary;
                 let mut current = Some(folder);
                 while let Some(id) = current {
                     if ancestors.len() > crate::domain::common::MAX_FOLDER_DEPTH
@@ -480,14 +482,172 @@ impl CanonicalStore {
                     if row.metadata.lifecycle != Lifecycle::Active {
                         return Ok(None);
                     }
-                    if project.is_none() && row.metadata.is_project {
+                    if row.metadata.is_root && child_name == FolderName::Abilities {
+                        project = None;
+                    } else if project.is_none() && row.metadata.is_project {
                         project = Some(id.clone());
                     }
+                    child_name = FolderName::classify(&row.metadata.slug_fold);
                     ancestors.push(id);
                     current = row.metadata.parent_folder_id;
                 }
                 Ok(Some((ancestors, project)))
             })
+        })
+        .await
+    }
+
+    /// Lists notes with non-create events in `(after_seq.max(cutoff)..=head]`
+    /// relative to a retained command `cutoff`. Used when the bounded live
+    /// revision journal has a gap (e.g., after restart or bulk edits).
+    pub async fn read_projection_superseded_notes_page(
+        &self,
+        ctx: &MaintenanceContext,
+        scope: &HistoryScope,
+        cutoff: SpaceSeq,
+        head: SpaceSeq,
+        after_seq: SpaceSeq,
+        limit: u32,
+    ) -> Result<(Vec<NoteId>, Option<SpaceSeq>), PortError> {
+        let limit = limit.clamp(1, 4_096);
+        let floor = after_seq.max(cutoff);
+        if floor >= head {
+            return Ok((Vec::new(), None));
+        }
+        let scope = scope.clone();
+        self.with_projection_read(ctx, |tx| {
+            Box::pin(async move {
+                let space = load_space_record(tx, &scope.space_id).await?;
+                space.scope.check(&scope)?;
+                validate_cut(tx, &space, cutoff).await?;
+                if head > space.last_seq {
+                    return Err(stale());
+                }
+                let rows: Vec<(i64, String)> = read_rows!(
+                    tx,
+                    fetch_all,
+                    "projection_superseded_notes",
+                    (i64, String),
+                    "SELECT CAST(space_seq AS BIGINT), entity_id
+                     FROM change_log
+                     WHERE space_id = $1
+                       AND history_incarnation = $2
+                       AND space_seq > $3
+                       AND space_seq <= $4
+                       AND entity_type = 'note'
+                       AND op_kind <> 'create'
+                     ORDER BY space_seq ASC
+                     LIMIT $5",
+                    scope.space_id.as_str(),
+                    scope.incarnation.as_bytes().as_slice(),
+                    floor.get() as i64,
+                    head.get() as i64,
+                    i64::from(limit),
+                )?;
+                let more = rows.len() == limit as usize;
+                let mut last_seq = None;
+                let mut ids = Vec::with_capacity(rows.len());
+                for (seq, id) in rows {
+                    let seq = i64_to_space_seq(seq)?;
+                    last_seq = Some(seq);
+                    ids.push(NoteId::parse(&id)?);
+                }
+                let next = more.then_some(last_seq).flatten().filter(|seq| *seq < head);
+                Ok((ids, next))
+            })
+        })
+        .await
+    }
+
+    /// Reconstruct write-time placement only for notes superseded after
+    /// the published cut. No current rows, titles or bodies leave this read.
+    pub async fn read_projection_revision_origins(
+        &self,
+        ctx: &MaintenanceContext,
+        scope: &HistoryScope,
+        cutoff: SpaceSeq,
+        ids: Vec<NoteId>,
+    ) -> Result<BTreeMap<RevisionId, (notarium_core::auth::ResourceFacts, Lifecycle)>, PortError>
+    {
+        use crate::domain::common::{
+            FolderAncestryCache, HistoricalFolderCache, combine_lifecycle,
+        };
+        crate::domain::common::read_placement_batches(&ctx.budget, &ids, |ids, budget| {
+            let scope = scope.clone();
+            let mut attempt = ctx.clone();
+            attempt.budget = budget;
+            async move {
+                self.with_projection_read(&attempt, |tx| {
+                    Box::pin(async move {
+                        let space = load_space_record(tx, &scope.space_id).await?;
+                        space.scope.check(&scope)?;
+                        validate_cut(tx, &space, cutoff).await?;
+                        let mut rows = map_notes_at_batch(tx, &scope, cutoff, &ids, |r| {
+                            let meta = r.metadata;
+                            (
+                                r.revision_id,
+                                r.visibility_seq,
+                                meta.parent_folder_id,
+                                meta.doc_class,
+                                meta.memory_slot,
+                                meta.lifecycle,
+                            )
+                        })
+                        .await?;
+                        // Publication can stop between commands in a coalesced writer
+                        // batch. Its journal is a superset, not proof of supersession.
+                        rows.retain(|_, (_, seq, ..)| *seq != cutoff);
+                        if rows.is_empty() {
+                            return Ok(BTreeMap::new());
+                        }
+                        let keys = rows.keys().cloned().collect::<Vec<_>>();
+                        let heads = crate::domain::common::load_note_heads_batch_tx(
+                            tx,
+                            &scope.space_id,
+                            &keys,
+                        )
+                        .await?;
+                        rows.retain(|id, (rev, ..)| {
+                            heads.get(id).is_none_or(|head| head.head_rev_id != *rev)
+                        });
+                        let parents = rows
+                            .values()
+                            .map(|(_, _, parent, ..)| parent.clone())
+                            .collect::<Vec<_>>();
+                        let mut folders = FolderAncestryCache::default();
+                        folders
+                            .preload_batch_tx(tx, &scope.space_id, &parents)
+                            .await?;
+                        let mut history = HistoricalFolderCache::default();
+                        let mut origins = BTreeMap::new();
+                        for (id, (revision, seq, parent, class, slot, lifecycle)) in rows {
+                            let (facts, ancestry) = history
+                                .build_resource_facts_at_cut_tx(
+                                    tx,
+                                    &scope,
+                                    &space.space,
+                                    seq,
+                                    &folders,
+                                    &parent,
+                                    class,
+                                    slot.as_ref(),
+                                    Some(id),
+                                    false,
+                                )
+                                .await?;
+                            origins.insert(
+                                revision,
+                                (
+                                    facts,
+                                    combine_lifecycle(lifecycle, ancestry.folder_lifecycle),
+                                ),
+                            );
+                        }
+                        Ok(origins)
+                    })
+                })
+                .await
+            }
         })
         .await
     }
@@ -532,32 +692,37 @@ impl CanonicalStore {
             return Ok(None);
         };
         let deadline = CommandDeadline::start(&ctx.budget, "read_projection_carrier");
-        let mut budget = ctx.budget.clone();
-        budget.remaining = budget.remaining.min(PROJECTION_READ_LIMIT);
+        // A short carrier snapshot can expire during a large rebuild. Reopen
+        // the same witness once, including its incarnation and purge checks.
         let bytes = deadline
-            .prepare(&budget, || {
-                self.read_verified_blob_with_budget(scope, digest, Some(&budget))
+            .prepare_read(&ctx.budget, || async {
+                let mut attempt = ctx.clone();
+                attempt.budget.remaining =
+                    deadline.remaining(&ctx.budget)?.min(PROJECTION_READ_LIMIT);
+                let bytes = self
+                    .read_verified_blob_with_budget(scope, digest, Some(&attempt.budget))
+                    .await
+                    .map_err(|error| match error {
+                        PortError::Domain(DomainError::ResourceNotFound) => stale(),
+                        other => other,
+                    })?;
+                let scope = scope.clone();
+                let note_id = witness.note_id.clone();
+                attempt.budget.remaining = deadline.remaining(&ctx.budget)?;
+                self.with_projection_read(&attempt, |tx| {
+                    Box::pin(async move {
+                        let record = load_space_record(tx, &scope.space_id).await?;
+                        record.scope.check(&scope)?;
+                        if is_note_purge_fenced_tx(tx, &scope.space_id, note_id.as_str()).await? {
+                            return Err(stale());
+                        }
+                        Ok(())
+                    })
+                })
+                .await?;
+                Ok(bytes)
             })
-            .await
-            .map_err(|error| match error {
-                PortError::Domain(DomainError::ResourceNotFound) => stale(),
-                other => other,
-            })?;
-        let scope = scope.clone();
-        let note_id = witness.note_id.clone();
-        let mut ctx = ctx.clone();
-        ctx.budget.remaining = deadline.remaining(&budget)?;
-        self.with_projection_read(&ctx, |tx| {
-            Box::pin(async move {
-                let record = load_space_record(tx, &scope.space_id).await?;
-                record.scope.check(&scope)?;
-                if is_note_purge_fenced_tx(tx, &scope.space_id, note_id.as_str()).await? {
-                    return Err(stale());
-                }
-                Ok(())
-            })
-        })
-        .await?;
+            .await?;
         Ok(Some(
             String::from_utf8(bytes).map_err(|_| corrupt("note carrier is not UTF-8"))?,
         ))

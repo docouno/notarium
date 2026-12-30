@@ -9,20 +9,36 @@ mod boundary_invariants;
 mod compaction_cases;
 #[path = "agents_runtime/content.rs"]
 mod content_cases;
+#[path = "agents_runtime/directory_contracts.rs"]
+mod directory_contracts;
+#[path = "agents_runtime/egress_settlement.rs"]
+mod egress_settlement;
 #[path = "agents_runtime/engine.rs"]
 mod engine;
+#[path = "agents_runtime/episode_sessions.rs"]
+mod episode_sessions;
 #[path = "agents_runtime/group_wire.rs"]
 mod group_wire;
 #[path = "agents_runtime/keeper_calendar.rs"]
 mod keeper_calendar_cases;
 #[path = "agents_runtime/keeper_turn.rs"]
 mod keeper_turn_cases;
-#[path = "agents_runtime/legacy_mcp.rs"]
-mod legacy_mcp_cases;
 #[path = "agents_runtime/moved_folder_wire.rs"]
 mod moved_folder_cases;
 #[path = "agents_runtime/moved_note_wire.rs"]
 mod moved_note_cases;
+#[path = "agents_runtime/nested_project_sessions.rs"]
+mod nested_project_sessions;
+#[path = "agents_runtime/project_abilities.rs"]
+mod project_abilities;
+#[path = "agents_runtime/project_proposals.rs"]
+mod project_proposals;
+#[path = "agents_runtime/project_reads.rs"]
+mod project_reads;
+#[path = "agents_runtime/project_restore.rs"]
+mod project_restore;
+#[path = "agents_runtime/project_tree.rs"]
+mod project_tree;
 #[path = "agents_runtime/proposals.rs"]
 mod proposal_cases;
 #[path = "agents_runtime/proposal_notes.rs"]
@@ -717,12 +733,6 @@ async fn external_registry_and_memory(pg: bool) {
     .await;
     Box::pin(runtime_ability_cases::secondary_project_abilities_reach_the_wire(&fixture, &scoped))
         .await;
-    Box::pin(
-        legacy_mcp_cases::stored_legacy_episodes_and_notes_round_trip_through_mcp(
-            &fixture, &scoped,
-        ),
-    )
-    .await;
     Box::pin(
         moved_folder_cases::relocated_empty_folder_blocks_old_and_compacted_history(
             &fixture, &scoped,

@@ -76,11 +76,14 @@ pub enum ViewState {
     Ready,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewBlock {
     pub span: ByteSpan,
     pub state: ViewState,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub id: Option<ViewKey>,
     pub raw_yaml: String,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub config: Option<YamlValue>,
     pub diagnostics: Vec<Diagnostic>,
 }

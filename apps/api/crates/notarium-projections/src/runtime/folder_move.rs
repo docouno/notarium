@@ -6,14 +6,14 @@ use notarium_core::{
     ids::FolderId,
 };
 
-use crate::index::{IndexView, L0Delta, PostingKey};
+use crate::index::{IndexView, L0Delta, NotePartition, PostingKey};
 
 use super::{checkpoint_error, records::FolderCatalog};
 
-/// A folder move between active ancestors preserves each note's own parent,
-/// class and lifecycle. Only the old and new ancestor chains gain or lose
-/// subtree members. Their counts move with the already projected subtree.
-pub(super) fn apply_active_move(
+/// A move or project mark preserves each note's immediate parent, class
+/// and lifecycle. Shift only the relevant bitmaps, keeping nested projects
+/// and Space services in their own partitions.
+pub(super) fn apply_active_transition(
     old_folders: &FolderCatalog,
     folders: &mut FolderCatalog,
     changed_folders: &[FolderId],
@@ -26,9 +26,8 @@ pub(super) fn apply_active_move(
     let Some((old, new)) = old_folders.rows.get(moved).zip(folders.rows.get(moved)) else {
         return Ok(false);
     };
-    if old.parent_folder_id.is_none()
-        || new.parent_folder_id.is_none()
-        || old.parent_folder_id == new.parent_folder_id
+    if old.parent_folder_id.is_none() != new.parent_folder_id.is_none()
+        || (old.parent_folder_id == new.parent_folder_id && old.is_project == new.is_project)
         || old.dense_folder_id != new.dense_folder_id
     {
         return Ok(false);
@@ -36,10 +35,14 @@ pub(super) fn apply_active_move(
 
     let before = old_folders.location(moved)?;
     let after = folders.location(moved)?;
-    if before.trashed || after.trashed {
+    if before.trashed
+        || after.trashed
+        || (before.partition == NotePartition::SpaceService)
+            != (after.partition == NotePartition::SpaceService)
+    {
         return Ok(false);
     }
-    let members = index
+    let mut members = index
         .posting(&PostingKey::FolderSubtree(old.dense_folder_id))
         .map_err(checkpoint_error)?;
     let count = old.active_note_count;
@@ -60,8 +63,20 @@ pub(super) fn apply_active_move(
                 row.active_note_count.checked_sub(count)
             }
             .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
-            delta.set_subtree_membership(row.dense_folder_id, &members, include);
+            delta.set_membership(
+                PostingKey::FolderSubtree(row.dense_folder_id),
+                &members,
+                include,
+            );
         }
+    }
+    if before.partition != after.partition {
+        let source = PostingKey::from(before.partition);
+        index
+            .and_posting_inplace(&mut members, &source)
+            .map_err(checkpoint_error)?;
+        delta.set_membership(source, &members, false);
+        delta.set_membership(after.partition.into(), &members, true);
     }
     Ok(true)
 }

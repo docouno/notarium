@@ -14,7 +14,7 @@ use notarium_control::{
 use notarium_core::{
     auth::*,
     classes::{AbilityKind, DocClass},
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::*,
     model::*,
     ports::{control::*, *},
@@ -36,6 +36,109 @@ async fn next_identity(
         .unwrap()
         .revision;
     command(owner, owner, key, revision)
+}
+
+async fn project_pages_and_memory(
+    fixture: &Fixture,
+    control: &ControlService,
+    ctx: &AccountContext,
+    space: &SpaceId,
+) {
+    use ProjectVisibility::*;
+    use notarium_core::DomainError;
+
+    let project = |id| FolderRef {
+        space_id: space.clone(),
+        folder_id: FolderId::from_bytes([id; 16]),
+    };
+    let root = project(80);
+    let child = project(81);
+    {
+        let mut entries = fixture.catalog.project_entries.lock().unwrap();
+        entries.insert(
+            (space.clone(), root.folder_id.clone()),
+            ProjectInfo {
+                is_root: true,
+                parent_folder_id: None,
+                path: String::new(),
+                archived: true,
+                ..project_info(root.clone(), "Root project", "main")
+            },
+        );
+        entries.insert(
+            (space.clone(), child.folder_id.clone()),
+            ProjectInfo {
+                parent_folder_id: Some(root.folder_id.clone()),
+                ..project_info(child.clone(), "Child", "child")
+            },
+        );
+    }
+
+    let wide = AccountContext::new(ctx.auth().restrict_to_space(space).unwrap(), budget());
+    let pinned = AccountContext::new(ctx.auth().restrict_to_project(&root).unwrap(), budget());
+    let list = |ctx, visibility, token| {
+        control.list_projects(ctx, visibility, ControlPageRequest::new(1, token).unwrap())
+    };
+    let page = list(wide.clone(), IncludeArchived, None).await.unwrap();
+    assert_eq!(page.items[0].folder, root);
+    let token = page.continuation.unwrap();
+    for (actor, visibility) in [
+        (wide.clone(), ActiveOnly),
+        (pinned.clone(), IncludeArchived),
+    ] {
+        assert!(matches!(
+            list(actor, visibility, Some(token.clone())).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorStale
+        ));
+    }
+    let second = list(wide.clone(), IncludeArchived, Some(token))
+        .await
+        .unwrap();
+    assert_eq!(second.items[0].folder, child);
+    assert!(second.continuation.is_none());
+    for (visibility, expected) in [(ActiveOnly, &child), (ArchivedOnly, &root)] {
+        let page = list(wide.clone(), visibility, None).await.unwrap();
+        assert_eq!(&page.items[0].folder, expected);
+        assert!(page.continuation.is_none());
+    }
+    let page = list(pinned.clone(), IncludeArchived, None).await.unwrap();
+    assert_eq!(page.items[0].folder, root);
+    assert!(page.continuation.is_none());
+    assert!(
+        list(pinned.clone(), ActiveOnly, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    // Archive changes discovery only. A root project and personal memory
+    // share a physical parent, but a project pin grants only the former.
+    let inspect = |ctx, target| control.inspect_memory_target(ctx, target, "notes".into());
+    let user = MemoryTarget::User {
+        owner: ctx.auth().principal().clone(),
+    };
+    let target = MemoryTarget::Project { folder: root };
+    let slot = inspect(pinned.clone(), target.clone()).await.unwrap();
+    let personal = inspect(wide.clone(), user.clone()).await.unwrap();
+    assert_ne!(slot.resolved.note, personal.resolved.note);
+    assert!(matches!(
+        inspect(pinned.clone(), user).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        inspect(pinned, MemoryTarget::Project { folder: child }).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    // An ordinary descendant folder within the same project cannot own its slot.
+    *fixture.catalog.memory_parent_override.lock().unwrap() = Some(FolderId::from_bytes([82; 16]));
+    assert!(matches!(
+        inspect(wide, target).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
 }
 
 async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
@@ -95,11 +198,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "project".into(),
-            folder: project.clone(),
-            name: "Shared project".into(),
-        },
+        project_info(project.clone(), "Shared project", "project"),
     );
 
     let shared_note = NoteRef {
@@ -116,9 +215,11 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 class: DocClass::UserDoc,
                 project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
 
@@ -146,9 +247,11 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 class: DocClass::UserDoc,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
 
@@ -229,9 +332,11 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 class: DocClass::Skill,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
             },
+            fixed_memory: false,
         },
     );
 
@@ -291,6 +396,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         let page = plane
             .list_projects(
                 agent_ctx.clone(),
+                ProjectVisibility::ActiveOnly,
                 ControlPageRequest::new(20, continuation.take()).unwrap(),
             )
             .await
@@ -393,6 +499,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         CanonicalEffect::ExternalCorpusWrite,
         CanonicalEffect::ChatStop,
         CanonicalEffect::ChatInput,
+        CanonicalEffect::ChatInputWithSpaces(vec![personal_space.id.clone()]),
         CanonicalEffect::ChatRedaction,
     ] {
         let iap_space =
@@ -400,7 +507,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         assert!(
             matches!(
                 plane
-                    .fence_canonical_effect(iap_auth.clone(), iap_space, effect)
+                    .fence_canonical_effect(iap_auth.clone(), iap_space, effect.clone())
                     .await,
                 Err(PortError::Domain(DomainError::AccessDenied))
             ),
@@ -411,7 +518,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         assert!(
             matches!(
                 plane
-                    .fence_canonical_effect(proposal_ro_auth.clone(), ro_space, effect)
+                    .fence_canonical_effect(proposal_ro_auth.clone(), ro_space, effect.clone())
                     .await,
                 Err(PortError::Domain(DomainError::AccessDenied))
             ),
@@ -450,13 +557,34 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         )
         .unwrap();
     let provider_bound_claim_space =
-        SpaceContext::new(provider_bound_claim_auth, effect_scope, budget()).unwrap();
+        SpaceContext::new(provider_bound_claim_auth.clone(), effect_scope, budget()).unwrap();
     assert!(matches!(
         plane
             .fence_canonical_effect(
                 ctx.auth().clone(),
-                provider_bound_claim_space,
+                provider_bound_claim_space.clone(),
                 CanonicalEffect::ChatClaim,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    // Asymmetric InAppProvider pairing between authority and ctx on AgentRuntimeWrite must fail closed.
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(
+                claim_run_auth.clone(),
+                provider_bound_claim_space,
+                CanonicalEffect::AgentRuntimeWrite,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(
+                provider_bound_claim_auth,
+                claim_space.clone(),
+                CanonicalEffect::AgentRuntimeWrite,
             )
             .await,
         Err(PortError::Domain(DomainError::AccessDenied))
@@ -492,6 +620,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         class: DocClass::UserDoc,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -573,7 +702,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                                 operation: "create_note".into(),
                                 caller: None,
                             },
-                            safe_result: "{\"ok\":true}".into(),
+                            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                             effect: AgentEffect::Write,
                             ttl_ms: 60_000,
                             tentative: false,
@@ -636,7 +765,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         hit,
         Some(McpDedupHit {
             operation: "create_note".into(),
-            safe_result: "{\"ok\":true}".into(),
+            safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
             effect: AgentEffect::Write,
             replayed: true,
         })
@@ -783,7 +912,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                         operation: "create_note".into(),
                         caller: None,
                     },
-                    safe_result: "{\"ok\":true}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: AgentEffect::Write,
                     ttl_ms: 60_000,
                     tentative: false,
@@ -838,7 +967,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                     operation: "edit_note".into(),
                     caller: Some(owner_call_id.clone()),
                 },
-                safe_result: r#"{"plan":"v1"}"#.into(),
+                safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                 effect: AgentEffect::Write,
                 ttl_ms: 60_000,
                 tentative: true,
@@ -1001,6 +1130,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         "inspect_memory_target on Archived Space must fail SpaceReadOnly before project_root, got {archived_mem_err:?}"
     );
 
+    project_pages_and_memory(&fixture, &control, &ctx, &personal_space.id).await;
     control
         .logout(evidence(AuthEvidenceKind::Session, token.expose()))
         .await

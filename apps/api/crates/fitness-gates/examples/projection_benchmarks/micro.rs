@@ -126,6 +126,7 @@ impl Fixture {
             title_fold: format!("task {index:06}"),
             preview: format!("Hydrated benchmark card {index:06}"),
             doc_class: doc.class,
+            memory_slot: None,
             lifecycle: Lifecycle::Active,
             byte_size: 32,
             content_digest: Some(digest),
@@ -222,7 +223,12 @@ impl Fixture {
             builder.add_note(note.index_row()).unwrap();
         }
         builder.set_graph(graph(count));
-        let path = root.space_fast_index(self.generation, &self.scope.space_id, seq);
+        let path = root.space_fast_index_with_nonce(
+            self.generation,
+            &self.scope.space_id,
+            seq,
+            "00000000000000000000000000000004",
+        );
         let identity = IndexIdentity {
             generation: self.generation,
             scope: self.scope.clone(),
@@ -285,6 +291,7 @@ impl SyntheticNote {
                 Lifecycle::Active,
             ),
             ancestors: self.ancestors,
+            partition: notarium_projections::index::NotePartition::UnassignedOrdinary,
             trashed_ancestor: false,
             fields: &self.fields,
             tags: &self.tags,

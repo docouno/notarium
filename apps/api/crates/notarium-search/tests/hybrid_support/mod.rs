@@ -1,8 +1,9 @@
 pub mod ort;
+pub mod projects;
 pub mod regressions;
 pub mod remote;
 
-use notarium_canonical::{CanonicalStore, chats::search::HydratedChatHit};
+use notarium_canonical::{CanonicalStore, chats::search::PreparedSearchChatHits};
 use notarium_core::{
     DomainError, DomainResult,
     auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
@@ -12,11 +13,12 @@ use notarium_core::{
         ChatThreadId, CommandKey, ContentDigest, FolderId, GrantId, NoteId, PrincipalId,
         ProjectionGeneration, RequestId, RevisionId, SpaceId, SpaceSeq, ThreadEntrySeq,
     },
-    model::{DenseNodeId, DenseNodeIter, HistoryScope, SnapshotCut},
+    model::{DenseNodeId, DenseNodeIter, DenseNodeSet, HistoryScope, SnapshotCut},
     ports::{
         CallBudget, Cancellation, ChangeBroadcast, ChangeNotice, ChangeRead, ChangeReadResult,
-        ChangeSubscription, MaintenanceContext, Mutation, NoteCard, PageLimit, PortFuture,
-        ServiceAuthority, ServicePurpose, SpaceContext, StructuralReadPort, StructuralSnapshot,
+        ChangeSubscription, MaintenanceContext, MarkProject, Mutation, NoteCard, NoteWritePort,
+        PageLimit, PortFuture, ServiceAuthority, ServicePurpose, SpaceContext, StructuralReadPort,
+        StructuralSnapshot,
     },
     query::{
         FieldFilterAstV1, FieldObservation, FieldSchema, FieldType, FieldValue, Predicate,
@@ -60,12 +62,16 @@ pub fn context_with_grant(
     principal: &PrincipalId,
     grant: SpaceGrant,
 ) -> SpaceContext {
-    let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
-        principal.clone(),
-        GrantId::from_bytes([1; 16]),
-        BTreeMap::from([(scope.space_id.clone(), grant)]),
-        true,
-    ));
+    let management = grant.role == SpaceRole::Owner && grant.project_root.is_none();
+    let auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            principal.clone(),
+            GrantId::from_bytes([1; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            true,
+        )
+        .with_human_management(management),
+    );
     SpaceContext::new(
         auth,
         scope.clone(),
@@ -92,6 +98,34 @@ pub fn mutation<T>(ctx: &SpaceContext, input: T) -> Mutation<T> {
     }
 }
 
+pub async fn mark_project(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    folder: &FolderId,
+    slug: &str,
+) -> SpaceSeq {
+    let before = store
+        .resolve_folder_path(ctx.clone(), Some(folder.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = mutation(
+        ctx,
+        MarkProject {
+            folder: folder.clone(),
+            project_slug: slug.to_owned(),
+            display_name: None,
+        },
+    );
+    request.preconditions.revision = Some(before.revision);
+    store
+        .mark_project(ctx.clone(), request)
+        .await
+        .unwrap()
+        .receipt
+        .seq()
+}
+
 /// A deliberately independently advanced implementation of the projection port.
 pub struct Projection {
     pub store: Arc<CanonicalStore>,
@@ -105,10 +139,14 @@ pub struct View {
     rows: Vec<(NoteId, FolderId)>,
     parents: BTreeMap<FolderId, Option<FolderId>>,
     projects: BTreeSet<FolderId>,
+    pin: Option<FolderId>,
+    service_classes: BTreeMap<NoteId, DocClass>,
     edges: BTreeMap<u32, Vec<u32>>,
     fields: BTreeMap<NoteId, BTreeMap<String, FieldObservation<FieldValue>>>,
     pub blocked_lookup: Option<(NoteId, Arc<AtomicBool>)>,
     pub blocked_project: Option<Arc<AtomicBool>>,
+    pub filter_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub validate_filter_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl View {
@@ -123,10 +161,14 @@ impl View {
             rows: Vec::new(),
             parents: BTreeMap::from([(root, None)]),
             projects: BTreeSet::new(),
+            pin: None,
+            service_classes: BTreeMap::new(),
             edges: BTreeMap::new(),
             fields: BTreeMap::new(),
             blocked_lookup: None,
             blocked_project: None,
+            filter_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            validate_filter_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -135,8 +177,16 @@ impl View {
         self.cut.projected_seq = seq;
     }
 
+    pub fn set_canonical_seq(&mut self, seq: SpaceSeq) {
+        self.cut.canonical_seq = seq;
+    }
+
     pub fn index(&mut self, note: NoteId, parent: FolderId) {
         self.rows.push((note, parent));
+    }
+
+    pub fn mark_project(&mut self, folder: &FolderId) {
+        self.projects.insert(folder.clone());
     }
 
     pub fn folder(&mut self, folder: FolderId, parent: FolderId) {
@@ -156,11 +206,69 @@ impl View {
         self.fields.insert(note, status_field(status));
     }
 
-    fn in_folder(&self, member: &FolderId, folder: &FolderId) -> bool {
-        std::iter::successors(Some(member), |id| {
+    fn ancestors<'a>(&'a self, folder: &'a FolderId) -> impl Iterator<Item = &'a FolderId> {
+        std::iter::successors(Some(folder), move |id| {
             self.parents.get(*id).and_then(Option::as_ref)
         })
-        .any(|ancestor| ancestor == folder)
+    }
+
+    fn in_pin(&self, member: &FolderId) -> bool {
+        self.pin.as_ref().is_none_or(|pin| {
+            self.ancestors(member)
+                .find(|id| self.projects.contains(*id))
+                == Some(pin)
+        })
+    }
+
+    fn in_folder(&self, member: &FolderId, folder: &FolderId) -> bool {
+        self.in_pin(member) && self.ancestors(member).any(|ancestor| ancestor == folder)
+    }
+
+    fn status_schema() -> BTreeMap<String, FieldSchema> {
+        BTreeMap::from([(
+            "status".to_owned(),
+            FieldSchema {
+                kind: FieldType::Scalar(ScalarType::String),
+                nullable: false,
+            },
+        )])
+    }
+
+    fn filtered<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+        exclude_space_service: bool,
+    ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
+        self.filter_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            filter.validate_declared(&Self::status_schema())?;
+            let skip_services = exclude_space_service || self.pin.is_some();
+            if !skip_services
+                && matches!(&filter.predicate, Predicate::All(items) if items.is_empty())
+            {
+                return Ok(None);
+            }
+            let empty = BTreeMap::new();
+            let nodes = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (note, folder))| {
+                    self.in_pin(folder)
+                        && (!skip_services || !self.service_classes.contains_key(note))
+                })
+                .filter_map(|(index, (note, _))| {
+                    filter
+                        .predicate
+                        .matches(self.fields.get(note).unwrap_or(&empty))
+                        .then_some(index as u32)
+                })
+                .collect::<Vec<_>>();
+            Ok(Some(DenseNodeIter::from_iter(
+                self.cut.generation,
+                nodes.into_iter(),
+            )))
+        })
     }
 }
 
@@ -201,8 +309,11 @@ impl StructuralSnapshot for View {
     }
 
     fn doc_class(&self, node: DenseNodeId) -> DomainResult<DocClass> {
-        self.note_id(node)?;
-        Ok(DocClass::UserDoc)
+        Ok(self
+            .service_classes
+            .get(&self.note_id(node)?)
+            .copied()
+            .unwrap_or(DocClass::UserDoc))
     }
 
     fn folder_subtree<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeIter<'a>> {
@@ -238,11 +349,10 @@ impl StructuralSnapshot for View {
                 observed.store(true, Ordering::SeqCst);
                 std::future::pending::<()>().await;
             }
-            Ok(std::iter::successors(Some(folder), |id| {
-                self.parents.get(*id).and_then(Option::as_ref)
-            })
-            .find(|ancestor| self.projects.contains(*ancestor))
-            .cloned())
+            Ok(self
+                .ancestors(folder)
+                .find(|ancestor| self.projects.contains(*ancestor))
+                .cloned())
         })
     }
 
@@ -250,33 +360,27 @@ impl StructuralSnapshot for View {
         &'a self,
         filter: &'a FieldFilterAstV1,
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
+        self.filtered(filter, false)
+    }
+
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        self.validate_filter_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            filter.validate(&BTreeMap::from([(
-                "status".to_owned(),
-                FieldSchema {
-                    kind: FieldType::Scalar(ScalarType::String),
-                    nullable: false,
-                },
-            )]))?;
-            if matches!(&filter.predicate, Predicate::All(items) if items.is_empty()) {
-                return Ok(None);
-            }
-            let empty = BTreeMap::new();
-            let nodes = self
-                .rows
-                .iter()
-                .enumerate()
-                .filter_map(|(index, (note, _))| {
-                    filter
-                        .predicate
-                        .matches(self.fields.get(note).unwrap_or(&empty))
-                        .then_some(index as u32)
-                })
-                .collect::<Vec<_>>();
-            Ok(Some(DenseNodeIter::from_iter(
-                self.cut.generation,
-                nodes.into_iter(),
-            )))
+            filter.validate_declared(&Self::status_schema())?;
+            Ok(())
+        })
+    }
+
+    fn filter_note_set<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+        exclude_space_service: bool,
+    ) -> PortFuture<'a, Option<DenseNodeSet>> {
+        Box::pin(async move {
+            Ok(self
+                .filtered(filter, exclude_space_service)
+                .await?
+                .map(|iter| DenseNodeSet::Ids(iter.collect())))
         })
     }
 
@@ -324,7 +428,10 @@ impl StructuralReadPort for Projection {
                     .unwrap_or_default(),
             };
             loop {
-                let view = self.snapshot.read().unwrap().clone();
+                let mut view = self.snapshot.read().unwrap().clone();
+                view.pin = ctx.auth().spaces()[&ctx.scope().space_id]
+                    .project_root
+                    .clone();
                 ctx.check_current(&view.cut.scope)?;
                 if required > view.cut.projected_seq {
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -335,12 +442,16 @@ impl StructuralReadPort for Projection {
         })
     }
 
-    fn is_live_visible<'a>(
+    fn filter_live_visible<'a>(
         &'a self,
         _: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
-        Box::pin(async move { Ok(self.live.read().unwrap().contains(note)) })
+        notes: &'a [NoteId],
+        _: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
+        Box::pin(async move {
+            let live = self.live.read().unwrap();
+            Ok(notes.iter().map(|id| live.contains(id)).collect())
+        })
     }
 
     fn hydrate(
@@ -350,18 +461,24 @@ impl StructuralReadPort for Projection {
         notes: Vec<NoteId>,
     ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
         Box::pin(async move {
-            let carriers = SearchCarrierReadPort::read_note_documents_at_cutoff(
-                &*self.store,
-                ServiceAuthority::admit(ServicePurpose::Search),
-                ctx.budget.clone(),
-                cut.scope,
-                cut.projected_seq,
-                notes,
-            )
-            .await?;
-            Ok(carriers
-                .into_iter()
-                .map(|(_, row)| {
+            let mut out = Vec::with_capacity(notes.len());
+            let mut offset = 0usize;
+            while offset < notes.len() {
+                let chunk = SearchCarrierReadPort::read_note_documents_at_cutoff(
+                    &*self.store,
+                    ServiceAuthority::admit(ServicePurpose::Search),
+                    ctx.budget.clone(),
+                    cut.scope.clone(),
+                    cut.projected_seq,
+                    notes[offset..].to_vec(),
+                )
+                .await?;
+                assert!(
+                    !chunk.is_empty(),
+                    "read_note_documents_at_cutoff must make forward progress"
+                );
+                offset += chunk.len();
+                out.extend(chunk.into_iter().map(|(_, row)| {
                     let row = row?;
                     let document =
                         ClassEgressFence::search_metadata(row.document.metadata(), ctx.auth())
@@ -372,18 +489,19 @@ impl StructuralReadPort for Projection {
                         path: String::new(),
                         preview: String::new(),
                     })
-                })
-                .collect())
+                }));
+            }
+            Ok(out)
         })
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SeedPageAttempt {
     pub after: Option<NoteId>,
     scope: HistoryScope,
     cutoff: Option<SpaceSeq>,
-    limit: PageLimit,
+    pub limit: PageLimit,
     request: RequestId,
 }
 
@@ -400,6 +518,10 @@ pub struct ControlledCarriers {
     pub release_chat: Notify,
     pub hold_note_reads: AtomicBool,
     pub note_read_held: Notify,
+    pub reject_overlay_batch: AtomicBool,
+    pub hold_before_hydration: AtomicBool,
+    pub hold_hydrated_notes: AtomicBool,
+    pub release_notes: Notify,
     hold_seed_tail_spaces: StdMutex<BTreeSet<SpaceId>>,
     seed_tail_held_count: AtomicUsize,
     seed_tail_held: Notify,
@@ -421,6 +543,10 @@ impl ControlledCarriers {
             release_chat: Notify::new(),
             hold_note_reads: AtomicBool::new(false),
             note_read_held: Notify::new(),
+            reject_overlay_batch: AtomicBool::new(false),
+            hold_before_hydration: AtomicBool::new(false),
+            hold_hydrated_notes: AtomicBool::new(false),
+            release_notes: Notify::new(),
             hold_seed_tail_spaces: StdMutex::new(BTreeSet::new()),
             seed_tail_held_count: AtomicUsize::new(0),
             seed_tail_held: Notify::new(),
@@ -477,7 +603,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
                 limit,
                 request: budget.request.clone(),
             });
-            if attempts.len() == 2 {
+            if matches!(attempts.len(), 2 | 3) {
                 return Box::pin(async {
                     Err(notarium_canonical::codec::deadline_not_committed(
                         "seed_page_deadline",
@@ -485,7 +611,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
                     ))
                 });
             }
-            PageLimit::new(2).unwrap()
+            PageLimit::new(limit.get().min(2)).unwrap()
         } else {
             limit
         };
@@ -560,28 +686,24 @@ impl SearchCarrierReadPort for ControlledCarriers {
         ctx: SpaceContext,
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
+        max_batch_bytes: u64,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>> {
+        if targets.len() > 1 && self.reject_overlay_batch.swap(false, Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(notarium_canonical::codec::deadline_not_committed(
+                    "overlay_deadline",
+                    "injected overlay deadline",
+                ))
+            });
+        }
         SearchCarrierReadPort::read_note_revisions_for_overlay(
             &*self.canonical,
             authority,
             ctx,
             filter_cut,
             targets,
+            max_batch_bytes,
         )
-    }
-
-    fn read_authorized_documents_for_search(
-        &self,
-        ctx: SpaceContext,
-        targets: Vec<SearchDocumentTarget>,
-    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
-        if self.hold_note_reads.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                self.note_read_held.notify_one();
-                std::future::pending().await
-            });
-        }
-        SearchCarrierReadPort::read_authorized_documents_for_search(&*self.canonical, ctx, targets)
     }
 
     fn read_authorized_documents_for_search_bounded(
@@ -596,20 +718,36 @@ impl SearchCarrierReadPort for ControlledCarriers {
                 std::future::pending().await
             });
         }
-        SearchCarrierReadPort::read_authorized_documents_for_search_bounded(
-            &*self.canonical,
-            ctx,
-            targets,
-            max_batch_bytes,
-        )
+        Box::pin(async move {
+            if self.hold_before_hydration.swap(false, Ordering::SeqCst) {
+                self.note_read_held.notify_one();
+                self.release_notes.notified().await;
+            }
+            let notes = SearchCarrierReadPort::read_authorized_documents_for_search_bounded(
+                &*self.canonical,
+                ctx,
+                targets,
+                max_batch_bytes,
+            )
+            .await?;
+            if self.hold_hydrated_notes.swap(false, Ordering::SeqCst) {
+                self.note_read_held.notify_one();
+                self.release_notes.notified().await;
+            }
+            Ok(notes)
+        })
     }
 
     fn visible_chat_hit_keys<'a>(
         &'a self,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&'a notarium_core::ids::FolderId>,
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>> {
-        Box::pin(self.canonical.visible_chat_hit_keys(ctx, candidates))
+        Box::pin(
+            self.canonical
+                .visible_chat_hit_keys(ctx, candidates, folder),
+        )
     }
 
     fn prepare_search_chat_hits<'a>(
@@ -618,14 +756,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<
-        'a,
-        (
-            Vec<HydratedChatHit>,
-            bool,
-            Option<(ChatThreadId, ThreadEntrySeq)>,
-        ),
-    > {
+    ) -> PortFuture<'a, PreparedSearchChatHits> {
         Box::pin(async move {
             if self.hold_chat.swap(false, Ordering::SeqCst) {
                 self.chat_held.notify_one();

@@ -525,7 +525,7 @@ pub(super) fn recover_directory(store: &CanonicalStore, dir: &Path) -> Result<()
         let Some(raw) = file_name.strip_suffix(".pending") else {
             continue;
         };
-        let Ok(id) = ArtifactId::parse_v1(raw) else {
+        let Ok(id) = ArtifactId::parse(raw) else {
             continue;
         };
         let mut options = CapOpenOptions::new();

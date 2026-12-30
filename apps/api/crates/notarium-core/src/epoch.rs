@@ -64,15 +64,6 @@ impl DataRoot {
             .with_file_name("spaces")
             .join(space.as_str())
     }
-    pub fn space_fast_index(
-        &self,
-        generation: ProjectionGeneration,
-        space: &SpaceId,
-        seq: SpaceSeq,
-    ) -> PathBuf {
-        self.space_fast_index_dir(generation, space)
-            .join(format!("fast_index_{}.mmap", seq.get()))
-    }
     pub fn space_fast_index_with_nonce(
         &self,
         generation: ProjectionGeneration,
@@ -133,10 +124,12 @@ pub enum ReadyState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpochManifestV1 {
     pub epoch_version: u32,
     pub installation_id: InstallationId,
     pub state: ReadyState,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub receipt_sha256: Option<ContentDigest>,
 }
 
@@ -264,10 +257,12 @@ pub fn classify(facts: &StorageEpochFacts) -> EpochClassification {
         .chain(canonical.map(|m| &m.installation_id))
         .chain(migration.map(|m| &m.installation_id))
         .chain(facts.keyring.present());
-    if let Some(first) = identities.next()
-        && identities.any(|other| first != other)
-    {
-        return corrupt(R::InstallationMismatch);
+    if let Some(first) = identities.next() {
+        for other in identities {
+            if first != other {
+                return corrupt(R::InstallationMismatch);
+            }
+        }
     }
     if facts.key_rows_exist && facts.keyring.missing() {
         return corrupt(R::MissingKeyring);

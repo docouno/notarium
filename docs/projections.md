@@ -27,7 +27,7 @@ retired readers) contains the dense-ID lookup, 24-byte packed ordering headers,
 filter indexes (with 4,096-bucket tag partitioning for high-cardinality tag
 sets), forward and reverse graph edges and community assignments. The writer
 synchronizes the file before publishing its trusted digest and nonce. Opening
-checks the format (`v2`), locked CRoaring ABI, Space and history, section bounds
+checks the format (`v3`), locked CRoaring ABI, Space and history, section bounds
 and alignment, and single-pass BLAKE3 digest before using aligned bitmap views.
 Resident mappings have a bounded least-recently-used pool with defaults of 64
 Spaces on Desktop and 256 on Server and Cloud. On Unix, hard purges immediately
@@ -93,12 +93,81 @@ During event stream recovery, the
 projector checks the erasure floor again under the final owner permit.
 Shutdown interrupts waits for both publication and history verification.
 
-Startup can rebuild a recognized older layout into a new generation under the
-same single-owner control descriptor and reclaim obsolete schemas and cache files
-once open handles release. Cache files are reclaimed on the node that owns them.
+Startup can build a fresh generation under the same single-owner control
+descriptor. Obsolete schemas and cache files are reclaimed once open handles
+release. Cache files are reclaimed on the node that owns them.
 Give each PostgreSQL serving process its own cache root. A runtime restart within
 the same process can reuse the root while a detached canonical writer or a
 retained snapshot holds it.
+
+## Project reads
+
+The Space root and any eligible folder below it can be projects. Each note
+belongs to its nearest enclosing project, even when that project is archived.
+The checkpoint stores separate bitmaps for each nearest project, ordinary
+notes outside projects and Space services. Profiles, user memory, unbound
+memory directly in the root and the root's `.abilities` tree stay at Space
+scope. A confirmed project memory slot and the root's `.project-abilities`
+tree belong to the root project. An explicit Keeper grant for a Space skill
+allows that skill to be read separately.
+
+A project filter selects a subtree within the reader's authority. For example,
+given projects `team` and `team/docs`, a Space-wide reader selecting `team`
+can see both. A grant for `team` stops before `team/docs`. A grant for
+`team/docs` receives paths such as `docs/api/plan.md`. These boundaries apply
+to folder traversal, note cards, project views and graph lenses. Folder reads
+check the assignment at the snapshot cut and again at delivery. Project
+queries exclude Space services even for a Space-wide reader. Recursive
+listings apply this rule as soon as the folder becomes a project, including
+when the published cut still precedes the mark.
+
+An explicit folder path in a stored `nota` source starts at the Space root
+for every reader. A reader pinned to a nested project cannot resolve a
+source path that uses hidden ancestor names. Use the canonical folder ID
+to address that folder across grants, or a project source for the view's
+own project. A missing path never falls back to an ID lookup.
+
+When publication lags, the bounded journal identifies revisions that may
+have changed. A writer batch can span several published cuts. The reader
+compares revision IDs before requiring access at write time for a superseded
+revision. It checks this access before counting, paging or graph traversal.
+A page of links checks the requested note and the endpoints on that page. A rank change alone keeps the same note revision. An
+exact receipt for that rank still needs access to the selected text if a
+later edit supersedes it. The same rule applies to link sources and the
+view definition on each page. When the bounded live revision journal has a gap
+(e.g., after a restart or more than 4,096 edits to existing notes), the reader
+falls back to bounded Canonical queries (`read_projection_superseded_notes_page`
+and `read_projection_revision_origins`) instead of failing with `CursorStale`,
+while pure brand-new note creates never evict prior edits from the journal.
+A retained project snapshot hides newly superseded entries until it is
+reopened. The journal indexes the last edit per note so each edge lookup
+can check for changes without scanning the journal.
+
+`project_note_counts` excludes folder covers from active counts, while
+recursive listings of a selected project exclude only active folder covers
+from child notes and preserve trashed covers under `Trashed` and
+`ActiveAndTrashed`. The selected folder's visible cover has a separate page. Its path, project and fields follow the children's cut
+even if a more recent folder move left the cover revision unchanged.
+A dedicated cover bitmap follows confirmed cover links
+through edits, moves and recovery. The in-memory delta keeps these links
+separate from note replacements. After a cover change or a bulk membership
+change, recovery rebuilds from the durable SQL cut because the `L0S1` journal
+only records changed slot IDs.
+
+Counts intersect the active, readable membership bitmap with each document
+class. The caller can supply the folder cut from `project_bootstrap_snapshot`,
+which reads the project, folder, direct children and cover in one canonical
+transaction. A folder change or an edit to the selected project's cover
+between the two cuts returns `CursorStale`. Unrelated note writes leave
+this check valid.
+
+The project vocabulary uses the same membership without encrypted notes and
+returns up to 50 distinct values per list in lexical order. Exact tag postings
+cover the entire selection. For bucketed tags, the reader checks at most
+1,000 memory notes and 1,000 other notes in dense ID order under one metadata
+byte budget. Categories use the memory scan even with exact tag postings.
+A confirmed slot supplies its category. For unbound memory the reader uses
+the nonempty suffix of `memory-<category>`.
 
 ## Authoring a view
 
@@ -168,6 +237,13 @@ bounded delta replay) and retry on `CursorStale` without scanning all canonical
 note carriers; full canonical reconstruction is reserved for explicit historical
 cutoffs.
 
+The board planner checks the source folder and declared classes before
+evaluating filters. A move changes the shared order and requires access to
+the entire source. When a recursive source includes a nested project, an
+actor confined to its parent can still read the visible subset. Subscribers
+with a project grant receive a resync for visible changes on recursive boards.
+Hidden cards trigger no signal and shared counts and ranks remain private.
+
 After an uncertain board move, retry the same command key and payload.
 If another invocation commits the move while this one is checking its card or
 view, the writer can return the recorded result within the original deadline.
@@ -178,11 +254,12 @@ See [history and causal reads](core-contracts.md#history-and-causal-reads).
 
 External URI targets create no link candidates or graph edges.
 
-A stable note ID in the current format resolves only to that identity.
-A bare folder ID never creates a note edge or backlink. Qualify the name
-with a path such as `./<id>.md` to link to a note named after a folder ID.
-A legacy-shaped name checks for an exact live legacy ID before applying the
-human-name rules. An unqualified name tries its source folder, then the Space's
+A stable note ID in the native v1 format (`nt_<32hex>`) resolves only to that
+identity. A bare folder ID (`fld_<32hex>`) never creates a note edge or
+backlink; qualify the name with a path such as `./<id>.md` to link to a note
+named after a folder ID. Every non-v1 target name — including 12-character
+authored words — resolves strictly by human-name rules. An unqualified name
+tries its source folder, then the Space's
 filenames, titles, frontmatter slugs, authored aliases and historical note
 aliases. Explicit paths preserve their directory qualification. They check
 filenames, titles and frontmatter slugs within the live folder, then historical
@@ -190,8 +267,10 @@ note aliases scoped to that folder. If a directory segment no longer exists,
 the folder-move aliases can resolve it when each segment and the final note are
 unambiguous. Active candidates tie-break by creation time and then note ID.
 
-Derived schema 6 stores each note's sorted set of link candidates by dense
-note ID and position within the set. PostgreSQL indexes the first 256
+Derived schema 8 stores each note's sorted set of link candidates by dense
+note ID and position within the set, and indexes active project folders with
+a partial covering index (`projected_folder_project`) alongside
+`projected_folder_paths`. PostgreSQL indexes the first 256
 characters of long titles, link names and directory paths. Lookups compare
 the complete text, so names with a common prefix remain distinct. When a
 folder moves, the projector checks the full path for subtree membership.
@@ -202,15 +281,24 @@ During a cold build, note and alias pages have byte budgets in addition to
 row limits. A single oversized record can advance the cursor. The projector
 stages each card before preparing the next one and flushes link keys by
 size. Checkpoint construction also reads note pages by size.
+
+If a short snapshot expires while opening a note body, the projector can
+repeat that read once within the caller's original deadline. The retry
+uses the same revision and checks the Space incarnation and purge fence
+before delivery. The rebuild benchmark still counts expired transactions.
+
 During replay and purge recovery, the projector measures link rows before
 reading their targets. A page can hold 16 MiB or one larger row. The next
 page starts after the last returned link, even when the page is short.
 
-A folder move updates matching path references and keeps the unqualified
-title candidates. For a subtree moving between active ancestors, the projector
+A folder move rechecks matching path references. The projector checks source
+eligibility in one query per page of up to 200 links. Resolving each path
+can require additional lookups of candidates and aliases. For a subtree
+moving between active ancestors, the projector
 shifts the subtree membership bitmap and active note count across the affected
-ancestor chains. A note's project membership comes from its parent folder, so
-the move can update that membership without rewriting note rows.
+ancestor chains. The projector also updates nearest-project membership when a
+folder moves or becomes a project. Nested projects retain their own membership.
+These operations preserve note rows and unqualified title candidates.
 
 Supercluster queries require full plain-note access across the Space (callers
 narrowed by `project_root` or missing plain `DocClass` grants receive
@@ -259,11 +347,10 @@ until asynchronous catch-up applies the erasure, scrubs derived rows and
 in-memory event queues, and (for note `Purge`/`MintAndPurge`) unlinks obsolete
 local `.mmap` checkpoints. Cleanup covers the same history in current, candidate
 and retained generations, including generations pinned by another Space.
-Recovery also applies offline erasures. SQL cleanup supports derived
-schemas 5 and 6, even if the index format or Unicode versions are obsolete.
-Startup rebuilds schema 5 in a fresh generation before serving reads. Incompatible tables stay unavailable until their generation
-can be reclaimed after the last handle closes. Portable backups carry canonical data and exclude
-installation-local projection cache bindings.
+Recovery also applies offline erasures. Incompatible tables stay unavailable
+until their generation can be reclaimed after the last handle closes. Portable
+backups carry canonical data and exclude installation-local projection cache
+bindings.
 
 A batch with a purge or redaction records its last sequence in
 `spaces.erasure_batch_seq` alongside the head update. Delivery waits for
@@ -343,6 +430,21 @@ presence of physical ranks. The report records process peak memory (`VmHWM`),
 enforces explicit `p95` and `p99` guardrails, and includes microprofile timings
 for sequential single-note CoW `L0Delta` edits and high-cardinality
 (70,000-tag) bucketed tag probes.
+
+The project workload compares a single note, a 100,000-note subtree and a
+grant confined to its nearest project. It times aggregation and vocabulary
+separately, recording derived SQL reads and rows, checkpoint bitmap lookups
+and class intersections. Aggregation must match a single folder lookup with
+its watermark. An extra folder traversal serves as a control. This corpus has
+direct tag postings and no memory notes, so the vocabulary requires no SQL.
+
+The same workload starts lexical search alongside the projector, marks the
+root, moves a branch containing two nested projects, marks the branch and
+moves it again. It checks search visibility after each change and records
+command latency, projection catch-up and folder path refresh work. Structural
+changes must preserve the Tantivy commit and directory, insert no lexical
+documents and leave unqualified title links and candidate keys untouched.
+A content edit changes the title, text and a link to verify the write counters.
 
 The report records p50, p95 and p99 for the read workloads, plus durable tail
 replay, board receipt and import observations, and cold rebuild. The replay

@@ -69,20 +69,24 @@ pub enum ValidationReason {
 
 /// Structured positions are facts, never source snippets or parser messages.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Diagnostic {
     pub reason: ValidationReason,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub location: Option<SourceLocation>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceLocation {
     pub byte_offset: u64,
     pub line: u64,
     pub column: u64,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub code_point: Option<char>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Error, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
+#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DomainError {
     #[error("provider request rejected")]
     Provider {
@@ -110,6 +114,7 @@ pub enum DomainError {
     #[error("revision conflict")]
     RevisionConflict {
         current: RevisionId,
+        #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
         lineage: Option<LineageEpoch>,
     },
     #[error("path conflict")]

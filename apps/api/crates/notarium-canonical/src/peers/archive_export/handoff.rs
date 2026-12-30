@@ -41,6 +41,7 @@ use crate::peers::{
 /// The immutable descriptor binds the reader's taint to the exported cut.
 /// A descriptor missing the mask cannot authorize a download.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoredExport {
     pub object: ArchiveObject,
     pub chat_taint_mask: u32,
@@ -1161,7 +1162,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(), vec![("agent-memory".into(), 1)]);
-        db.execute("INSERT INTO revision_purge_fences VALUES('space',zeroblob(16),'f1',2,'active',NULL,0,0)", []).unwrap();
+        db.execute("INSERT INTO revision_purge_fences VALUES('space',zeroblob(16),'f1',2,'active',NULL,0,0,0)", []).unwrap();
         assert!(read().is_empty());
     }
 

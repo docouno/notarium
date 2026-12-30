@@ -19,9 +19,10 @@ use super::{
     VaultBinding, VaultFileStamp, VaultImport, VaultNote, VaultNoteHead, VaultObservation,
     VaultPath, VaultSchema,
     storage::{
-        active_binding_tx, check_actor, check_file, check_page, check_path, delete_observation_tx,
-        guarded_candidate_tx, observation_changed, observation_for_key_tx, observation_for_note_tx,
-        path_conflict, path_digest, require_binding_tx, upsert_indexed_observation_tx,
+        active_binding_tx, check_actor, check_file, check_page, check_path, check_write_actor,
+        delete_observation_tx, guarded_candidate_tx, observation_changed, observation_for_key_tx,
+        observation_for_note_tx, path_conflict, path_digest, require_binding_tx,
+        upsert_indexed_observation_tx,
     },
 };
 use crate::{
@@ -87,7 +88,7 @@ WHERE space_id = $1 AND parent_folder_id = $2
 ORDER BY note_id COLLATE \"C\"
 LIMIT $7";
 
-fn is_vault_note(class: DocClass) -> bool {
+pub(super) fn is_vault_note(class: DocClass) -> bool {
     matches!(class, DocClass::UserDoc | DocClass::EncryptedNote)
 }
 
@@ -97,8 +98,11 @@ struct VaultNoteMetadata {
     note: NoteRevision,
     class: DocClass,
     parent: FolderId,
+    ancestors: Vec<FolderId>,
     folder_path: String,
     slug: String,
+    folder_page: bool,
+    writable: bool,
     digest: ContentDigest,
 }
 
@@ -114,7 +118,7 @@ async fn load_active_note_tx(
     ctx: &SpaceContext,
     note: &NoteId,
     kind: VaultRead,
-) -> Result<Option<(NoteHeadRow, String, PendingTaint)>, PortError> {
+) -> Result<Option<(NoteHeadRow, String, Vec<FolderId>, bool, bool, PendingTaint)>, PortError> {
     let Some(head) = load_note_head_row_opt_tx(tx, &space.scope.space_id, note).await? else {
         return Ok(None);
     };
@@ -137,6 +141,7 @@ async fn load_active_note_tx(
             &space.space,
             &head.parent_folder_id,
             head.doc_class,
+            head.memory_slot.as_ref(),
             Some(note.clone()),
             true,
         )
@@ -149,14 +154,55 @@ async fn load_active_note_tx(
     let Ok(taint) = ctx.auth().check_read(&facts) else {
         return Ok(None);
     };
-    if matches!(kind, VaultRead::Ability)
-        && crate::catalog::classify_ability_scope_tx(tx, space, &head.parent_folder_id, &mut cache)
-            .await?
-            .is_none()
-    {
+    if matches!(kind, VaultRead::Ability) && ancestry.ability_scope(&space.space).is_none() {
         return Ok(None);
     }
-    Ok(Some((head, ancestry.folder_path, taint)))
+    let folder_page = ancestry.cover_note.as_ref() == Some(note);
+    let writable = matches!(kind, VaultRead::Document)
+        && check_write_actor(ctx.auth(), ctx.scope(), space).is_ok()
+        && ctx.auth().authorize_direct_write(&facts, &facts).is_ok()
+        && (!folder_page
+            || ctx
+                .auth()
+                .folder_mutation_class(&space.space.id)
+                .is_ok_and(|class| {
+                    let folder_facts = ancestry.for_folder(&space.space, class);
+                    ctx.auth()
+                        .authorize_direct_write(&folder_facts, &folder_facts)
+                        .is_ok()
+                }));
+    let ancestors = ancestry.ancestors.iter().rev().skip(1).cloned().collect();
+    Ok(Some((
+        head,
+        ancestry.folder_path,
+        ancestors,
+        folder_page,
+        writable,
+        taint,
+    )))
+}
+
+pub(crate) async fn require_vault_note_ancestors_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    ctx: &SpaceContext,
+    note: &NoteId,
+    expected_revision: &notarium_core::ids::RevisionId,
+    expected_prefix: &[FolderId],
+    expected_folder_path_key: &str,
+) -> Result<(), PortError> {
+    let Some((head, live_folder_path, live_ancestors, _, _, _)) =
+        load_active_note_tx(tx, space, ctx, note, VaultRead::Document).await?
+    else {
+        return Err(observation_changed());
+    };
+    if &head.head_rev_id != expected_revision
+        || !live_ancestors.starts_with(expected_prefix)
+        || lookup_key(&live_folder_path) != expected_folder_path_key
+    {
+        return Err(observation_changed());
+    }
+    Ok(())
 }
 
 async fn load_note_metadata_tx(
@@ -167,7 +213,8 @@ async fn load_note_metadata_tx(
 ) -> Result<Option<VaultNoteMetadata>, PortError> {
     let space = load_space_record(tx, &ctx.scope().space_id).await?;
     check_actor(ctx.auth(), ctx.scope(), &space)?;
-    let Some((head, folder_path, taint)) = load_active_note_tx(tx, &space, ctx, note, kind).await?
+    let Some((head, folder_path, ancestors, folder_page, writable, taint)) =
+        load_active_note_tx(tx, &space, ctx, note, kind).await?
     else {
         return Ok(None);
     };
@@ -181,9 +228,12 @@ async fn load_note_metadata_tx(
             revision: head.head_rev_id,
         },
         parent: head.parent_folder_id,
+        ancestors,
         class: head.doc_class,
         folder_path,
         slug: head.slug,
+        folder_page,
+        writable,
         digest,
     }))
 }
@@ -194,7 +244,7 @@ pub(super) async fn require_vault_publication_tx(
     ctx: &SpaceContext,
     observation: &VaultObservation,
 ) -> Result<(), PortError> {
-    let Some((head, _, _)) =
+    let Some((head, _, _, _, _, _)) =
         load_active_note_tx(tx, space, ctx, &observation.note, VaultRead::Document).await?
     else {
         return Err(DomainError::ResourceNotFound.into());
@@ -250,7 +300,8 @@ pub(super) async fn require_vault_publication_tx(
             &space.space,
             &previous.parent_folder_id,
             previous.doc_class,
-            None,
+            previous.memory_slot.as_ref(),
+            Some(observation.note.clone()),
             true,
         )
         .await?;
@@ -298,6 +349,11 @@ impl CanonicalStore {
                 Ok(meta.map(|m| VaultNoteHead {
                     class: m.class,
                     revision: m.note.revision,
+                    folder_path: m.folder_path,
+                    ancestors: m.ancestors,
+                    slug: m.slug,
+                    folder_page: m.folder_page,
+                    writable: m.writable,
                 }))
             })
         })
@@ -411,6 +467,7 @@ impl CanonicalStore {
                 note: metadata.note,
                 class: metadata.class,
                 parent: metadata.parent,
+                ancestors: metadata.ancestors,
                 folders: metadata
                     .folder_path
                     .split('/')
@@ -574,6 +631,7 @@ impl CanonicalStore {
         check_file(&request.input.file)?;
         let guard = VaultWrite {
             binding: binding.clone(),
+            import_class: Some(request.input.create.class),
             watch_fence: None,
             change: VaultChange::Import {
                 note: request.input.create.note.clone(),
@@ -588,7 +646,7 @@ impl CanonicalStore {
                 file: request.input.file,
             },
         };
-        notes::create_note_with_vault(
+        Box::pin(notes::create_note_impl(
             self,
             ctx,
             Mutation {
@@ -597,18 +655,20 @@ impl CanonicalStore {
                 preconditions: request.preconditions,
             },
             Some(Box::new(guard)),
-        )
+        ))
         .await
     }
 
     /// Applies a move inferred from a vault path transition only while the
     /// watcher still confirms the observed paths. The synchronous fence runs
     /// in the writer and must perform only a bounded in-process check.
+    #[allow(clippy::too_many_arguments)]
     pub async fn move_vault_note(
         &self,
         ctx: SpaceContext,
         binding: &VaultBinding,
         expected: VaultObservation,
+        expected_ancestors: Vec<FolderId>,
         new_path: VaultPath,
         mut request: Mutation<MoveNote>,
         still_safe: impl Fn() -> bool + Send + Sync + 'static,
@@ -622,20 +682,22 @@ impl CanonicalStore {
             slug: request.input.slug.clone(),
         };
         let fence: WatchFence = Arc::new(still_safe);
-        notes::move_note_with_vault(
+        Box::pin(notes::move_note_impl(
             self,
             ctx,
             request,
             Some(Box::new(VaultWrite {
                 binding: binding.clone(),
+                import_class: None,
                 watch_fence: Some(fence),
                 change: VaultChange::Move {
                     expected,
+                    expected_ancestors,
                     destination,
                     path: new_path,
                 },
             })),
-        )
+        ))
         .await
     }
 
@@ -656,16 +718,17 @@ impl CanonicalStore {
         let target = request.input.note.clone();
         set_expected_revision(&mut request, &expected, &target)?;
         let fence: WatchFence = Arc::new(still_safe);
-        notes::delete_note_with_vault(
+        Box::pin(notes::delete_note_impl(
             self,
             ctx,
             request,
             Some(Box::new(VaultWrite {
                 binding: binding.clone(),
+                import_class: None,
                 watch_fence: Some(fence),
                 change: VaultChange::Trash { expected },
             })),
-        )
+        ))
         .await
     }
 
@@ -689,6 +752,7 @@ impl CanonicalStore {
         let claimed_note = claimed.is_some();
         let guard = VaultWrite {
             binding: binding.clone(),
+            import_class: None,
             change: VaultChange::Edit {
                 expected,
                 observed: observed.clone(),
@@ -701,13 +765,8 @@ impl CanonicalStore {
             observed,
             claimed_note,
         };
-        notes::accept_external_observation_with_vault(
-            self,
-            ctx,
-            request,
-            Some(Box::new((guard, commit))),
-        )
-        .await
+        notes::accept_external_observation_impl(self, ctx, request, Some(Box::new((guard, commit))))
+            .await
     }
 
     pub async fn vault_is_purge_fenced(
@@ -749,6 +808,7 @@ type WatchFence = Arc<dyn Fn() -> bool + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct VaultWrite {
     binding: VaultBinding,
+    import_class: Option<DocClass>,
     change: VaultChange,
     watch_fence: Option<WatchFence>,
 }
@@ -765,6 +825,7 @@ enum VaultChange {
     },
     Move {
         expected: VaultObservation,
+        expected_ancestors: Vec<FolderId>,
         destination: Destination,
         path: VaultPath,
     },
@@ -791,7 +852,7 @@ impl Destination {
         tx: &mut BackendConn<'_>,
         space: &SpaceRecord,
         path: &VaultPath,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<FolderId>, PortError> {
         let parent = self.parent.as_ref().unwrap_or(&space.root_folder_id);
         let ancestors = load_folder_ancestry_tx(tx, &space.scope.space_id, parent, true).await?;
         let filename = PortableFilename::note_slug(&self.slug)?;
@@ -803,7 +864,7 @@ impl Destination {
         if lookup_key(&name) != lookup_key(&path.relative) {
             return Err(observation_changed());
         }
-        Ok(())
+        Ok(ancestors.ancestors.iter().rev().skip(1).cloned().collect())
     }
 }
 
@@ -826,7 +887,7 @@ impl VaultWrite {
         input: &ExternalObservation,
         commit: &VaultObservationCommit,
     ) -> Result<(VaultBinding, VaultObservation), PortError> {
-        check_actor(ctx.auth(), ctx.scope(), space)?;
+        check_write_actor(ctx.auth(), ctx.scope(), space)?;
         check_file(&commit.observed)?;
         if input.disk_identity != commit.observed.identity {
             return Err(observation_changed());
@@ -840,6 +901,7 @@ impl VaultWrite {
             .ok_or_else(observation_changed)?;
         let current = Self {
             binding: binding.clone(),
+            import_class: None,
             change: VaultChange::Edit {
                 expected: expected.clone(),
                 observed: commit.observed.clone(),
@@ -875,9 +937,32 @@ impl VaultWrite {
         store: &CanonicalStore,
         ctx: &SpaceContext,
     ) -> Result<(), PortError> {
-        store
-            .read_vault_state(ctx, &self.binding, |_, _| Box::pin(async { Ok(()) }))
-            .await
+        if let Some(guard) = ctx.canonical_effect() {
+            guard.check()?;
+        }
+        let inner = std::sync::Arc::clone(&store.inner);
+        let expected = self.binding.clone();
+        let import_class = self.import_class;
+        let result = store
+            .with_read_tx_budget(Some(&ctx.budget), |tx| {
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                    check_write_actor(ctx.auth(), ctx.scope(), &space)?;
+                    if let Some(class) = import_class {
+                        ctx.auth()
+                            .authorize_direct_class_write(&space.space, class, false)?;
+                    }
+                    inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
+                    require_binding_tx(tx, &ctx, &space, &expected).await?;
+                    Ok(())
+                })
+            })
+            .await;
+        if let Some(guard) = ctx.canonical_effect() {
+            guard.check()?;
+        }
+        result
     }
 
     pub(crate) fn bind_command(&self, idemp: &mut CommandIdentitySpec) -> Result<(), PortError> {
@@ -910,11 +995,11 @@ impl VaultWrite {
         let original = intent.execute;
         intent.execute = Box::new(move |tx, item| {
             Box::pin(async move {
-                self.check(tx, &ctx).await?;
+                let dest_ancestors = self.check(tx, &ctx).await?;
                 self.check_watch_fence()?;
                 let fence = self.watch_fence.clone();
                 let result = original(tx, item).await?;
-                self.apply(tx, &result.response_bytes, create_digest)
+                self.apply(tx, &result.response_bytes, create_digest, dest_ancestors)
                     .await?;
                 if let Some(fence) = fence {
                     if !fence() {
@@ -934,7 +1019,7 @@ impl VaultWrite {
         &self,
         tx: &mut BackendConn<'_>,
         ctx: &SpaceContext,
-    ) -> Result<(), PortError> {
+    ) -> Result<Option<Vec<FolderId>>, PortError> {
         let space = load_space_record(tx, &ctx.scope().space_id).await?;
         require_binding_tx(tx, ctx, &space, &self.binding).await?;
         match &self.change {
@@ -964,7 +1049,7 @@ impl VaultWrite {
                 {
                     return Err(path_conflict(&self.binding, path));
                 }
-                destination.require_path(tx, &space, path).await?;
+                let dest_ancestors = destination.require_path(tx, &space, path).await?;
                 guarded_candidate_tx(
                     tx,
                     &self.binding,
@@ -974,7 +1059,8 @@ impl VaultWrite {
                     claimed.as_ref(),
                     false,
                 )
-                .await
+                .await?;
+                Ok(Some(dest_ancestors))
             }
             VaultChange::Move { expected, .. }
             | VaultChange::Trash { expected }
@@ -986,17 +1072,20 @@ impl VaultWrite {
                 {
                     return Err(observation_changed());
                 }
-                if load_active_note_tx(tx, &space, ctx, &expected.note, VaultRead::Document)
-                    .await?
-                    .is_none()
-                {
+                let Some((head, live_folder_path, live_ancestors, _, _, _)) =
+                    load_active_note_tx(tx, &space, ctx, &expected.note, VaultRead::Document)
+                        .await?
+                else {
                     return Err(DomainError::ResourceNotFound.into());
-                }
+                };
                 match &self.change {
                     VaultChange::Move {
-                        destination, path, ..
+                        expected,
+                        expected_ancestors,
+                        destination,
+                        path,
                     } => {
-                        destination.require_path(tx, &space, path).await?;
+                        let dest_ancestors = destination.require_path(tx, &space, path).await?;
                         guarded_candidate_tx(
                             tx,
                             &self.binding,
@@ -1007,6 +1096,19 @@ impl VaultWrite {
                             false,
                         )
                         .await?;
+                        if head.head_rev_id == expected.revision {
+                            let expected_parent = expected
+                                .path
+                                .relative
+                                .rsplit_once('/')
+                                .map_or("", |(dir, _)| dir);
+                            if &live_ancestors != expected_ancestors
+                                || lookup_key(&live_folder_path) != lookup_key(expected_parent)
+                            {
+                                return Err(observation_changed());
+                            }
+                        }
+                        Ok(Some(dest_ancestors))
                     }
                     VaultChange::Edit {
                         expected,
@@ -1023,10 +1125,10 @@ impl VaultWrite {
                             true,
                         )
                         .await?;
+                        Ok(None)
                     }
-                    VaultChange::Trash { .. } | VaultChange::Import { .. } => {}
+                    VaultChange::Trash { .. } | VaultChange::Import { .. } => Ok(None),
                 }
-                Ok(())
             }
         }
     }
@@ -1036,6 +1138,7 @@ impl VaultWrite {
         tx: &mut BackendConn<'_>,
         response: &[u8],
         create_digest: Option<ContentDigest>,
+        dest_ancestors: Option<Vec<FolderId>>,
     ) -> Result<(), PortError> {
         match self.change {
             VaultChange::Import {
@@ -1051,11 +1154,18 @@ impl VaultWrite {
                         "creation digest not available",
                     )
                 })?;
+                let ancestors = dest_ancestors.ok_or_else(|| {
+                    internal_not_committed(
+                        "vault_import_ancestors_missing",
+                        "destination ancestors not available",
+                    )
+                })?;
                 let stored: StoredCommittedNoteRevV1 = decode_note_result(response)?;
                 let observed = VaultObservation {
                     note,
                     revision: stored.value.revision,
                     path,
+                    ancestors,
                     file,
                     carrier_digest,
                 };
@@ -1064,11 +1174,19 @@ impl VaultWrite {
             }
             VaultChange::Move {
                 mut expected,
+                expected_ancestors: _,
                 path,
                 destination,
             } => {
+                let ancestors = dest_ancestors.ok_or_else(|| {
+                    internal_not_committed(
+                        "vault_move_ancestors_missing",
+                        "destination ancestors not available",
+                    )
+                })?;
                 let stored: StoredCommittedNoteRevV1 = decode_note_result(response)?;
                 expected.path = path;
+                expected.ancestors = ancestors;
                 expected.revision = stored.value.revision;
                 upsert_indexed_observation_tx(tx, &self.binding, &expected, destination.key_digest)
                     .await?;
@@ -1083,6 +1201,6 @@ impl VaultWrite {
 }
 
 fn decode_note_result(bytes: &[u8]) -> Result<StoredCommittedNoteRevV1, PortError> {
-    rmp_serde::from_slice(bytes)
+    crate::codec::decode_msgpack_bounded(bytes, crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES)
         .map_err(|err| internal_not_committed("vault_note_result", err.to_string()))
 }

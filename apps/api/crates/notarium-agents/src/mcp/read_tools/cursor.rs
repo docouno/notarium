@@ -1,8 +1,9 @@
 use super::super::pagination::ContinuationStore;
 use notarium_core::{
     error::PortError,
-    ids::{ContentDigest, FolderId, PrincipalId, SpaceSeq},
+    ids::{ContentDigest, NoteId, PrincipalId, RevisionId},
     model::{FolderRef, HistoryScope},
+    ports::ChildFoldersCursor,
     query::KeysetCursor,
 };
 
@@ -24,16 +25,19 @@ impl Default for NoteCursors {
     }
 }
 
+pub(super) type CoverVersion = (NoteId, RevisionId);
+
 #[derive(Clone)]
 pub(super) struct NoteContinuation {
     pub folder: FolderRef,
     pub scope: HistoryScope,
     pub static_fingerprint: ContentDigest,
     pub fingerprint: ContentDigest,
+    pub placement: ContentDigest,
     pub notes: Option<KeysetCursor>,
-    pub folders: Option<FolderId>,
-    pub folders_cut: Option<SpaceSeq>,
+    pub folders: Option<ChildFoldersCursor>,
     pub total: Option<u64>,
+    pub cover: Option<CoverVersion>,
 }
 
 impl NoteCursors {
@@ -59,7 +63,8 @@ mod tests {
     use super::*;
     use notarium_core::{
         error::ValidationReason,
-        ids::{HistoryIncarnation, SpaceId},
+        ids::{FolderId, HistoryIncarnation, SpaceId, SpaceSeq},
+        ports::ChildFolderContent,
     };
 
     #[test]
@@ -84,10 +89,17 @@ mod tests {
                     scope: scope.clone(),
                     static_fingerprint: ContentDigest::from_bytes([4; 32]),
                     fingerprint: ContentDigest::from_bytes([5; 32]),
+                    placement: ContentDigest::from_bytes([7; 32]),
                     notes: None,
-                    folders: Some(child.clone()),
-                    folders_cut: None,
+                    folders: Some(ChildFoldersCursor {
+                        scope: scope.clone(),
+                        folder: folder.folder_id.clone(),
+                        content: ChildFolderContent::Project,
+                        after: child.clone(),
+                        cut_seq: SpaceSeq::new(1).unwrap(),
+                    }),
                     total: None,
+                    cover: Some((NoteId::from_bytes([6; 16]), RevisionId::from_bytes([7; 16]))),
                 },
             )
             .unwrap();
@@ -98,7 +110,14 @@ mod tests {
         for _ in 0..2 {
             let cursor = cursors.open(&principal, &token).unwrap();
             assert_eq!(cursor.folder, folder);
-            assert_eq!(cursor.folders.as_ref(), Some(&child));
+            assert_eq!(
+                cursor.cover,
+                Some((NoteId::from_bytes([6; 16]), RevisionId::from_bytes([7; 16])))
+            );
+            assert_eq!(
+                cursor.folders.as_ref().map(|cursor| &cursor.after),
+                Some(&child)
+            );
         }
 
         // Per-principal quota prevents one noisy principal from evicting another,
@@ -120,10 +139,11 @@ mod tests {
                         scope: scope.clone(),
                         static_fingerprint: ContentDigest::from_bytes([4; 32]),
                         fingerprint: ContentDigest::from_bytes([6; 32]),
+                        placement: ContentDigest::from_bytes([7; 32]),
                         notes: None,
                         folders: None,
-                        folders_cut: None,
                         total: None,
+                        cover: None,
                     },
                 )
                 .unwrap();

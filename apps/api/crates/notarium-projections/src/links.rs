@@ -24,7 +24,6 @@ const NOTE_ALIAS: u32 = 60;
 const FOLDER_ALIAS: u32 = 70;
 const TARGET_NAME: u32 = 0;
 const TARGET_STABLE_ID: u32 = 1;
-const TARGET_LEGACY_OR_NAME: u32 = 2;
 const ALIAS_PAGE: u16 = 64;
 
 pub(crate) struct LinkNote {
@@ -347,10 +346,8 @@ fn normalized_key(text: &str) -> Option<String> {
 }
 
 fn target<'a>(raw: &'a str, source: &FolderId, folders: &FolderTopology) -> Target<'a> {
-    let kind = if NoteId::parse_v1(raw).is_ok() {
+    let kind = if NoteId::parse(raw).is_ok() {
         TARGET_STABLE_ID
-    } else if NoteId::parse(raw).is_ok() {
-        TARGET_LEGACY_OR_NAME
     } else {
         TARGET_NAME
     };
@@ -1073,18 +1070,16 @@ mod tests {
             );
         }
 
-        let mut word = note(3, &source.parent, "architecture", "Word");
-        let mut legacy = note(4, &target.parent, "other", "Actual ID");
-        legacy.id = NoteId::parse("Architecture").unwrap();
+        let mut word = note(3, &source.parent, "architecture", "Architecture");
         add_note(&space, &mut index, &word, &topology);
-        add_note(&space, &mut index, &legacy, &topology);
+        assert!(NoteId::parse("Architecture").is_err());
         assert_eq!(
             resolve_target(&space, &source, "architecture", &topology, &index).await,
             Some((3, 10)),
         );
         assert_eq!(
             resolve_target(&space, &source, "Architecture", &topology, &index).await,
-            Some((4, 0)),
+            Some((3, 10)),
         );
         let missing_id = NoteId::from_bytes([5; 16]);
         word.slug_fold = lookup_key(missing_id.as_str());

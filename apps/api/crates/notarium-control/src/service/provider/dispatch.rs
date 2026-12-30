@@ -21,11 +21,11 @@ use notarium_core::{
     classes::DocClass,
     error::{BudgetKind, CommitEffect, PortError, ValidationReason},
     ids::*,
-    model::{FolderRef, Lifecycle},
+    model::FolderRef,
     ports::{control::*, *},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -410,6 +410,72 @@ impl ProviderService {
         };
         let hash = job.fingerprint()?;
         let scope_key = job.scope_key()?;
+        if job.scope.is_none() {
+            job.ctx.auth().authorize_human_management()?;
+            super::super::authority::require_unpinned_human(job.ctx.auth())?;
+        }
+        let parts = job.parts();
+        let mut target_spaces: std::collections::BTreeSet<SpaceId> =
+            std::collections::BTreeSet::new();
+        let auth_spaces = job.ctx.auth().spaces();
+        let mut push_target = |space_id: &SpaceId| -> bool {
+            if !job.ctx.auth().is_instance_space(space_id) && auth_spaces.contains_key(space_id) {
+                target_spaces.insert(space_id.clone());
+            }
+            target_spaces.len() < MAX_PROVIDER_SOURCE_SPACES
+        };
+        let mut capped = false;
+        let mut fallback_all = false;
+        if let Some(scope) = &job.scope {
+            capped = !push_target(&scope.space_id);
+        }
+        if !capped && parts.len() <= MAX_PROVIDER_ORIGINS {
+            let mut seen_scope_ptrs = std::collections::HashSet::new();
+            let mut scanned_witnesses: usize = 0;
+            // Scan newest parts first so cumulative branch egress anchors hit
+            // the superset anchor before older prefixes.
+            'parts: for part in parts.iter().rev() {
+                if let Some(space_id) = part.origin().space_id()
+                    && !push_target(space_id)
+                {
+                    break;
+                }
+                if let Some(scope) = part.egress_scope_arc()
+                    && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
+                {
+                    const MAX_SCAN_ENTRIES: usize = (BranchEgressScope::MAX_CLASS_SCOPES
+                        + BranchEgressScope::MAX_FOLDER_SCOPES
+                        + BranchEgressScope::MAX_DISCLOSED_NOTES)
+                        * 4;
+                    if scope.validate().is_err() {
+                        continue;
+                    }
+                    let Some(next_total) = scanned_witnesses.checked_add(scope.entry_count())
+                    else {
+                        fallback_all = true;
+                        break;
+                    };
+                    if next_total > MAX_SCAN_ENTRIES {
+                        fallback_all = true;
+                        break;
+                    }
+                    scanned_witnesses = next_total;
+                    for space_id in scope.spaces() {
+                        if !push_target(&space_id) {
+                            break 'parts;
+                        }
+                    }
+                }
+            }
+        }
+        let target_spaces: Vec<SpaceId> = target_spaces.into_iter().collect();
+        let provider_scope = if fallback_all {
+            selection::ProviderRevalidationScope::All
+        } else if target_spaces.is_empty() {
+            selection::ProviderRevalidationScope::PrimaryOnly
+        } else {
+            selection::ProviderRevalidationScope::Spaces(&target_spaces)
+        };
         let (mut tx, auth, keeper) = runtime
             .run(
                 self.control.open_revalidated_read_for_provider(
@@ -417,6 +483,7 @@ impl ProviderService {
                     &job.ctx.budget.request,
                     job.ctx.auth(),
                     allow_search_indexing,
+                    provider_scope,
                 ),
                 CommitEffect::NotCommitted,
             )
@@ -489,8 +556,7 @@ impl ProviderService {
         } else {
             None
         };
-        let parts = job.parts();
-        let (current, verified_spaces) = if primary.is_some() {
+        let (current, verified_spaces, verified_disclosed_notes) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
@@ -518,6 +584,7 @@ impl ProviderService {
                 .expect("stored canonical lease");
             lease.check()?;
             let verified_spaces = lease.verified_spaces().to_vec();
+            let verified_disclosed_notes = lease.verified_disclosed_notes().clone();
             if lease.project() != job.project()
                 || lease.project_folders() != &project_folders
                 || lease.current().len() > MAX_PROVIDER_ORIGINS
@@ -528,9 +595,13 @@ impl ProviderService {
             {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
-            (lease.current().to_vec(), verified_spaces)
+            (
+                lease.current().to_vec(),
+                verified_spaces,
+                verified_disclosed_notes,
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), BTreeMap::new())
         };
         let snapshot = runtime
             .run(
@@ -551,6 +622,7 @@ impl ProviderService {
             },
             current: &current,
             verified_spaces: &verified_spaces,
+            verified_disclosed_notes: &verified_disclosed_notes,
             keeper: keeper.as_ref(),
             allow_search_indexing,
         };
@@ -797,9 +869,15 @@ impl EmbeddingProviderPort for ProviderService {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
             let budget = OperationBudget::new(ctx.budget.clone());
-            let (pre_tx, live_auth) = self
+            let target_scope = [ctx.scope().space_id.clone()];
+            let (pre_tx, live_auth, _) = self
                 .control
-                .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                .open_revalidated_read_with_provider_scope(
+                    &budget,
+                    &ctx.budget.request,
+                    ctx.auth(),
+                    selection::ProviderRevalidationScope::Spaces(&target_scope),
+                )
                 .await?;
             budget
                 .run(pre_tx.finish(), CommitEffect::NotCommitted)
@@ -822,19 +900,10 @@ impl EmbeddingProviderPort for ProviderService {
                     space_id: ctx.scope().space_id.clone(),
                     folder_id,
                 };
-                let folder = self
-                    .control
-                    .catalog
-                    .folder(
-                        AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
-                        reference.clone(),
-                    )
-                    .await?;
+                let account = AccountContext::new(ctx.auth().clone(), ctx.budget.clone());
+                let folder = self.control.catalog_folder(&account, &reference).await?;
                 ctx.budget = budget.context(ctx.budget.request.clone());
-                if folder.reference != reference
-                    || folder.lifecycle != Lifecycle::Active
-                    || !folder.ancestor_folders.contains(&project.folder_id)
-                {
+                if folder.project.as_ref() != Some(&project.folder_id) {
                     return Err(DomainError::AccessDenied.into());
                 }
             }
@@ -861,10 +930,14 @@ impl EmbeddingProviderPort for ProviderService {
                 PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
             ) {
                 let budget = OperationBudget::new(ctx.budget.clone());
-                let space = self.selection_catalog(&ctx, project.as_ref()).await?;
-                let (mut tx, auth) = self
+                let (mut tx, auth, _) = self
                     .control
-                    .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                    .open_revalidated_read_with_provider_scope(
+                        &budget,
+                        &ctx.budget.request,
+                        ctx.auth(),
+                        selection::ProviderRevalidationScope::Spaces(&target_scope),
+                    )
                     .await?;
                 let live_caller_classes = auth.readable_classes_for_project(
                     &ctx.scope().space_id,
@@ -880,7 +953,7 @@ impl EmbeddingProviderPort for ProviderService {
                         async {
                             let grant = auth
                                 .spaces()
-                                .get(&space.space.id)
+                                .get(&ctx.scope().space_id)
                                 .ok_or_else(selection::unavailable)?;
                             super::admission::required_query_source_disclosure(
                                 tx.inner_mut(),

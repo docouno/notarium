@@ -100,6 +100,7 @@ pub struct AgentCallDetail {
 pub struct BeginAgentCall {
     pub call: RequestId,
     pub request: RequestId,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub episode: Option<EpisodeId>,
     pub operation: AgentOperation,
     pub transport: AgentTransport,
@@ -111,8 +112,10 @@ pub struct BeginAgentCall {
 pub struct FinishAgentCall {
     pub call: RequestId,
     pub outcome: AgentOutcome,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub failure: Option<AgentFailure>,
     pub output_bytes: u64,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub detail: Option<AgentCallDetail>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -127,10 +130,12 @@ pub enum RetrievalKind {
 #[serde(deny_unknown_fields)]
 pub struct AgentRetrieval {
     pub id: RequestId,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub call: Option<RequestId>,
     pub kind: RetrievalKind,
     pub hits: Vec<NoteRef>,
     pub result_count: u32,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub top_score: Option<f64>,
 }
 #[derive(Clone, Debug)]

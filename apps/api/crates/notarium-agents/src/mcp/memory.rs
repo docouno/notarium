@@ -5,16 +5,16 @@ use notarium_core::{
     ids::RevisionId,
     model::{HistoryScope, NoteRef},
     ports::{
-        AccountContext, AppendMemory, Committed, ControlPort, GetNote, MemoryAppendResult,
-        MemoryTarget, MemoryTargetSnapshot, MemoryWriteMode, Mutation, Preconditions,
-        ResolvedMemoryTarget, SpaceContext,
+        AccountContext, AppendMemory, ClassEgressScope, Committed, ControlPort, FolderEgressScope,
+        GetNote, MemoryAppendResult, MemoryTarget, MemoryTargetSnapshot, MemoryWriteMode, Mutation,
+        Preconditions, ResolvedMemoryTarget, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{EgressTarget, ToolCallContext, ToolName, corpus, decode, invalid, session};
+use super::{ToolCallContext, ToolName, corpus, decode, invalid, note_tools, session};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,11 +27,7 @@ pub(super) struct MemoryArgs {
     version_token: Option<RevisionId>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct MemoryRoute {
-    scope: HistoryScope,
-    target: MemoryTarget,
-}
+use notarium_core::ports::mcp_journal::MemoryRoutePlan as MemoryRoute;
 
 pub(super) fn validate_category(category: &str) -> Result<(), PortError> {
     notarium_core::model::validate_memory_category(category)?;
@@ -67,38 +63,85 @@ impl MemoryArgs {
             .map_err(|_| invalid(ValidationReason::InvalidState))
     }
 
-    pub(super) async fn resolve_target_for_direct_write(
+    async fn inspect_direct(
         &self,
         call: &ToolCallContext<'_>,
-        name: ToolName,
-    ) -> Result<MemoryTarget, PortError> {
-        match (name, self.project.as_deref()) {
-            (ToolName::RememberAboutUser, None) => Ok(MemoryTarget::User {
-                owner: call.account().auth().principal().clone(),
-            }),
-            (ToolName::RememberAboutProject, Some(handle)) => Ok(MemoryTarget::Project {
-                folder: session::resolve_project_for_direct_write(call, handle)
-                    .await?
-                    .folder,
-            }),
-            _ => Err(invalid(ValidationReason::InvalidQuery)),
+        target: &MemoryTarget,
+        expected: Option<&HistoryScope>,
+    ) -> Result<MemoryTargetSnapshot, PortError> {
+        let read = self.has_version_token().then_some(DocClass::AgentMemory);
+        let boundary_scope = match target {
+            MemoryTarget::Project { folder } => {
+                let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                let confined = call.confined_space(scope.clone()).await?;
+                confined.auth().authorize_memory_write_static(
+                    &confined.scope().space_id,
+                    self.has_version_token(),
+                )?;
+                if call.is_in_app() {
+                    corpus::admit_folder_boundary(
+                        call,
+                        &confined,
+                        folder,
+                        Some(&folder.folder_id),
+                        read,
+                    )
+                    .await?;
+                    call.record_folder_scope(FolderEgressScope {
+                        space_id: folder.space_id.clone(),
+                        project: Some(folder.folder_id.clone()),
+                    })?;
+                    if self.has_version_token() {
+                        call.record_class_scope(ClassEgressScope {
+                            space_id: folder.space_id.clone(),
+                            project: Some(folder.folder_id.clone()),
+                            class: DocClass::AgentMemory,
+                        })?;
+                    }
+                }
+                Some(confined)
+            }
+            MemoryTarget::User { .. } if call.is_in_app() => Some(
+                admit_user_boundary(call, self.has_version_token(), UserMemoryAccess::Direct)
+                    .await?,
+            ),
+            MemoryTarget::User { .. } => None,
+        };
+        let snapshot = call
+            .registry
+            .control
+            .inspect_memory_target(call.account(), target.clone(), self.category.clone())
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
+        if let Some(history) = expected.or_else(|| boundary_scope.as_ref().map(|s| s.scope())) {
+            history.check(&snapshot.scope)?;
         }
+        call.check_personal_source(&snapshot.scope)?;
+        if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
+            let user_scope = call.confined_space(snapshot.scope.clone()).await?;
+            corpus::admit_space_root_boundary(call, &user_scope, read).await?;
+            call.record_space_metadata(&snapshot.scope.space_id)?;
+            if self.has_version_token() {
+                call.record_class_scope(ClassEgressScope {
+                    space_id: snapshot.scope.space_id.clone(),
+                    project: None,
+                    class: DocClass::AgentMemory,
+                })?;
+            }
+        }
+        Ok(snapshot)
     }
 
-    pub(super) async fn resolve_target(
+    pub(super) fn user_target(
         &self,
         call: &ToolCallContext<'_>,
-        name: ToolName,
     ) -> Result<MemoryTarget, PortError> {
-        match (name, self.project.as_deref()) {
-            (ToolName::RememberAboutUser, None) => Ok(MemoryTarget::User {
-                owner: call.account().auth().principal().clone(),
-            }),
-            (ToolName::RememberAboutProject, Some(handle)) => Ok(MemoryTarget::Project {
-                folder: session::resolve_project(call, handle).await?.folder,
-            }),
-            _ => Err(invalid(ValidationReason::InvalidQuery)),
+        if self.project.is_some() {
+            return Err(invalid(ValidationReason::InvalidQuery));
         }
+        Ok(MemoryTarget::User {
+            owner: call.auth.principal().clone(),
+        })
     }
 
     pub(super) fn into_input(self, target: MemoryTarget) -> MemoryInput {
@@ -160,62 +203,54 @@ impl MemoryInput {
     }
 }
 
-pub(super) async fn admit_project_boundary(
-    call: &ToolCallContext<'_>,
-    folder: &notarium_core::model::FolderRef,
-    has_version_token: bool,
-) -> Result<SpaceContext, PortError> {
-    let scope = session::space(call, &folder.space_id).await?;
-    let info = call
-        .registry
-        .catalog
-        .folder(call.account(), folder.clone())
-        .await?;
-    corpus::admit_folder_boundary(
-        call,
-        &scope,
-        folder,
-        &info.ancestor_folders,
-        has_version_token.then_some(DocClass::AgentMemory),
-    )
-    .await?;
-    Ok(scope)
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum UserMemoryAccess {
+    Direct,
+    Proposal,
 }
 
 pub(super) async fn admit_user_boundary(
     call: &ToolCallContext<'_>,
     has_version_token: bool,
-) -> Result<(), PortError> {
+    access: UserMemoryAccess,
+) -> Result<SpaceContext, PortError> {
     let pin = call
         .auth
         .pinned_write_space()
-        .ok_or(DomainError::ResourceNotFound)?
-        .clone();
-    if call
-        .auth
-        .spaces()
-        .get(&pin)
-        .is_none_or(|grant| grant.project_root.is_some())
-    {
+        .ok_or(DomainError::ResourceNotFound)?;
+    if !call.auth.can_access_space_wide(pin) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let space = call
-        .registry
-        .catalog
-        .space(call.budget(), pin.clone())
+    let space = session::readable_space(call, pin)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
     if space.space.kind != notarium_core::auth::SpaceKind::Personal {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let scope = session::space(call, &pin).await?;
+    let scope = call.confined_space(space.history).await?;
+    if !scope.auth().can_access_space_wide(&scope.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if access == UserMemoryAccess::Direct {
+        scope
+            .auth()
+            .authorize_memory_write_static(&scope.scope().space_id, has_version_token)?;
+    }
     corpus::admit_space_root_boundary(
         call,
         &scope,
         has_version_token.then_some(DocClass::AgentMemory),
     )
     .await?;
-    Ok(())
+    call.record_space_metadata(&scope.scope().space_id)?;
+    if has_version_token {
+        call.record_class_scope(ClassEgressScope {
+            space_id: scope.scope().space_id.clone(),
+            project: None,
+            class: DocClass::AgentMemory,
+        })?;
+    }
+    Ok(scope)
 }
 
 pub(super) async fn handle(
@@ -224,133 +259,136 @@ pub(super) async fn handle(
     args: Value,
 ) -> Result<Value, PortError> {
     let args = MemoryArgs::parse(args)?;
-    let has_version_token = args.version_token.is_some();
-    // A retry must follow the authorized identity even if a project handle
-    // has been reassigned since the original call.
-    let (route, _replayed): (MemoryRoute, bool) = call
+    let mut resolved = None;
+    let conditional = args.has_version_token();
+    let (route, replayed): (MemoryRoute, bool) = call
         .journal_plan("memory_route", || async {
-            let target = args.resolve_target_for_direct_write(call, name).await?;
-            if call.is_in_app() {
-                match &target {
-                    MemoryTarget::Project { folder } => {
-                        admit_project_boundary(call, folder, has_version_token).await?;
-                    }
-                    MemoryTarget::User { .. } => {
-                        admit_user_boundary(call, has_version_token).await?;
-                    }
+            let (target, history) = match (name, args.project.as_deref()) {
+                (ToolName::RememberAboutUser, _) => (args.user_target(call)?, None),
+                (ToolName::RememberAboutProject, Some(handle)) => {
+                    let (space_slug, project_slug) = session::project_handle(handle)?;
+                    let scope = session::resolve_space_for_direct_write(
+                        call,
+                        space_slug,
+                        session::DirectWriteKind::Memory {
+                            conditional: args.has_version_token(),
+                        },
+                    )
+                    .await?;
+                    let project = session::resolve_project_in(call, &scope, project_slug).await?;
+                    let scope = call.confine_scope(scope).await?;
+                    (
+                        MemoryTarget::Project {
+                            folder: project.folder,
+                        },
+                        Some(scope.scope().clone()),
+                    )
                 }
-            }
-            let snapshot = call
-                .registry
-                .control
-                .inspect_memory_target(call.account(), target.clone(), args.category.clone())
-                .await?;
-            if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
-                if call
-                    .auth
-                    .spaces()
-                    .get(&snapshot.scope.space_id)
-                    .is_none_or(|grant| grant.project_root.is_some())
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let scope = call.space(snapshot.scope.clone())?;
-                let folder_ref = notarium_core::model::FolderRef {
-                    space_id: snapshot.scope.space_id.clone(),
-                    folder_id: snapshot.parent.clone(),
-                };
-                corpus::admit_folder_boundary(
-                    call,
-                    &scope,
-                    &folder_ref,
-                    &[],
-                    has_version_token.then_some(DocClass::AgentMemory),
-                )
-                .await?;
-            }
+                _ => return Err(invalid(ValidationReason::InvalidQuery)),
+            };
+            let snapshot = args.inspect_direct(call, &target, history.as_ref()).await?;
+            resolved = Some(snapshot.resolved);
             Ok(MemoryRoute {
                 scope: snapshot.scope,
                 target,
             })
         })
         .await?;
-    if call.is_in_app() {
-        match &route.target {
-            MemoryTarget::Project { folder } => {
-                admit_project_boundary(call, folder, has_version_token).await?;
+    if replayed {
+        let replayed_project = match (name, &route.target) {
+            (ToolName::RememberAboutUser, MemoryTarget::User { owner }) => {
+                let valid = args
+                    .user_target(call)
+                    .ok()
+                    .is_some_and(|expected| expected == route.target)
+                    && owner == call.auth.principal();
+                if !valid {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                None
             }
-            MemoryTarget::User { .. } => {
-                admit_user_boundary(call, has_version_token).await?;
+            (ToolName::RememberAboutProject, MemoryTarget::Project { folder }) => {
+                let Some(handle) = args.project.as_deref() else {
+                    return Err(invalid(ValidationReason::InvalidState));
+                };
+                if session::project_handle(handle).is_err()
+                    || folder.space_id != route.scope.space_id
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                Some(folder.clone())
             }
-        }
-    }
-    let input = args.into_input(route.target);
-    let snapshot = input
-        .inspect(call.registry.control.as_ref(), call.account())
-        .await?;
-    route.scope.check(&snapshot.scope)?;
-    let scope = call.space(snapshot.scope.clone())?;
-    let target = snapshot.resolved.target.clone();
-    let category = snapshot.resolved.category.clone();
-    let note = snapshot.resolved.note.clone();
-    if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
-        if call
-            .auth
-            .spaces()
-            .get(&snapshot.scope.space_id)
-            .is_none_or(|grant| grant.project_root.is_some())
-        {
+            _ => return Err(invalid(ValidationReason::InvalidState)),
+        };
+        if !call.auth.spaces().contains_key(&route.scope.space_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let folder_ref = notarium_core::model::FolderRef {
-            space_id: snapshot.scope.space_id.clone(),
-            folder_id: snapshot.parent.clone(),
-        };
-        corpus::admit_folder_boundary(
-            call,
-            &scope,
-            &folder_ref,
-            &[],
-            input.version_token.as_ref().map(|_| DocClass::AgentMemory),
-        )
-        .await?;
+        if replayed_project.is_some() {
+            if let Some(pin) = call.auth.pinned_write_space()
+                && pin != &route.scope.space_id
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            call.auth
+                .authorize_memory_write_static(&route.scope.space_id, conditional)?;
+        }
     }
-    let identity = call.command_identity(&snapshot.scope, "append_memory", 0);
-    let mutation = input.into_mutation(
-        snapshot.resolved,
+    let resolved = if replayed {
+        args.inspect_direct(call, &route.target, Some(&route.scope))
+            .await?
+            .resolved
+    } else {
+        resolved.ok_or_else(|| invalid(ValidationReason::InvalidState))?
+    };
+    let scope = call.confined_space(route.scope.clone()).await?;
+    if call.is_in_app() && !conditional {
+        precheck_receipt_memory_class_scope(call, &scope, &route.target).await?;
+    }
+    let category = resolved.category.clone();
+    let note = resolved.note.clone();
+    let identity = call.command_identity(&route.scope, "append_memory", 0);
+    let mutation = args.into_input(route.target.clone()).into_mutation(
+        resolved,
         identity,
         MemoryWriteMode::CreateIfMissing,
     )?;
-    let committed = call
-        .registry
-        .engine
-        .append_memory(call.corpus_writer(scope).await?, mutation)
-        .await?;
-    call.mark_committed();
+    let writer = call.corpus_writer(scope).await?;
+    let post_scope = call
+        .is_in_app()
+        .then(|| call.post_write_scope(&writer))
+        .transpose()?;
+    let committed = call.registry.engine.append_memory(writer, mutation).await?;
+    call.mark_write_outcome(committed.replayed);
     const LABEL: &str = "notarium.mcp.memory-receipt.v1";
-    route
-        .scope
-        .check(committed.receipt.scope())
-        .map_err(|error| super::note_tools::post_commit_error(LABEL, error.into()))?;
-    if committed.value.revision.note != note.note_id {
-        return Err(super::note_tools::post_commit_error(
-            LABEL,
-            invalid(ValidationReason::SourceMismatch),
-        ));
-    }
-    if let EgressTarget::InAppProvider { .. } = &call.target {
-        let scope = call
-            .space(route.scope)
-            .map_err(|error| super::note_tools::post_commit_error(LABEL, error))?;
-        if let Err(error) = admit_receipt_metadata(call, scope, &target, &note, &committed).await {
-            if corpus::hidden(&error) {
-                tracing::debug!(code = error.code(), "memory receipt metadata unavailable");
+    note_tools::check_note_receipt(
+        LABEL,
+        &route.scope,
+        &note.note_id,
+        committed.receipt.scope(),
+        &committed.value.revision.note,
+    )?;
+    if let Some(provider_scope) = post_scope {
+        let receipt_error = |error| {
+            note_tools::finish_commit_receipt_error(
+                LABEL,
+                committed.replayed,
+                call.collapse_hidden(error),
+            )
+        };
+        let confined = call
+            .confine_post_write_scope(provider_scope)
+            .await
+            .map_err(receipt_error)?;
+        if let Err(error) =
+            admit_receipt_metadata(call, &confined, &route.target, &note, &committed).await
+        {
+            if !conditional && corpus::hidden(&error) {
                 return Ok(json!({
                     "outcome": "recorded",
                     "summaryUpdated": committed.value.summary_updated,
                 }));
             }
-            return Err(super::note_tools::post_commit_error(LABEL, error));
+            return Err(receipt_error(error));
         }
     }
     let result = committed.value;
@@ -363,30 +401,75 @@ pub(super) async fn handle(
     }))
 }
 
+fn selection_admits_memory(
+    selection: &notarium_core::ports::ProviderSelection,
+    target: &MemoryTarget,
+) -> bool {
+    let target_allowed = match target {
+        MemoryTarget::User { .. } => selection.project_only.is_none(),
+        MemoryTarget::Project { folder } => selection
+            .project_only
+            .as_ref()
+            .is_none_or(|project| project == folder),
+    };
+    target_allowed
+        && selection
+            .policy
+            .allowed_classes
+            .contains(&DocClass::AgentMemory)
+}
+
+async fn precheck_receipt_memory_class_scope(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &MemoryTarget,
+) -> Result<(), PortError> {
+    let space_id = &scope.scope().space_id;
+    let can_read = scope
+        .auth()
+        .spaces()
+        .get(space_id)
+        .is_some_and(|grant| grant.read_classes.contains(&DocClass::AgentMemory));
+    if !can_read {
+        return Ok(());
+    }
+    let Some(selection) = call.provider_selection(scope).await? else {
+        return Ok(());
+    };
+    if !selection_admits_memory(&selection, target) {
+        return Ok(());
+    }
+    let project = match target {
+        MemoryTarget::User { .. } => None,
+        MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
+    };
+    call.record_class_scope(ClassEgressScope {
+        space_id: space_id.clone(),
+        project,
+        class: DocClass::AgentMemory,
+    })
+}
+
 async fn admit_receipt_metadata(
-    call: &mut ToolCallContext<'_>,
-    scope: SpaceContext,
+    call: &ToolCallContext<'_>,
+    confined: &SpaceContext,
     target: &MemoryTarget,
     note: &NoteRef,
     committed: &Committed<MemoryAppendResult>,
 ) -> Result<(), PortError> {
-    let target_project = match target {
-        MemoryTarget::User { .. } => None,
-        MemoryTarget::Project { folder } => Some(folder.clone()),
-    };
-    if !matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        return Err(DomainError::AccessDenied.into());
-    }
     let selection = call
-        .provider_selection(&scope)
+        .provider_selection(confined)
         .await?
         .ok_or(DomainError::AccessDenied)?;
+    if !selection_admits_memory(&selection, target) {
+        return Err(DomainError::AccessDenied.into());
+    }
     let revision = &committed.value.revision.revision;
     let metadata = call
         .registry
         .engine
         .get_note_metadata(
-            scope.clone(),
+            confined.clone(),
             GetNote {
                 note: note.note_id.clone(),
                 revision: Some(revision.clone()),
@@ -395,22 +478,28 @@ async fn admit_receipt_metadata(
         )
         .await?
         .metadata;
+    let confined = call.confine_post_write_scope(confined.clone()).await?;
+    let selection = call
+        .provider_selection(&confined)
+        .await?
+        .ok_or(DomainError::AccessDenied)?;
+    if !selection_admits_memory(&selection, target) {
+        return Err(DomainError::AccessDenied.into());
+    }
     if metadata.reference() != note
         || metadata.revision() != revision
         || metadata.class() != DocClass::AgentMemory
     {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if target_project
-        .as_ref()
-        .is_some_and(|project| !metadata.in_project(project))
-        || selection
-            .project_only
-            .as_ref()
-            .is_some_and(|project| !metadata.in_project(project))
-    {
+    let matches_target = match target {
+        MemoryTarget::User { .. } => metadata.current_project().is_none(),
+        MemoryTarget::Project { folder } => metadata.in_project(folder),
+    };
+    if !matches_target {
         return Err(DomainError::AccessDenied.into());
     }
-    let _ = ClassEgressFence::provider_note_metadata(&metadata, scope.auth(), &selection.policy)?;
+    let _ =
+        ClassEgressFence::provider_note_metadata(&metadata, confined.auth(), &selection.policy)?;
     call.record_note_metadata(&metadata)
 }

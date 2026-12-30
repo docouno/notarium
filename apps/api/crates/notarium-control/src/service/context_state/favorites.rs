@@ -64,10 +64,10 @@ impl ControlService {
             None
         };
         let mut tx = self.store.write(budget.clone()).await?;
-        let revision = budget.run(async {
+        let (revision, replayed) = budget.run(async {
             let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
             auth.authorize_human_management()?;
-            if let Some((revision, _)) = command.replay::<()>(tx.inner_mut()).await? { return Ok(revision); }
+            if let Some((revision, _)) = command.replay::<()>(tx.inner_mut()).await? { return Ok((revision, true)); }
             if let Some(check) = visible_precheck {
                 check?;
             }
@@ -89,12 +89,17 @@ impl ControlService {
             }
             let revision = bump_owner(tx.inner_mut(), &owner).await?;
             command.save(tx.inner_mut(), revision, &SavedResult { value: (), events: vec![] }, self.clock.now_ms()?).await?;
-            Ok(revision)
+            Ok((revision, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: (),
+            replayed,
         })
     }
     pub async fn list_favorites(

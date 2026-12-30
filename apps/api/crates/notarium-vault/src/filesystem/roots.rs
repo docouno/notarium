@@ -149,7 +149,7 @@ pub(super) const STORAGE_FILES: &[&str] = &[
 
 impl StorageLayout {
     fn open(private: &Dir) -> io::Result<Self> {
-        let dir = open_or_create_private_dir(private, OsStr::new("v1"))?;
+        let (dir, _) = open_or_create_private_dir(private, OsStr::new("v1"))?;
         platform::verify_storage_dir(&dir)?;
         Self::verify_files(&dir)?;
         let identity = platform::directory_identity(&dir)?;
@@ -180,20 +180,109 @@ impl StorageLayout {
     }
 }
 
-pub(super) fn open_or_create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    let dir = match open_child_dir(parent, name) {
+pub(super) fn open_or_create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<(Dir, bool)> {
+    let (dir, created) = match open_child_dir(parent, name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match platform::create_private_dir(parent, name) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                result => result?,
+            // Stage under a unique private name, verify mode + mount + identity
+            // BEFORE publishing via `rename_no_replace` so an attacker cannot
+            // swap the target name between `mkdir` and open/verify/cleanup.
+            let stage_name =
+                OsString::from(format!(".dir-stage-{}", super::random_digest()?.to_hex()));
+            platform::create_private_dir(parent, &stage_name)?;
+            let stage_dir = match open_child_dir(parent, &stage_name) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    let _ = parent.remove_dir(&stage_name);
+                    return Err(error);
+                }
+            };
+            let stage_id = match platform::require_same_mount(parent, &stage_dir)
+                .and_then(|()| platform::verify_private_dir(&stage_dir))
+                .and_then(|()| platform::directory_identity(&stage_dir))
+            {
+                Ok(identity) => identity,
+                Err(error) => {
+                    drop(stage_dir);
+                    let _ = parent.remove_dir(&stage_name);
+                    return Err(error);
+                }
+            };
+            match platform::rename_no_replace(parent, &stage_name, name) {
+                Ok(()) => {
+                    if let Err(error) = sync_dir(parent) {
+                        drop(stage_dir);
+                        let _ = remove_verified_empty_dir(parent, name, stage_id);
+                        return Err(error);
+                    }
+                    drop(stage_dir);
+                    let published = open_child_dir(parent, name)?;
+                    platform::require_same_mount(parent, &published)?;
+                    if platform::directory_identity(&published)? != stage_id {
+                        return Err(io::Error::other(
+                            "published directory identity changed during sync",
+                        ));
+                    }
+                    (published, true)
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    drop(stage_dir);
+                    let _ = remove_verified_empty_dir(parent, &stage_name, stage_id);
+                    (open_child_dir(parent, name)?, false)
+                }
+                Err(error) => {
+                    drop(stage_dir);
+                    let _ = remove_verified_empty_dir(parent, &stage_name, stage_id);
+                    return Err(error);
+                }
             }
-            sync_dir(parent)?;
-            open_child_dir(parent, name)?
         }
-        result => result?,
+        Ok(dir) => (dir, false),
+        Err(error) => return Err(error),
     };
     platform::require_same_mount(parent, &dir)?;
-    Ok(dir)
+    Ok((dir, created))
+}
+
+/// Removes `name` inside `parent` only after moving it to a unique private
+/// cleanup name and confirming the moved directory still has `expected_id`.
+/// If another directory was swapped into `name` in the race window, restores
+/// it without deleting it.
+pub(super) fn remove_verified_empty_dir(
+    parent: &Dir,
+    name: &OsStr,
+    expected_id: FileIdentity,
+) -> io::Result<bool> {
+    let current = platform::open_child_dir(parent, name)?;
+    platform::require_same_mount(parent, &current)?;
+    if platform::directory_identity(&current)? != expected_id {
+        return Ok(false);
+    }
+    if current.entries()?.next().is_some() {
+        return Ok(false);
+    }
+    drop(current);
+    let trash_name = OsString::from(format!(".dir-cleanup-{}", super::random_digest()?.to_hex()));
+    platform::rename_no_replace(parent, name, &trash_name)?;
+    let moved = match platform::open_child_dir(parent, &trash_name) {
+        Ok(dir) => dir,
+        Err(error) => {
+            let _ = platform::rename_no_replace(parent, &trash_name, name);
+            return Err(error);
+        }
+    };
+    let same = platform::require_same_mount(parent, &moved).is_ok()
+        && platform::directory_identity(&moved).ok() == Some(expected_id);
+    drop(moved);
+    if !same {
+        let _ = platform::rename_no_replace(parent, &trash_name, name);
+        return Ok(false);
+    }
+    if let Err(error) = parent.remove_dir(&trash_name) {
+        let _ = platform::rename_no_replace(parent, &trash_name, name);
+        return Err(error);
+    }
+    let _ = sync_dir(parent);
+    Ok(true)
 }
 
 pub(super) struct WalkedPath {
@@ -341,4 +430,39 @@ fn disjoint(private: &WalkedPath, vault: &WalkedPath) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_verified_empty_dir_preserves_non_empty_directory_without_renaming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let target_name = OsStr::new("non-empty-dir");
+        parent.create_dir(target_name).unwrap();
+        let child = platform::open_child_dir(&parent, target_name).unwrap();
+        let id = platform::directory_identity(&child).unwrap();
+        child.write("keep.txt", b"important").unwrap();
+        drop(child);
+
+        let removed = remove_verified_empty_dir(&parent, target_name, id)
+            .expect("checking a non-empty directory must return Ok(false)");
+        assert!(!removed, "non-empty directory must not be removed");
+        assert_eq!(
+            std::fs::read(tmp.path().join("non-empty-dir/keep.txt")).unwrap(),
+            b"important"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".dir-cleanup-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "non-empty directory must never be renamed to .dir-cleanup-*: {leftovers:?}"
+        );
+    }
 }

@@ -394,6 +394,8 @@ impl ProjectorRuntime {
                 discovery: watch::channel(0).0,
                 backlink_owners,
                 space_events: RwLock::new(BTreeMap::new()),
+                #[cfg(feature = "test-support")]
+                path_refresh_work: Mutex::default(),
                 reads: read::RetainedReads::new(
                     config.max_retained_reads,
                     config.retained_read_lifetime,
@@ -583,6 +585,8 @@ pub struct ProjectionEngine {
     discovery: watch::Sender<u64>,
     backlink_owners: OnceLock<Arc<dyn BacklinkOwnerResolver>>,
     space_events: RwLock<BTreeMap<SpaceId, SpaceEventChannel>>,
+    #[cfg(feature = "test-support")]
+    path_refresh_work: Mutex<(usize, Duration)>,
     reads: read::RetainedReads,
 }
 
@@ -1018,13 +1022,18 @@ impl ProjectionEngine {
         space: &SpaceId,
         seq: SpaceSeq,
         file_nonce: &str,
-    ) -> PathBuf {
-        if file_nonce.is_empty() {
-            self.cache_root.space_fast_index(generation, space, seq)
-        } else {
-            self.cache_root
-                .space_fast_index_with_nonce(generation, space, seq, file_nonce)
+    ) -> Option<PathBuf> {
+        if file_nonce.len() != 32
+            || !file_nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
         }
+        Some(
+            self.cache_root
+                .space_fast_index_with_nonce(generation, space, seq, file_nonce),
+        )
     }
 
     fn subscribe_space_events(&self, space: &SpaceId) -> broadcast::Receiver<events::QueuedEvent> {

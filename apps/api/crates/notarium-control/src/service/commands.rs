@@ -17,14 +17,42 @@ use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::*,
-    ports::AccountInfo,
+    ports::{control::*, telemetry::TelemetrySettings, *},
     receipt::AccountCommandIdentity,
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn command_revocation_event_id(
+    owner: &str,
+    actor: &str,
+    command_key: &str,
+    request_hash: &[u8],
+    target: &str,
+    index: usize,
+) -> RequestId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"notarium:command-revocation-event:v1:");
+    hasher.update(&(target.len() as u64).to_be_bytes());
+    hasher.update(target.as_bytes());
+    hasher.update(&(owner.len() as u64).to_be_bytes());
+    hasher.update(owner.as_bytes());
+    hasher.update(&(actor.len() as u64).to_be_bytes());
+    hasher.update(actor.as_bytes());
+    hasher.update(&(command_key.len() as u64).to_be_bytes());
+    hasher.update(command_key.as_bytes());
+    hasher.update(&(request_hash.len() as u64).to_be_bytes());
+    hasher.update(request_hash);
+    hasher.update(&(index as u64).to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    RequestId::from_bytes(bytes)
+}
+
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
 pub(super) struct SavedResult<T> {
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required")]
     pub value: T,
     pub events: Vec<RequestId>,
 }
@@ -83,6 +111,9 @@ struct OperationCommand<'a> {
 
 impl OperationCommand<'_> {
     fn committed(&self) -> Result<(CommandKey, i64), PortError> {
+        if self.expected < 0 || self.request_hash.len() != 32 {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         let revision = next(self.expected)?;
         if self.state != "committed"
             || self.owner != self.actor
@@ -129,6 +160,17 @@ impl OperationCommand<'_> {
             }
             "change-space-lifecycle" => {
                 let saved = closed_json::<SavedResult<ResultOperation>>(result)?;
+                let expected_event = command_revocation_event_id(
+                    self.owner,
+                    self.actor,
+                    self.command_key,
+                    self.request_hash,
+                    self.target,
+                    0,
+                );
+                if saved.events.as_slice() != [expected_event] {
+                    return Err(invalid_state());
+                }
                 (
                     saved.value.operation,
                     CommandBinding::Lifecycle(request()?, revision, saved.events),
@@ -221,10 +263,383 @@ pub(crate) fn validate_command_operation_ref(
         reference.target,
         "create-schedule" | "update-schedule" | "delete-schedule"
     ) {
+        if reference.operation_id.is_some() {
+            return Err(invalid_state());
+        }
         row.check_schedule_receipt(reference.safe_result.ok_or_else(invalid_state)?)?;
         reference.committed()?;
+        return Ok(());
     }
     let Some((_, command)) = reference.binding()? else {
+        let result_revision = reference.result_revision.ok_or_else(invalid_state)?;
+        if reference.state != "committed"
+            || row.expected < 0
+            || result_revision < 0
+            || row.request_hash.len() != 32
+        {
+            return Err(invalid_state());
+        }
+        let _ = PrincipalId::parse(&row.actor).map_err(|_| invalid_state())?;
+        let _ = CommandKey::parse(&row.command_key).map_err(|_| invalid_state())?;
+        let result = reference.safe_result.ok_or_else(invalid_state)?;
+        let expected_event = |idx: usize| {
+            command_revocation_event_id(
+                &row.owner,
+                &row.actor,
+                &row.command_key,
+                &row.request_hash,
+                reference.target,
+                idx,
+            )
+        };
+        match reference.target {
+            "set-account-disabled" => {
+                let saved = closed_json::<SavedResult<AccountInfo>>(result)?;
+                let changed = result_revision != row.expected;
+                let events_match = if changed {
+                    if saved.value.disabled {
+                        saved.events.as_slice() == [expected_event(0)]
+                    } else {
+                        !saved.events.is_empty()
+                            && saved
+                                .events
+                                .iter()
+                                .enumerate()
+                                .all(|(idx, event)| *event == expected_event(idx))
+                    }
+                } else {
+                    saved.events.is_empty()
+                };
+                if row.owner == row.actor
+                    || saved.value.id.as_str() != row.owner
+                    || saved.value.revision.get() as i64 != result_revision
+                    || (changed && result_revision != next(row.expected)?)
+                    || !events_match
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "update-episode" => {
+                let saved = closed_json::<SavedResult<EpisodeId>>(result)?;
+                if row.owner != row.actor || result_revision < 1 || !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            "start-episode" => {
+                let saved = closed_json::<SavedResult<super::episodes::Started>>(result)?;
+                if row.owner != row.actor || result_revision < 1 || !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            "put-context-set" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<
+                    SavedResult<super::context_state::sets::SavedContextSetMeta>,
+                >(result)?;
+                if saved.value.revision == ControlRevision::ZERO || !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            "set-context-attachment" | "set-context-pin" | "set-context-order" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ContextScopeInfo>>(result)?;
+                if saved.value.revision == ControlRevision::ZERO || !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            "change-membership" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<MembershipResult>>(result)?;
+                if saved.events.as_slice() != [expected_event(0)] {
+                    return Err(invalid_state());
+                }
+            }
+            "telemetry-settings" => {
+                let saved = closed_json::<SavedResult<TelemetrySettings>>(result)?;
+                if row.owner != row.actor
+                    || result_revision != next(row.expected)?
+                    || saved.value.revision == ControlRevision::ZERO
+                    || !super::telemetry::valid_retention(&saved.value)
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "set-ability-mute" => {
+                let valid_rev = if row.expected == 0 {
+                    result_revision >= 1
+                } else {
+                    result_revision == next(row.expected)?
+                };
+                if row.owner != row.actor || !valid_rev {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<SetAbilityMute>>(result)?;
+                if let AbilityIdentity::System { name } = &saved.value.ability
+                    && !AbilityIdentity::validate_system_name(name)
+                {
+                    return Err(invalid_state());
+                }
+                if let Some(expected) = &saved.value.expected {
+                    validate_ability_identity_scope(&saved.value.ability, &expected.scope)?;
+                }
+                if !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            "bind-oidc" => {
+                let saved = closed_json::<SavedResult<OidcIdentity>>(result)?;
+                let valid_rev =
+                    result_revision == row.expected || result_revision == next(row.expected)?;
+                if saved.value.account.as_str() != row.owner
+                    || !valid_rev
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "link-oidc" => {
+                let saved = closed_json::<SavedResult<OidcIdentity>>(result)?;
+                let valid_rev =
+                    result_revision == row.expected || result_revision == next(row.expected)?;
+                if row.owner != row.actor
+                    || saved.value.account.as_str() != row.owner
+                    || !valid_rev
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "create-provider-credential" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
+                if saved.value.revision != ControlRevision::ZERO
+                    || saved.value.consent_epoch != 1
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "update-provider-credential" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
+                if saved.value.revision == ControlRevision::ZERO
+                    || saved.value.consent_epoch == 0
+                    || saved.events.as_slice() != [expected_event(0)]
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "create-provider-resource" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
+                if saved.value.owner.as_str() != row.owner
+                    || saved.value.revision != ControlRevision::ZERO
+                    || saved.value.consent_epoch != 1
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "update-provider-resource" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
+                if saved.value.owner.as_str() != row.owner
+                    || saved.value.revision == ControlRevision::ZERO
+                    || saved.value.consent_epoch == 0
+                    || saved.events.as_slice() != [expected_event(0)]
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "put-provider-model" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderModelInfo>>(result)?;
+                if saved.events.as_slice() != [expected_event(0)] {
+                    return Err(invalid_state());
+                }
+            }
+            "request-provider-attachment" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
+                let state_ok = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { owner, .. } => {
+                        saved.value.state == ProviderAttachmentState::Approved
+                            && owner.as_str() == row.owner
+                    }
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        saved.value.state == ProviderAttachmentState::Pending
+                    }
+                };
+                let disclosure_ok = !saved.value.disclosure.classes.is_empty()
+                    && !saved
+                        .value
+                        .disclosure
+                        .classes
+                        .contains(&notarium_core::classes::DocClass::EncryptedNote);
+                let epochs_ok = saved.value.resource_consent_epoch >= 1
+                    && saved
+                        .value
+                        .credential_consent_epoch
+                        .is_none_or(|epoch| epoch >= 1);
+                let valid_events = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { .. } => {
+                        saved.events.as_slice() == [expected_event(0)]
+                            || saved.events.as_slice() == [expected_event(0), expected_event(1)]
+                    }
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        saved.events.as_slice() == [expected_event(0)]
+                    }
+                };
+                if !state_ok || !disclosure_ok || !epochs_ok || !valid_events {
+                    return Err(invalid_state());
+                }
+            }
+            "approve-provider-attachment" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
+                let personal_owner_ok = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { owner, .. } => owner.as_str() == row.owner,
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        true
+                    }
+                };
+                let disclosure_ok = !saved.value.disclosure.classes.is_empty()
+                    && !saved
+                        .value
+                        .disclosure
+                        .classes
+                        .contains(&notarium_core::classes::DocClass::EncryptedNote);
+                let epochs_ok = saved.value.resource_consent_epoch >= 1
+                    && saved
+                        .value
+                        .credential_consent_epoch
+                        .is_none_or(|epoch| epoch >= 1);
+                let valid_events = saved.events.as_slice() == [expected_event(0)]
+                    || saved.events.as_slice() == [expected_event(0), expected_event(1)];
+                if saved.value.state != ProviderAttachmentState::Approved
+                    || saved.value.revision == ControlRevision::ZERO
+                    || !personal_owner_ok
+                    || !disclosure_ok
+                    || !epochs_ok
+                    || !valid_events
+                {
+                    return Err(invalid_state());
+                }
+            }
+            "revoke-provider-attachment" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<
+                    SavedResult<super::provider::attachments::RevokedAttachmentReplay>,
+                >(result)?;
+                let personal_owner_ok = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { owner, .. } => {
+                        row.owner == saved.value.resource_owner.as_str()
+                            || row.owner == owner.as_str()
+                    }
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        true
+                    }
+                };
+                if !personal_owner_ok || saved.events.as_slice() != [expected_event(0)] {
+                    return Err(invalid_state());
+                }
+            }
+            "set-provider-preference" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<SetProviderPreference>>(result)?;
+                let valid_events = match saved.value.kind {
+                    PreferenceModelKind::Completion => saved.events.is_empty(),
+                    PreferenceModelKind::Embedding => {
+                        saved.events.is_empty() || saved.events.as_slice() == [expected_event(0)]
+                    }
+                };
+                if !valid_events {
+                    return Err(invalid_state());
+                }
+            }
+            "delete-provider-credential" | "delete-provider-resource" | "delete-provider-model" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                if saved.events.as_slice() != [expected_event(0)] {
+                    return Err(invalid_state());
+                }
+            }
+            "revoke-pat" => {
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                let valid = if result_revision == row.expected {
+                    saved.events.is_empty()
+                } else if result_revision == next(row.expected)? {
+                    saved.events.as_slice() == [expected_event(0)]
+                } else {
+                    false
+                };
+                if !valid {
+                    return Err(invalid_state());
+                }
+            }
+            "revoke-oauth-grant" => {
+                if row.owner != row.actor {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                let valid = if result_revision == row.expected {
+                    saved.events.is_empty()
+                } else if result_revision == next(row.expected)? {
+                    saved.events.as_slice() == [expected_event(0)]
+                } else {
+                    false
+                };
+                if !valid {
+                    return Err(invalid_state());
+                }
+            }
+            "delete-context-set" | "set-favorite" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                if !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            "unlink-oidc" => {
+                if result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                if !saved.events.is_empty() {
+                    return Err(invalid_state());
+                }
+            }
+            _ => return Err(invalid_state()),
+        }
         return Ok(());
     };
     if let Some(payload) = payload {
@@ -244,7 +659,7 @@ pub(crate) fn validate_command_operation_ref(
 pub(super) struct Command {
     pub identity: AccountCommandIdentity,
     pub operation: &'static str,
-    hash: [u8; 32],
+    pub(super) hash: [u8; 32],
 }
 impl Command {
     /// The persisted fingerprint binds both the supplied digest and the actual
@@ -262,6 +677,7 @@ impl Command {
         payload: impl Serialize,
         max_bytes: usize,
     ) -> Result<Self, PortError> {
+        CommandKey::parse(identity.key.as_str())?;
         let bytes = serde_json::to_vec(&(1, operation, identity.hash, identity.expected, payload))
             .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
         if bytes.len() > max_bytes {
@@ -272,6 +688,16 @@ impl Command {
             operation,
             hash: *blake3::hash(&bytes).as_bytes(),
         })
+    }
+    pub(super) fn revocation_event_id(&self, index: usize) -> RequestId {
+        command_revocation_event_id(
+            self.identity.owner.as_str(),
+            self.identity.actor.as_str(),
+            self.identity.key.as_str(),
+            &self.hash,
+            self.operation,
+            index,
+        )
     }
     pub fn require(&self, actor: &PrincipalId, owner: &PrincipalId) -> Result<(), PortError> {
         if &self.identity.actor != actor || &self.identity.owner != owner {
@@ -288,7 +714,7 @@ impl Command {
             && row.expected == self.identity.expected.get() as i64
     }
 
-    pub async fn replay<T: serde::de::DeserializeOwned>(
+    pub async fn replay<T: serde::de::DeserializeOwned + Serialize>(
         &self,
         tx: &mut Transaction,
     ) -> Result<Option<(ControlRevision, SavedResult<T>)>, PortError> {
@@ -299,13 +725,11 @@ impl Command {
             if !self.matches(&row) {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
-            validate_command_operation_ref(&row, None)?;
-            let result = serde_json::from_str(
+            let result = closed_json::<SavedResult<T>>(
                 row.safe_result
                     .as_deref()
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
-            )
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            )?;
             let revision = ControlRevision::new(
                 row.result_revision
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))? as u64,

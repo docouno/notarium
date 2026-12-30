@@ -806,17 +806,25 @@ pub(super) fn seq_from_db(seq: i64) -> Result<ThreadEntrySeq, PortError> {
 }
 
 pub const OTHER_HUMAN_ON_BRANCH_SQL: &str =
-    "WITH RECURSIVE path(entry_seq, parent_seq, author_id, human_origin) AS (
-        SELECT entry_seq, parent_seq, author_id, human_origin FROM chat_entries
+    "WITH RECURSIVE path(entry_seq, parent_seq, author_id, kind, human_origin) AS (
+        SELECT entry_seq, parent_seq, author_id, kind, human_origin FROM chat_entries
         WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
         UNION ALL
-        SELECT e.entry_seq, e.parent_seq, e.author_id, e.human_origin FROM path p
+        SELECT e.entry_seq, e.parent_seq, e.author_id, e.kind, e.human_origin FROM path p
         CROSS JOIN chat_entries e
         WHERE p.parent_seq > $4
           AND e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = p.parent_seq
-    ) SELECT CAST(CASE WHEN EXISTS (
-        SELECT 1 FROM path WHERE author_id <> $5 AND human_origin = 1
-    ) THEN 1 ELSE 0 END AS BIGINT)";
+    ) SELECT CAST(CASE
+        WHEN EXISTS (
+            SELECT 1 FROM path
+            WHERE (kind = 'human' AND human_origin <> 1)
+               OR (kind NOT IN ('human', 'redacted') AND human_origin <> 0)
+        ) THEN 2
+        WHEN EXISTS (
+            SELECT 1 FROM path WHERE author_id <> $5 AND human_origin = 1
+        ) THEN 1
+        ELSE 0
+    END AS BIGINT)";
 
 pub(super) async fn other_human_on_branch(
     tx: &mut BackendConn<'_>,
@@ -854,5 +862,11 @@ pub(super) async fn other_human_on_branch(
         }
     }
     .map_err(|error| crate::runtime::pg_read_error("intervening_chat_author", error))?;
+    if found == 2 {
+        return Err(internal_not_committed(
+            "corrupt_chat_human_origin",
+            "chat branch contains an entry whose kind disagrees with human_origin",
+        ));
+    }
     Ok(found != 0)
 }

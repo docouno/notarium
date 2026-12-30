@@ -36,12 +36,6 @@ pub enum Pooling {
     Cls,
 }
 
-impl Pooling {
-    pub(crate) fn is_mean(&self) -> bool {
-        *self == Self::Mean
-    }
-}
-
 struct TerminateOnDrop {
     options: Arc<RunOptions>,
     completed: bool,

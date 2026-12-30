@@ -26,7 +26,7 @@ use crate::{
     },
     codec::{
         EFFECT_MAX_NOTES, MAX_MSGPACK_DECODE_BYTES, NoteRevisionMetadata, RankRevisionMetadata,
-        RevisionMetadataEnvelope, RevisionMetadataPayload, decode_msgpack_bounded, encode_msgpack,
+        RevisionMetadataEnvelope, RevisionMetadataPayload, decode_msgpack_bounded,
         encode_timestamp_parts, evaluate_fields_with_schema, group_key_hex, internal_not_committed,
         new_prefixed_hex_id, new_revision_id, now_utc_timestamp, unavailable_retryable,
     },
@@ -38,12 +38,12 @@ use crate::{
             validate_mutation_identity,
         },
         notes::{
-            PreparedCarrierInfo, RoomCommandSettlement, analyze_and_prepare_carrier_async,
-            changed_revision_fields_tx, prepare_room_command, replay_command,
-            try_replay_completed_receipt,
+            PreflightOrReplay, PreparedCarrierInfo, RoomCommandSettlement,
+            analyze_and_prepare_carrier_async, changed_revision_fields_tx,
+            prepare_room_command_or_replay, replay_command,
         },
     },
-    runtime::{insert_revision_row, is_note_purge_fenced_tx, load_space_record},
+    runtime::{insert_revision_row, is_note_purge_fenced_tx},
     sql_exec::BackendConn,
     writer::{BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent, SemanticCutMismatchKind},
 };
@@ -755,6 +755,7 @@ fn verify_board_move_request(
         return Err(DomainError::AccessDenied.into());
     }
     validate_mutation_identity(ctx, &request.identity)?;
+    super::common::require_note_room_preconditions(&request.preconditions)?;
     for (field_key, opt_val) in &request.input.fields {
         authorize_field_key(field_key)?;
         if let Some(val) = opt_val {
@@ -832,87 +833,73 @@ pub(crate) async fn move_board_card_impl(
 ) -> Result<Committed<BoardMoveResult>, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "board_move");
     let idemp = verify_board_move_request(&ctx, &request)?;
-    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    if let Some(replayed) = deadline
-        .wait(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedBoardMoveV1>(
-                store,
-                ctx.scope(),
-                &idemp,
-                Some(&ctx.budget),
-            )
-        })
-        .await??
-    {
-        return Ok(replayed.into_committed(true));
-    }
-
-    let (board_authority, provider) = store.board_facts_provider()?;
 
     for attempt in 0..MAX_PLANNER_RETRIES {
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-        // Pre-read target note head & authorize direct write before live-room interception or CAS staging.
+        // Atomically check idempotency replay and pre-read/authorize the target note
+        // before live-room interception or CAS staging.
         let ctx_read = ctx.clone();
         let target_id = request.input.note.clone();
         let view_id = request.input.view.note.clone();
         let prec_read = request.preconditions.clone();
-        let target = store
-            .with_read_tx_budget(Some(&ctx.budget), |tx| {
-                Box::pin(async move {
-                    let srec = load_space_record(tx, &ctx_read.scope().space_id).await?;
-                    srec.scope.check(ctx_read.scope())?;
-                    ctx_read.auth().authorize_space_write(&srec.space)?;
-                    if is_note_purge_fenced_tx(tx, &srec.scope.space_id, target_id.as_str()).await?
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let head = load_note_head_row_tx(tx, &srec.scope.space_id, &target_id).await?;
-                    if head.lifecycle != Lifecycle::Active {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let (rfacts, _) = build_resource_facts_tx(
-                        tx,
-                        &srec.space,
-                        &head.parent_folder_id,
-                        head.doc_class,
-                        Some(head.note_id.clone()),
-                        true,
-                    )
-                    .await?;
-                    ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
-                    let (_, preflight_view_taint) =
-                        authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id).await?;
-                    preflight_view_taint.discard();
-                    if prec_read
-                        .revision
-                        .as_ref()
-                        .is_some_and(|r| *r != head.head_rev_id)
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    check_collab_preconditions_tx(tx, &srec.scope.space_id, &target_id, &prec_read)
-                        .await?;
-                    Ok((srec, head))
-                })
+        let (space_rec, base_head) = match deadline
+            .prepare(&ctx.budget, || {
+                super::notes::preflight_or_replay_tx::<StoredCommittedBoardMoveV1, _, _>(
+                    store,
+                    &ctx,
+                    &idemp,
+                    move |tx, srec| {
+                        Box::pin(async move {
+                            ctx_read.auth().authorize_space_write(&srec.space)?;
+                            if is_note_purge_fenced_tx(tx, &srec.scope.space_id, target_id.as_str())
+                                .await?
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let head =
+                                load_note_head_row_tx(tx, &srec.scope.space_id, &target_id).await?;
+                            if head.lifecycle != Lifecycle::Active {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let (rfacts, _) = head
+                                .resource_facts_tx(tx, &srec.space, &srec.root_folder_id, true)
+                                .await?;
+                            ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
+                            let (_, preflight_view_taint) =
+                                authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id)
+                                    .await?;
+                            preflight_view_taint.discard();
+                            if prec_read
+                                .revision
+                                .as_ref()
+                                .is_some_and(|r| *r != head.head_rev_id)
+                            {
+                                return Err(DomainError::RevisionConflict {
+                                    current: head.head_rev_id,
+                                    lineage: None,
+                                }
+                                .into());
+                            }
+                            check_collab_preconditions_tx(
+                                tx,
+                                &srec.scope.space_id,
+                                &target_id,
+                                &prec_read,
+                            )
+                            .await?;
+                            Ok((srec, head))
+                        })
+                    },
+                )
             })
-            .await;
-        let (space_rec, base_head) = match target {
-            Ok(target) => target,
-            Err(error @ PortError::Domain(DomainError::RevisionConflict { .. })) => {
-                if let Some(replayed) =
-                    replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp)
-                        .await?
-                {
-                    return Ok(replayed.into_committed(true));
-                }
-                return Err(error);
+            .await?
+        {
+            super::notes::PreflightOrReplay::Replayed(replayed) => {
+                return Ok(replayed.into_committed(true));
             }
-            Err(error) => return Err(error),
+            super::notes::PreflightOrReplay::Proceed(target) => target,
         };
+        let (board_authority, provider) = store.board_facts_provider()?;
         if base_head.head_rev_id != request.input.expected_note
             && let Some(replayed) =
                 replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp).await?
@@ -1106,6 +1093,7 @@ pub(crate) async fn move_board_card_impl(
                         &space_rec.scope,
                         space_rec.active_epoch,
                         &info.prepared_blob,
+                        ctx.canonical_effect(),
                     )
                 })
                 .await??;
@@ -1179,28 +1167,26 @@ impl CanonicalStore {
             input: card,
         };
         let idemp = verify_board_move_request(&ctx, &request)?;
-        if let Some(replayed) = deadline
-            .prepare(&ctx.budget, || {
-                try_replay_completed_receipt::<StoredCommittedBoardMoveV1>(
-                    self,
-                    ctx.scope(),
-                    &idemp,
-                    Some(&ctx.budget),
-                )
-            })
-            .await?
+        let work = match prepare_room_command_or_replay::<StoredCommittedBoardMoveV1>(
+            self,
+            &mut ctx,
+            deadline,
+            &request.input.note,
+            settlement,
+            &idemp,
+        )
+        .await?
         {
-            return Ok(replayed.into_committed(true));
-        }
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(work) => work,
+        };
         let (authority, _) = self.board_facts_provider()?;
         verify_board_move_facts(&authority, &ctx, &request.input, &facts)?;
         destination_group_rows(&facts, &request.input)?;
-        let work =
-            prepare_room_command(self, &mut ctx, deadline, &request.input.note, settlement).await?;
         let prepared = if work.final_carrier == work.base_carrier {
             None
         } else {
-            Some(work.stage_carrier(self, &ctx.budget, deadline).await?)
+            Some(work.stage_carrier(self, &ctx, deadline).await?)
         };
         let intent = self.build_board_move_intent(
             &ctx,
@@ -1262,15 +1248,9 @@ impl CanonicalStore {
                     if head.lifecycle != Lifecycle::Active {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let (rfacts, anc) = build_resource_facts_tx(
-                        tx,
-                        &item_ctx.space,
-                        &head.parent_folder_id,
-                        head.doc_class,
-                        Some(head.note_id.clone()),
-                        true,
-                    )
-                    .await?;
+                    let (rfacts, anc) = head
+                        .resource_facts_tx(tx, &item_ctx.space, &item_ctx.root_folder_id, true)
+                        .await?;
                     auth.authorize_direct_write(&rfacts, &rfacts)?;
                     let mut commit_taint = notarium_core::auth::PendingTaint::CLEAN;
                     let (view_head, view_taint) =
@@ -1675,6 +1655,7 @@ impl CanonicalStore {
                                 slug_fold: head.slug_fold.clone(),
                                 title: info.title,
                                 doc_class: head.doc_class,
+                                memory_slot: head.memory_slot.clone(),
                                 lifecycle: Lifecycle::Active,
                                 visibility_mask: head.visibility_mask,
                                 byte_size: info.byte_size,
@@ -1716,6 +1697,7 @@ impl CanonicalStore {
                             rev_id: new_rev.clone(),
                             lifecycle: Lifecycle::Active,
                             doc_class: Some(head.doc_class),
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         });
                         new_rev
                     } else {
@@ -1782,6 +1764,7 @@ impl CanonicalStore {
                             rev_id: nbr_rank_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         });
                     }
 
@@ -1818,6 +1801,7 @@ impl CanonicalStore {
                         rev_id: target_rank_rev.clone(),
                         lifecycle: Lifecycle::Active,
                         doc_class: Some(head.doc_class),
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     });
 
                     // 4. Build receipt & change effect payload.
@@ -1868,9 +1852,10 @@ impl CanonicalStore {
                         group: input.group,
                         rank: placement.target_rank,
                         receipt: receipt_token,
+                        originating_grant: None,
                     };
-                    let resp_bytes = encode_msgpack(&wire)?;
-                    let sanitized = encode_msgpack(&wire.receipt)?;
+                    let resp_bytes = CanonicalStore::encode_command_outcome(&wire)?;
+                    let sanitized = CanonicalStore::encode_command_outcome(&wire.receipt)?;
                     let receipt_detail = if let Some(settlement) = settlement {
                         settlement
                             .commit_revision(
@@ -1881,9 +1866,15 @@ impl CanonicalStore {
                                 &head.head_rev_id,
                                 &wire.revision.revision,
                                 visibility_seq,
+                                None,
                             )
                             .await?;
-                        super::notes::room_receipt_detail(Some(auth.grant()), &wire)?
+                        Some(CanonicalStore::encode_command_outcome(
+                            &StoredCommittedBoardMoveV1 {
+                                originating_grant: Some(auth.grant().clone()),
+                                ..wire
+                            },
+                        )?)
                     } else {
                         Some(resp_bytes.clone())
                     };
@@ -1898,6 +1889,7 @@ impl CanonicalStore {
                         receipt_sanitized_blob: sanitized,
                         receipt_owner_note_ids: vec![input.note, input.view.note],
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     })
                 })
             }),
@@ -1928,6 +1920,7 @@ pub(crate) async fn verified_board_row_tx(
             space,
             &head.parent_folder_id,
             head.doc_class,
+            head.memory_slot.as_ref(),
             Some(head.note_id.clone()),
             true,
         )
@@ -1967,6 +1960,7 @@ pub(crate) async fn authorized_view_head(
         space,
         &head.parent_folder_id,
         head.doc_class,
+        head.memory_slot.as_ref(),
         Some(head.note_id.clone()),
         true,
     )

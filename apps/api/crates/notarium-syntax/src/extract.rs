@@ -219,13 +219,7 @@ fn scan_links(
                         index = end + 2;
                         continue;
                     }
-                    // Import assigns fresh v1 IDs. A legacy-shaped token can
-                    // still refer to a human-readable name in the archive.
-                    let id = match mode {
-                        LinkScan::Import => NoteId::parse_v1(target),
-                        LinkScan::Document => NoteId::parse(target),
-                    };
-                    let kind = if let Ok(id) = id {
+                    let kind = if let Ok(id) = NoteId::parse(target) {
                         WikiTargetKind::StableNoteId(id)
                     } else {
                         let mut parts: Vec<_> = target.split('/').collect();
@@ -304,7 +298,7 @@ fn scan_links(
 /// Normalize the final component, strip a trailing `.md` and reject empty
 /// or dot-traversal names (`""`, `"."`, `".."`).
 pub fn normalize_wikilink_leaf(raw: &str) -> Option<String> {
-    if FolderId::parse_v1(raw).is_ok() {
+    if FolderId::parse(raw).is_ok() {
         return None;
     }
     let leaf = lookup_key(raw.rsplit('/').next().unwrap_or_default());

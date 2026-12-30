@@ -49,7 +49,7 @@ fn client(name: String, metadata: Option<String>) -> TargetRecord {
     TargetRecord::OauthClients {
         client_id: "client".into(),
         kind: "dcr".into(),
-        redirect_uris: "[]".into(),
+        redirect_uris: "[\"https://client.example/callback\"]".into(),
         client_name: name,
         metadata_uri: metadata,
         metadata_digest: None,

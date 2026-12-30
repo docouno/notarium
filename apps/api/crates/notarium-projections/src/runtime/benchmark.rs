@@ -413,6 +413,14 @@ impl ProjectionEngine {
     }
 
     #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    /// Number of folders visited and time spent refreshing paths during
+    /// incremental projection since the previous call on this engine.
+    pub fn take_path_refresh_work_for_test(&self) -> (usize, Duration) {
+        std::mem::take(&mut *self.path_refresh_work.lock().unwrap())
+    }
+
+    #[doc(hidden)]
     pub async fn checkpoint_for_test(
         &self,
         scope: &HistoryScope,

@@ -58,9 +58,7 @@ pub struct PortableFilename(String);
 impl PortableFilename {
     pub fn parse(value: &str) -> DomainResult<Self> {
         validate_component(value)?;
-        if value.len() > 255 || value.encode_utf16().count() > 255 {
-            return Err(DomainError::validation(ValidationReason::FilenameTooLong));
-        }
+        validate_segment_length(value)?;
         Ok(Self(value.to_owned()))
     }
     pub fn note_slug(slug: &str) -> DomainResult<Self> {
@@ -92,9 +90,17 @@ impl PortableFilename {
         Self::parse(&format!("{shortened}{suffix}"))
     }
 }
-pub fn validate_component(value: &str) -> DomainResult<()> {
+
+pub(crate) fn validate_segment_length(value: &str) -> DomainResult<()> {
+    if value.len() > 255 || value.encode_utf16().count() > 255 {
+        return Err(DomainError::validation(ValidationReason::FilenameTooLong));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_segment_characters(value: &str) -> DomainResult<()> {
     let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
-    if value.is_empty() || value == "." || value == ".." || value.ends_with(['.', ' ']) {
+    if value.trim().is_empty() || value == "." || value == ".." || value.ends_with(['.', ' ']) {
         return Err(invalid());
     }
     for (offset, ch) in value.char_indices() {
@@ -105,7 +111,17 @@ pub fn validate_component(value: &str) -> DomainResult<()> {
             ));
         }
     }
-    let stem = value.split('.').next().unwrap_or("").to_ascii_uppercase();
+    Ok(())
+}
+
+pub fn validate_component(value: &str) -> DomainResult<()> {
+    validate_segment_characters(value)?;
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.starts_with("COM") || stem.starts_with("LPT"))
             && matches!(
@@ -113,7 +129,9 @@ pub fn validate_component(value: &str) -> DomainResult<()> {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
     {
-        return Err(invalid());
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
     }
     Ok(())
 }
@@ -129,5 +147,32 @@ mod tests {
         let revision = RevisionId::from_bytes([1; 16]);
         let conflict = PortableFilename::conflict(&slug, &revision).unwrap();
         assert_eq!(conflict.as_str(), format!("note.conflict-{revision}.md"));
+    }
+
+    #[test]
+    fn rejects_unicode_whitespace_only_segments() {
+        for segment in ["\u{00a0}", "\u{2003}", "\u{3000}", "\u{00a0}\u{3000}"] {
+            assert!(
+                PortableFilename::parse(segment).is_err(),
+                "expected invalid path component for {segment:?}"
+            );
+            assert!(
+                PortableFilename::note_slug(segment).is_err(),
+                "expected invalid note slug for {segment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_windows_device_names_with_spaces_before_dot() {
+        for name in ["CON .md", "NUL  .txt", "COM1 .a.md", "lpt9 .foo"] {
+            assert!(
+                validate_component(name).is_err(),
+                "reserved Windows device name {name:?} must fail"
+            );
+            assert!(PortableFilename::parse(name).is_err());
+        }
+        assert!(PortableFilename::note_slug("CON .foo").is_err());
+        assert!(PortableFilename::note_slug("CON ").is_err());
     }
 }

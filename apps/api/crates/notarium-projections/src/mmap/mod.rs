@@ -149,34 +149,17 @@ impl FileLease {
         let Some(expected) = &self.witness else {
             return Ok(());
         };
-        unlink_target(&self.path, expected, &self.record.digest)
+        unlink_target(&self.path, expected)
     }
 }
 
-fn unlink_target(path: &Path, expected: &FileWitness, digest: &[u8; 32]) -> io::Result<()> {
+fn unlink_target(path: &Path, expected: &FileWitness) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     if metadata.is_file() && FileWitness::from_metadata(&metadata) == *expected {
-        #[cfg(not(unix))]
-        {
-            // Nonce-named files are globally unique per publication and cannot
-            // collide with a later publication at the same sequence; legacy
-            // deterministic filenames still verify the writer digest before unlink.
-            if !has_publication_nonce(path) {
-                let mut source = File::open(path)?;
-                let mut hasher = blake3::Hasher::new();
-                io::copy(&mut source, &mut hasher)?;
-                if hasher.finalize().as_bytes() != digest {
-                    return Ok(());
-                }
-                drop(source);
-            }
-        }
-        #[cfg(unix)]
-        let _ = digest;
         remove_readonly(path)?;
         if let Some(directory) = path.parent() {
             sync_directory(directory)?;
@@ -191,12 +174,10 @@ impl Drop for FileLease {
             return;
         };
         let state = self.state.load(Ordering::Acquire);
-        let nonce_named = has_publication_nonce(&self.path);
-        // For nonce-named files, filenames are unique per publication so we do
-        // not need the global FILE_MUTATIONS mutex during lazy drop; release
+        // Checkpoint filenames always carry a unique 32-hex publication nonce,
+        // so lazy drops do not need the global FILE_MUTATIONS mutex and release
         // CHECKPOINTS BEFORE performing filesystem unlink/fsync I/O.
         let (reclaim, held) = {
-            let _mutation = (!nonce_named).then(file_mutations);
             let mut checkpoints = CHECKPOINTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -215,11 +196,6 @@ impl Drop for FileLease {
                     checkpoints.remove(directory);
                 }
             }
-            if reclaim && !held && !nonce_named {
-                // Legacy non-nonce paths must keep the mutation guard across unlink.
-                let _ = self.unlink_original();
-                return;
-            }
             (reclaim, held)
         };
         if reclaim
@@ -227,7 +203,6 @@ impl Drop for FileLease {
             && let Some(witness) = self.witness.clone()
         {
             let path = self.path.clone();
-            let digest = self.record.digest;
             let owner = self._cache_owner.take();
             // Offload lazy retirement unlink/fsync off Tokio async workers;
             // synchronous/non-Tokio callers and purge/pending drops run inline.
@@ -237,11 +212,11 @@ impl Drop for FileLease {
             {
                 drop(handle.spawn_blocking(move || {
                     let _owner = owner;
-                    let _ = unlink_target(&path, &witness, &digest);
+                    let _ = unlink_target(&path, &witness);
                 }));
             } else {
                 let _owner = owner;
-                let _ = unlink_target(&path, &witness, &digest);
+                let _ = unlink_target(&path, &witness);
             }
         }
     }
@@ -389,6 +364,15 @@ impl BaseIndexHandle {
         cache_owner: Option<Arc<PostgresCacheOwner>>,
     ) -> Result<Self, IndexError> {
         let path = absolute(path)?;
+        let expected_seq = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(parse_checkpoint_seq);
+        if expected_seq != Some(identity.seq) {
+            return Err(IndexError::Untrusted(
+                "checkpoint filename must include publication nonce matching sequence",
+            ));
+        }
         if record.abi != platform_abi() || cfg!(target_endian = "big") {
             return Err(IndexError::Untrusted(
                 "checkpoint ABI differs from this reader",
@@ -575,7 +559,7 @@ impl BaseIndexHandle {
         discard_path(&path)
     }
 
-    /// Remove any unleased checkpoint files (legacy or nonce-named) matching
+    /// Remove any unleased publication-nonce checkpoint files matching
     /// `seq` inside `directory` during startup recovery.
     pub(crate) fn discard_unleased_seq(directory: &Path, seq: SpaceSeq) -> Result<(), IndexError> {
         let _mutation = file_mutations();
@@ -595,7 +579,7 @@ impl BaseIndexHandle {
         Ok(())
     }
 
-    /// Clear any unpublished legacy or nonce-named checkpoint files for `seq`
+    /// Clear any unpublished publication-nonce checkpoint files for `seq`
     /// inside `directory`. Returns `false` if any live vnode still owns a file
     /// at that sequence.
     pub(crate) fn discard_unpublished_seq(
@@ -727,27 +711,17 @@ impl BaseIndexHandle {
     }
 }
 
-/// Parses either `fast_index_<seq>.mmap` or `fast_index_<seq>_<nonce>.mmap`.
+/// Parses `fast_index_<seq>_<nonce>.mmap` with a required 32-char lowercase-hex nonce.
 pub(crate) fn parse_checkpoint_seq(file_name: &str) -> Option<SpaceSeq> {
     let body = file_name
         .strip_prefix("fast_index_")?
         .strip_suffix(".mmap")?;
-    let seq_str = match body.split_once('_') {
-        Some((seq_part, nonce)) if is_lower_hex(nonce, 32) => seq_part,
-        Some(_) => return None,
-        None => body,
-    };
-    let raw = seq_str.parse::<u64>().ok()?;
+    let (seq_part, nonce) = body.split_once('_')?;
+    if !is_lower_hex(nonce, 32) {
+        return None;
+    }
+    let raw = seq_part.parse::<u64>().ok()?;
     SpaceSeq::new(raw).ok()
-}
-
-fn has_publication_nonce(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("fast_index_"))
-        .and_then(|name| name.strip_suffix(".mmap"))
-        .and_then(|body| body.split_once('_'))
-        .is_some_and(|(seq, nonce)| seq.parse::<u64>().is_ok() && is_lower_hex(nonce, 32))
 }
 
 fn is_lower_hex(value: &str, len: usize) -> bool {
@@ -960,6 +934,11 @@ impl PreparedCheckpoint {
     pub(crate) fn identity(&self) -> &IndexIdentity {
         &self.identity
     }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 pub(crate) fn publish(
@@ -974,6 +953,15 @@ pub(crate) fn publish(
         record,
     } = prepared;
     let path = absolute(path)?;
+    let expected_seq = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_checkpoint_seq);
+    if expected_seq != Some(identity.seq) {
+        return Err(IndexError::Untrusted(
+            "checkpoint filename must include publication nonce matching sequence",
+        ));
+    }
     let directory = path
         .parent()
         .ok_or(IndexError::Untrusted("missing checkpoint directory"))?;
@@ -1766,6 +1754,8 @@ impl MappedFastIndex {
         key: &[u8],
         bsi: bool,
     ) -> Result<Option<BitmapView<'_>>, IndexError> {
+        #[cfg(feature = "test-support")]
+        crate::measurement::bitmap_lookup();
         let catalog = self.catalog(bsi);
         let Some(token) = catalog.frozen(key) else {
             return Ok(None);
@@ -1787,6 +1777,22 @@ impl MappedFastIndex {
         visit: impl FnMut(&'a [u8]) -> bool,
     ) -> bool {
         self.catalog(false).with_prefix(prefix).all(visit)
+    }
+
+    pub(crate) fn visit_posting_views<'a>(
+        &'a self,
+        prefix: &'a [u8],
+        mut visit: impl FnMut(&'a [u8], BitmapView<'a>) -> bool,
+    ) -> Result<bool, IndexError> {
+        for (key, token) in self.catalog(false).with_prefix_frozen(prefix) {
+            let view = token
+                .and_then(raw::frozen)
+                .ok_or(IndexError::Untrusted("invalid Frozen bitmap"))?;
+            if !visit(key, view) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn exact_integer(&self, key: &[u8], index: u32) -> Option<i128> {

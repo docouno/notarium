@@ -12,28 +12,6 @@ pub use queue::OTHER_HUMAN_ON_BRANCH_SQL;
 #[cfg(feature = "test-support")]
 pub use read::SQLITE_READ_CHAT_WIN_SQL;
 
-#[cfg(feature = "test-support")]
-pub mod preparation_test {
-    use std::{cell::Cell, future::Future, sync::Arc};
-    use tokio::sync::Barrier;
-
-    tokio::task_local! {
-        static PAUSE: Cell<Option<Arc<Barrier>>>;
-    }
-
-    /// Pause after a receipt miss and optional blob staging, before writer admission.
-    pub async fn pause_once<T>(barrier: Arc<Barrier>, command: impl Future<Output = T>) -> T {
-        PAUSE.scope(Cell::new(Some(barrier)), command).await
-    }
-
-    pub(super) async fn pause() {
-        if let Ok(Some(barrier)) = PAUSE.try_with(Cell::take) {
-            barrier.wait().await;
-            barrier.wait().await;
-        }
-    }
-}
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -73,10 +51,9 @@ use sqlx::Row;
 use crate::{
     CanonicalStore,
     blobs::{
-        BlobOwnerKind, BlobReferenceClaim, PreparedBlobSource, PublicationDiscard,
-        RetirementReason, StagedBlobTicket, activate_and_bind_blob_ref_tx,
-        bind_existing_active_blob_ref_tx, release_owner_blob_refs_tx,
-        release_owners_blob_refs_batch_tx,
+        BlobOwnerKind, BlobReferenceClaim, PreparedBlobSource, RetirementReason, StagedBlobTicket,
+        activate_and_bind_blob_ref_tx, bind_existing_active_blob_ref_tx,
+        release_owner_blob_refs_tx, release_owners_blob_refs_batch_tx,
     },
     changes::{EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft},
     codec::{
@@ -91,7 +68,7 @@ use crate::{
         },
         notes::{read_space_and_receipt_staged, try_replay_completed_receipt_staged},
     },
-    runtime::{insert_revision_row, load_folder_head_row, load_space_record},
+    runtime::{insert_revision_row, load_space_record},
     sql_exec::BackendConn,
     writer::{BatchEventDraft, ItemCommitArtifacts, ItemExecCtx, PreparedWriteIntent},
 };
@@ -106,12 +83,14 @@ struct StoredChatThreadV1 {
     space: SpaceId,
     kind: ChatThreadKind,
     owner: PrincipalId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     project_folder: Option<FolderId>,
     head: ThreadEntrySeq,
     revision: RevisionId,
     updated_seq: SpaceSeq,
     taint_mask: u32,
     title: String,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     active_run: Option<AgentRunId>,
 }
 
@@ -135,6 +114,7 @@ impl From<StoredChatThreadV1> for ChatThread {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedChatThreadV1 {
     value: StoredChatThreadV1,
     receipt: MutationReceiptToken,
@@ -151,6 +131,7 @@ impl StoredCommittedChatThreadV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum StoredChatEntryKindV1 {
     Human,
     Model,
@@ -186,6 +167,7 @@ impl From<StoredChatEntryKindV1> for ChatEntryKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum StoredChatBodyV1 {
     Inline(String),
     Blob(ContentDigest),
@@ -213,22 +195,25 @@ impl From<StoredChatBodyV1> for ChatBody {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredChatEntryV1 {
     thread: ChatThreadId,
     seq: ThreadEntrySeq,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     parent: Option<ThreadEntrySeq>,
     is_chain_node: bool,
     depth: u32,
     ancestors: Vec<ThreadEntrySeq>,
     author: PrincipalId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     run: Option<AgentRunId>,
     kind: StoredChatEntryKindV1,
     body: StoredChatBodyV1,
     tainted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     compacts_through: Option<ThreadEntrySeq>,
     referenced_notes: Vec<NoteRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     thread_revision: Option<RevisionId>,
 }
 
@@ -275,6 +260,7 @@ impl From<StoredChatEntryV1> for ChatEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedChatEntryV1 {
     value: StoredChatEntryV1,
     receipt: MutationReceiptToken,
@@ -311,6 +297,7 @@ struct PendingChatInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum StoredConsumedPendingV1 {
     AlreadyConsumed,
     BranchChanged {
@@ -324,6 +311,7 @@ enum StoredConsumedPendingV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedConsumedPendingV1 {
     value: StoredConsumedPendingV1,
     receipt: MutationReceiptToken,
@@ -373,15 +361,18 @@ impl StoredCommittedConsumedPendingV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredRedactedChatV1 {
     thread: ChatThreadId,
     entry: ThreadEntrySeq,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     parent: Option<ThreadEntrySeq>,
     invalidated_contexts: Vec<ThreadEntrySeq>,
     thread_revision: RevisionId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedRedactedChatV1 {
     value: StoredRedactedChatV1,
     receipt: MutationReceiptToken,
@@ -581,7 +572,10 @@ impl ChatPort for CanonicalStore {
     }
 }
 
-fn authorize_chat_write_on_space(auth: &EngineAuthContext, space: &Space) -> Result<(), PortError> {
+pub(crate) fn authorize_chat_write_on_space(
+    auth: &EngineAuthContext,
+    space: &Space,
+) -> Result<(), PortError> {
     if auth.is_proposal_read()
         || (auth.in_app_provider().is_some()
             && !matches!(
@@ -1278,7 +1272,8 @@ async fn compute_skip_pointers_for_parent_tx(
             parent_run_id: None,
         });
     }
-    let parent_row: Option<(i64, i64, Option<i64>, Option<String>)> = match tx {
+    type ParentSkipRow = (i64, i64, Option<i64>, Option<String>);
+    let parent_row: Option<ParentSkipRow> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
             "SELECT branch_depth, ext_space_tainted, egress_anchor_seq, agent_run_id
              FROM chat_entries
@@ -1367,6 +1362,40 @@ pub fn valid_chat_title(title: &str) -> bool {
     !title.trim().is_empty() && !title.contains('\0')
 }
 
+fn authorize_create_chat_static(
+    auth: &EngineAuthContext,
+    space: &Space,
+    input: &CreateChat,
+) -> Result<u32, PortError> {
+    let keeper = matches!(auth.kind(), PrincipalKind::Keeper(_)) || auth.keeper_log().is_some();
+    if (keeper || input.kind == ChatThreadKind::KeeperLog)
+        && (input.kind != ChatThreadKind::KeeperLog
+            || auth.keeper_log() != Some(&input.thread)
+            || auth
+                .spaces()
+                .get(&space.id)
+                .and_then(|grant| grant.project_root.as_ref())
+                != input.project_folder.as_ref())
+    {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    auth.can_view_chat_thread(
+        space,
+        &input.thread,
+        input.kind,
+        &input.owner,
+        input.project_folder.as_ref(),
+        false,
+    )?;
+    let caller_taint_bits = auth.taint().bits();
+    if caller_taint_bits != 0
+        && (input.kind == ChatThreadKind::SpaceGroup || space.kind == SpaceKind::Shared)
+    {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    Ok(caller_taint_bits)
+}
+
 async fn create_chat_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -1388,8 +1417,10 @@ async fn create_chat_impl(
         })
         .await?;
     space_rec.scope.check(ctx.scope())?;
+    authorize_chat_write_on_space(ctx.auth(), &space_rec.space)?;
     forbid_agent_run_chat_mutation(ctx.auth())?;
     forbid_project_agent_run(ctx.auth(), &space_rec.space)?;
+    authorize_create_chat_static(ctx.auth(), &space_rec.space, &request.input)?;
 
     let mut fp = blake3::Hasher::new();
     fp.update(request.input.thread.as_str().as_bytes());
@@ -1410,7 +1441,7 @@ async fn create_chat_impl(
         "create_chat",
         fp.finalize().as_bytes(),
     )
-    .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
+    .for_create_chat(ctx.auth(), &request.input.thread, &boundary);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1431,36 +1462,8 @@ async fn create_chat_impl(
                 authorize_chat_write_on_space(&auth, &live_space.space)?;
                 forbid_agent_run_chat_mutation(&auth)?;
                 forbid_project_agent_run(&auth, &live_space.space)?;
-
-                let keeper =
-                    matches!(auth.kind(), PrincipalKind::Keeper(_)) || auth.keeper_log().is_some();
-                if (keeper || input.kind == ChatThreadKind::KeeperLog)
-                    && (input.kind != ChatThreadKind::KeeperLog
-                        || auth.keeper_log() != Some(&input.thread)
-                        || auth
-                            .spaces()
-                            .get(&scope.space_id)
-                            .and_then(|grant| grant.project_root.as_ref())
-                            != input.project_folder.as_ref())
-                {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
-                auth.can_view_chat_thread(
-                    &live_space.space,
-                    &input.thread,
-                    input.kind,
-                    &input.owner,
-                    input.project_folder.as_ref(),
-                    false,
-                )?;
-                let caller_taint_bits = auth.taint().bits();
-                let tainted = caller_taint_bits != 0;
-                if tainted
-                    && (input.kind == ChatThreadKind::SpaceGroup
-                        || live_space.space.kind == SpaceKind::Shared)
-                {
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
+                let caller_taint_bits =
+                    authorize_create_chat_static(&auth, &live_space.space, &input)?;
                 if let Some(existing) =
                     load_thread_head_opt_tx(tx, &scope.space_id, &input.thread).await?
                 {
@@ -1475,8 +1478,14 @@ async fn create_chat_impl(
                 }
 
                 if let Some(pf) = &input.project_folder {
-                    let frow = load_folder_head_row(tx, &scope.space_id, pf).await?;
-                    if frow.lifecycle != Lifecycle::Active || frow.is_root || !frow.is_project {
+                    let mut cache = FolderAncestryCache::default();
+                    cache
+                        .preload_batch_tx(tx, &scope.space_id, std::slice::from_ref(pf))
+                        .await?;
+                    let ancestry = cache
+                        .load_ancestry_tx(tx, &scope.space_id, pf, true)
+                        .await?;
+                    if ancestry.project.as_ref() != Some(pf) {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                 }
@@ -1623,12 +1632,14 @@ async fn create_chat_impl(
                         rev_id,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -1864,12 +1875,14 @@ async fn fork_chat_impl(
                         rev_id: new_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -1978,6 +1991,9 @@ async fn append_chat_impl(
             fp.update(proposal.envelope.as_bytes());
         }
     }
+    if request.input.kind == ChatEntryKind::Redacted {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp = derive_command_identity_spec(
         &ctx,
@@ -2073,7 +2089,12 @@ async fn append_chat_impl(
             .await?;
         let ticket = deadline
             .prepare(&ctx.budget, || {
-                store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, &prepared)
+                store.stage_blob_for_batch(
+                    &space_rec.scope,
+                    space_rec.active_epoch,
+                    &prepared,
+                    ctx.canonical_effect(),
+                )
             })
             .await?;
         Some(ticket)
@@ -2081,9 +2102,38 @@ async fn append_chat_impl(
         None
     };
     #[cfg(feature = "test-support")]
-    preparation_test::pause().await;
+    crate::test_pause::pause().await;
 
-    let discard = large_text.as_ref().and_then(StagedBlobTicket::discard);
+    let verified_model_blob = if proposal.is_some()
+        && matches!(ctx.auth().kind(), PrincipalKind::AgentRun(_))
+        && space_rec.space.kind == SpaceKind::Personal
+        && let ChatEntryKind::Tool { ref call_id } = request.input.kind
+    {
+        match deadline
+            .prepare(&ctx.budget, || {
+                content::verify_cas_proposal_model_before_tx(
+                    store,
+                    &space_rec.scope,
+                    ctx.auth(),
+                    &request.preconditions,
+                    Some(&ctx.budget),
+                    &request.input.thread,
+                    request.input.parent,
+                    call_id.as_str(),
+                    &boundary,
+                )
+            })
+            .await
+        {
+            Ok(verified) => verified,
+            Err(err) => {
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+            }
+        }
+    } else {
+        None
+    };
+
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
     let auth = ctx.auth().clone();
@@ -2113,6 +2163,7 @@ async fn append_chat_impl(
                         input,
                         format,
                         proposal,
+                        verified_model_blob,
                         staged: large_text,
                         receipt_kind: UserInputReceipt::Standalone,
                         boundary: tx_boundary,
@@ -2126,7 +2177,6 @@ async fn append_chat_impl(
     let result: Result<(StoredCommittedChatEntryV1, bool), PortError> = deadline
         .submit_with_replay(store, &ctx.budget, intent)
         .await;
-    settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
     let (stored, replayed) = match result {
         Ok(ok) => ok,
         Err(err) => {
@@ -2145,6 +2195,7 @@ struct AppendChatWrite {
     input: AppendChat,
     format: content::BodyFormat,
     proposal: Option<content::PreparedProposal>,
+    verified_model_blob: Option<(ThreadEntrySeq, ContentDigest)>,
     staged: Option<StagedBlobTicket>,
     receipt_kind: UserInputReceipt,
     boundary: crate::runtime::taint::BoundaryTaint,
@@ -2499,107 +2550,33 @@ async fn validate_compaction_cut_tx_with_limits(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn compute_entry_egress_tx(
     tx: &mut BackendConn<'_>,
-    auth: &EngineAuthContext,
     space_id: &SpaceId,
-    chat_space_seq: SpaceSeq,
     thread_id: &ChatThreadId,
     entry_seq: ThreadEntrySeq,
     inherited_anchor: Option<ThreadEntrySeq>,
     delta: Option<&notarium_core::ports::BranchEgressScope>,
-    boundary: &crate::runtime::taint::BoundaryTaint,
-) -> Result<
-    (
-        Option<String>,
-        Option<ThreadEntrySeq>,
-        notarium_core::auth::PendingTaint,
-    ),
-    PortError,
-> {
+) -> Result<(Option<String>, Option<ThreadEntrySeq>), PortError> {
     let Some(delta) = delta.filter(|d| !d.is_empty()) else {
-        return Ok((
-            None,
-            inherited_anchor,
-            notarium_core::auth::PendingTaint::CLEAN,
-        ));
+        return Ok((None, inherited_anchor));
     };
-    let mut merged = if let Some(anchor_seq) = inherited_anchor {
-        let anchor_raw: Option<String> = match tx {
-            BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                "SELECT branch_egress_json FROM chat_entries
-                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(anchor_seq.get() as i64)
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_egress_anchor", err.to_string()))?
-            .flatten(),
-            BackendConn::Postgres(conn) => sqlx::query_scalar(
-                "SELECT branch_egress_json FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(anchor_seq.get() as i64)
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?
-            .flatten(),
-        };
-        content::decode_egress_scope(anchor_raw.as_deref())?
-    } else {
-        notarium_core::ports::BranchEgressScope::default()
+    let mut merged = match inherited_anchor {
+        Some(anchor_seq) => {
+            (*content::load_egress_anchor_by_seq_tx(tx, space_id, thread_id, anchor_seq).await?)
+                .clone()
+        }
+        None => notarium_core::ports::BranchEgressScope::default(),
     };
 
-    if inherited_anchor.is_some() && merged.contains_all(delta) {
-        let (covered_notes, covered_folders) = merged.witnesses_covered_by_buckets(delta);
-        let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
-        if !covered_notes.is_empty() || !covered_folders.is_empty() {
-            let (watermarks, taint) = crate::catalog::egress::verify_witnesses_for_collapse_tx(
-                tx,
-                auth,
-                space_id,
-                chat_space_seq,
-                &covered_notes,
-                &covered_folders,
-                boundary,
-            )
-            .await?;
-            merged.check_bucket_incarnations(&watermarks)?;
-            collapse_taint.merge(taint);
-        }
-        return Ok((None, inherited_anchor, collapse_taint));
+    if inherited_anchor.is_some() && merged.covers(delta) {
+        return Ok((None, inherited_anchor));
     }
 
     merged.merge_from(delta);
     content::check_egress_spaces(space_id, &merged)?;
-    let preserve_exact_skills = matches!(auth.kind(), PrincipalKind::Keeper(_));
-    let (collapse_notes, collapse_folders) =
-        merged.plan_bucket_collapse_with_options(preserve_exact_skills);
-    let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
-    if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
-        let (watermarks, taint) = crate::catalog::egress::verify_witnesses_for_collapse_tx(
-            tx,
-            auth,
-            space_id,
-            chat_space_seq,
-            &collapse_notes,
-            &collapse_folders,
-            boundary,
-        )
-        .await?;
-        merged.collapse_oversized_buckets_with_watermarks_and_options(
-            &watermarks,
-            preserve_exact_skills,
-        )?;
-        collapse_taint.merge(taint);
-    }
     let encoded = content::encode_egress_scope(&merged)?;
-    Ok((Some(encoded), Some(entry_seq), collapse_taint))
+    Ok((Some(encoded), Some(entry_seq)))
 }
 
 async fn append_chat_tx(
@@ -2614,6 +2591,7 @@ async fn append_chat_tx(
         input,
         format,
         proposal,
+        verified_model_blob,
         staged,
         receipt_kind,
         boundary,
@@ -2708,6 +2686,10 @@ async fn append_chat_tx(
         }
     }
     let proposal_model_seq = if proposal.is_some() {
+        let ChatEntryKind::Tool { ref call_id } = input.kind else {
+            thread_taint.discard();
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        };
         match content::find_proposal_model_entry_tx(
             tx,
             &scope.space_id,
@@ -2715,6 +2697,8 @@ async fn append_chat_tx(
             skip.parent_opt,
             auth.principal(),
             run_opt.as_ref(),
+            call_id.as_str(),
+            verified_model_blob,
         )
         .await
         {
@@ -2852,6 +2836,7 @@ async fn append_chat_tx(
                 &loaded.space,
                 &nhead.parent_folder_id,
                 nhead.doc_class,
+                nhead.memory_slot.as_ref(),
                 Some(nhead.note_id.clone()),
                 false,
             )
@@ -2874,7 +2859,6 @@ async fn append_chat_tx(
 
     let entry_seq = th.next_entry_seq;
     let next_entry_seq = entry_seq.checked_next()?;
-    let (preview_seq, _) = item_ctx.preview_seq_range(1)?;
     let inherited_anchor = if th.kind == ChatThreadKind::KeeperLog
         && skip.parent_run_id.as_deref() != run_opt.as_ref().map(AgentRunId::as_str)
     {
@@ -2882,26 +2866,20 @@ async fn append_chat_tx(
     } else {
         skip.parent_egress_anchor
     };
-    let (branch_egress_json, egress_anchor_seq, collapse_taint) = compute_entry_egress_tx(
+    let (branch_egress_json, egress_anchor_seq) = compute_entry_egress_tx(
         tx,
-        &auth,
         &scope.space_id,
-        preview_seq,
         &input.thread,
         entry_seq,
         inherited_anchor,
         input.egress_delta.as_ref(),
-        &boundary,
     )
     .await?;
-    let collapse_bits = collapse_taint.bits();
-    boundary.stage(collapse_taint);
 
     // Single authoritative snapshot of ambient caller taint after all read-`.await`
     // steps and strictly before allocating sequence numbers or mutating rows/blobs.
     let caller_taint_bits = auth.taint().bits();
-    let mut new_taint_bits: u32 =
-        th.taint_mask() | caller_taint_bits | pending_ref_bits | collapse_bits;
+    let mut new_taint_bits: u32 = th.taint_mask() | caller_taint_bits | pending_ref_bits;
     if input.tainted || (skip.parent_tainted && new_taint_bits == 0) {
         new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
     }
@@ -2913,7 +2891,6 @@ async fn append_chat_tx(
     }
 
     let seq = item_ctx.alloc_next_seq()?;
-    debug_assert_eq!(seq, preview_seq);
     let entry_rev = new_revision_id()?;
     let new_thread_rev = new_revision_id()?;
     let now_ts = now_utc_timestamp()?;
@@ -3100,12 +3077,14 @@ async fn append_chat_tx(
             rev_id: new_thread_rev,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         }],
         change_payload: Some(cp),
         receipt_detail_blob: Some(full_bytes.clone()),
         receipt_sanitized_blob: sanitized_bytes,
         receipt_owner_note_ids: owner_notes,
         response_bytes: full_bytes,
+        receipt_only: false,
     })
 }
 
@@ -3323,38 +3302,6 @@ async fn queue_admission_count_tx(
     Ok(pending)
 }
 
-async fn settle_queue_upload<T>(
-    deadline: CommandDeadline,
-    budget: &notarium_core::ports::CallBudget,
-    discard: Option<Arc<PublicationDiscard>>,
-    result: &Result<T, PortError>,
-) -> Result<(), PortError> {
-    if let Some(discard) = discard {
-        // A pending writer may still commit after an ambiguous response. Its ticket
-        // retains cleanup ownership until the writer resolves its transaction.
-        let definitive = match result {
-            Ok(_) | Err(PortError::Domain(_)) => true,
-            Err(
-                PortError::Cancelled(f)
-                | PortError::DeadlineExceeded(f)
-                | PortError::Unavailable(f)
-                | PortError::Internal(f),
-            ) => f.effect() == notarium_core::error::CommitEffect::NotCommitted,
-        };
-        if definitive {
-            let cleanup = deadline.wait(budget, || discard.finish()).await;
-            // The accepted receipt is already durable. A failed cleanup of an unused
-            // private upload stays recorded for recovery.
-            if result.is_err()
-                && let Ok(cleanup) = cleanup
-            {
-                cleanup?;
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn enqueue_chat_tx(
     tx: &mut BackendConn<'_>,
     item_ctx: &mut ItemExecCtx,
@@ -3499,8 +3446,11 @@ async fn enqueue_chat_tx(
         }
     }
 
+    let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
     let resp_bytes = CanonicalStore::encode_command_outcome(&StoredUserChatSubmissionV1::Queued(
         StoredQueuedChatMetadataV1 {
+            receipt,
+            thread: input.thread.clone(),
             id: input.id,
             sender: input.sender,
             queued_base_leaf: input.queued_base_leaf,
@@ -3533,12 +3483,14 @@ async fn enqueue_chat_tx(
             rev_id: ev_rev,
             lifecycle: Lifecycle::Active,
             doc_class: None,
+            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
         }],
         change_payload: Some(cp),
         receipt_detail_blob: None,
         receipt_sanitized_blob: resp_bytes.clone(),
         receipt_owner_note_ids: Vec::new(),
         response_bytes: resp_bytes,
+        receipt_only: false,
     })
 }
 
@@ -3744,12 +3696,14 @@ async fn consume_chat_input_impl(
                             rev_id: ev_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     });
                 }
                 if status != "pending" {
@@ -3846,12 +3800,14 @@ async fn consume_chat_input_impl(
                             rev_id: ev_rev,
                             lifecycle: Lifecycle::Active,
                             doc_class: None,
+                            folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                         }],
                         change_payload: None,
                         receipt_detail_blob: None,
                         receipt_sanitized_blob: resp_bytes.clone(),
                         receipt_owner_note_ids: Vec::new(),
                         response_bytes: resp_bytes,
+                        receipt_only: false,
                     });
                 }
 
@@ -4125,12 +4081,14 @@ async fn consume_chat_input_impl(
                         rev_id: new_thread_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: Some(full_bytes.clone()),
                     receipt_sanitized_blob: sanitized_bytes,
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: full_bytes,
+                    receipt_only: false,
                 })
             })
         }),
@@ -4595,12 +4553,14 @@ async fn redact_chat_entry_impl(
                         rev_id: new_thread_rev,
                         lifecycle: Lifecycle::Active,
                         doc_class: None,
+                        folder_effects: notarium_core::ports::FolderChangeEffects::none(),
                     }],
                     change_payload: Some(cp),
                     receipt_detail_blob: None,
                     receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: Vec::new(),
                     response_bytes: resp_bytes,
+                    receipt_only: false,
                 })
             })
         }),

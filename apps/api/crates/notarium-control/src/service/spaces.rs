@@ -421,23 +421,26 @@ impl ControlService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved)=budget.run(async {
+        let (revision,saved,replayed)=budget.run(async {
             let (actor,_)=self.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
-            if let Some(replay)=command.replay::<CreatedSpace>(tx.inner_mut()).await? {return Ok(replay);}
+            if let Some((revision,saved))=command.replay::<CreatedSpace>(tx.inner_mut()).await? {return Ok((revision,saved,true));}
             expect_revision(&actor,command.identity.expected)?;
             let now=self.clock.now_ms()?;
-            // Legacy IDs retain their spelling on replay. A new Space uses
-            // its ID as a case-folded catalog slug, so require a minted v1 ID.
-            let space=SpaceId::parse_v1(request.input.id.as_str())?;
+            // A new Space uses its native v1 ID as a case-folded catalog slug.
+            let space=SpaceId::parse(request.input.id.as_str())?;
             let operation=stage_space(tx.inner_mut(),command.identity.clone(),request.input,now).await?;
             let revision=next(actor.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&actor.user_id)?;
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult{value:CreatedSpace{space,operation:operation.clone()},events:vec![]};
             command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
-            Ok((revision,saved))
+            Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         let current = self
             .finish_space_operation(&budget, &saved.value.operation)
             .await?;
@@ -456,6 +459,7 @@ impl ControlService {
                 history: current.history,
                 last_seq: current.last_seq,
             },
+            replayed,
         })
     }
     pub async fn resume_membership_change(
@@ -474,10 +478,17 @@ impl ControlService {
                 async {
                     let actor = user_read(rtx.inner_mut(), ctx.auth().principal().as_str()).await?;
                     self.live_human(rtx.inner_mut(), ctx.auth(), &actor).await?;
-                    command
+                    let (revision, saved) = command
                         .replay::<MembershipResult>(rtx.inner_mut())
                         .await?
-                        .ok_or(DomainError::ResourceNotFound.into())
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    if saved.value.space != scope.space_id
+                        || saved.value.member != request.member
+                        || saved.value.role != request.role
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    Ok((revision, saved))
                 },
                 CommitEffect::NotCommitted,
             )
@@ -486,18 +497,13 @@ impl ControlService {
             // Only the already committed receipt is resumed. No catalog read,
             // new membership admission or mutation is needed after self-removal.
             budget.run(rtx.finish(), CommitEffect::Unknown).await?;
-            if saved.value.space != scope.space_id
-                || saved.value.member != request.member
-                || saved.value.role != request.role
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
             for event in &saved.events {
                 let _ = self.flush_event(&budget, event).await?;
             }
             Ok(ControlCommit {
                 revision,
                 value: saved.value,
+                replayed: true,
             })
         }
         .await;
@@ -546,13 +552,21 @@ impl ControlService {
             return Err(invalid(ValidationReason::InvalidState));
         }
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,saved,enqueued,replayed)=budget.run(async {
             let accounts=rows!(tx.inner_mut(),UsersRow,fetch_all,
                 "SELECT * FROM users WHERE user_id IN ($1,$2) ORDER BY user_id",
                 "SELECT * FROM v1_control.users WHERE user_id IN ($1,$2) ORDER BY user_id FOR UPDATE";ctx.auth().principal().as_str(),request.member.as_str())?;
             let actor=accounts.iter().find(|user|user.user_id==ctx.auth().principal().as_str()).ok_or_else(denied)?;
             self.live_human(tx.inner_mut(),ctx.auth(),actor).await?;
-            if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {
+                if saved.value.space != *space
+                    || saved.value.member != request.member
+                    || saved.value.role != request.role
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                return Ok((revision,saved,Vec::new(),true));
+            }
             let target=accounts.iter().find(|user|user.user_id==request.member.as_str()).ok_or(DomainError::ResourceNotFound)?;
             if request.role.is_some() && target.disabled_at.is_some() {return Err(access_denied());}
             let current=admission(tx.inner_mut(),space,true).await?;
@@ -579,19 +593,25 @@ impl ControlService {
                 }
             } else {execute!(tx.inner_mut(),"DELETE FROM space_members WHERE space_id=$1 AND user_id=$2","DELETE FROM v1_control.space_members WHERE space_id=$1 AND user_id=$2";space.as_str(),request.member.as_str())?;}
             execute!(tx.inner_mut(),"UPDATE space_admission SET revision=$1,admission_epoch=$2 WHERE space_id=$3","UPDATE v1_control.space_admission SET revision=$1,admission_epoch=$2 WHERE space_id=$3";revision,epoch,space.as_str())?;
-            let event=super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Membership{space:space.clone(),principal:request.member.clone()},RevocationReason::PermissionChanged,epoch,now).await?;
+            let event_id = command.revocation_event_id(0);
+            let event=super::outbox::enqueue_at(tx.inner_mut(),event_id,RevocationSelector::Membership{space:space.clone(),principal:request.member.clone()},RevocationReason::PermissionChanged,epoch,now).await?;
             let revision=ControlRevision::new(revision as u64)?;
             let enqueued = vec![event.clone()];
             let saved=SavedResult{value:MembershipResult{space:space.clone(),member:request.member,role:request.role},events:vec![event]};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
         self.flush_pending_events(&budget, &saved.events, &enqueued)
             .await?;
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
 }

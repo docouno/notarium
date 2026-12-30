@@ -65,15 +65,7 @@ impl Worker<'_> {
                             notes.insert(note);
                         }
                     }
-                    EntityId::Folder(folder)
-                        if matches!(
-                            change.kind,
-                            ChangeKind::Move
-                                | ChangeKind::Rename
-                                | ChangeKind::Restore
-                                | ChangeKind::Trash
-                        ) =>
-                    {
+                    EntityId::Folder(folder) if change.folder_effects.physical_path_changed => {
                         folders.insert(folder);
                     }
                     _ => {}
@@ -155,12 +147,29 @@ impl Worker<'_> {
                         }
                     }
                 }
+                // An empty canonical folder whose name collided with a waiting
+                // local file (e.g. folder `manual.md` blocking file `manual.md`)
+                // yields zero child notes; release parked path waiters once on
+                // any physical folder change so blocked imports retry promptly.
+                self.release_all_path_waiters();
             }
             self.advance(page.safe_ack_end).await?;
             if page.complete {
                 return Ok(true);
             }
             after = page.next;
+        }
+    }
+
+    fn release_all_path_waiters(&mut self) {
+        self.resolved_folders.clear();
+        if self.waiting_for_path.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = self.waiting_for_path.keys().cloned().collect();
+        for key in keys {
+            let notes = self.release_waiters(&key);
+            self.deferred.extend(notes);
         }
     }
 
@@ -220,7 +229,15 @@ impl Worker<'_> {
                 .sync_ability(self.vault, &self.store, &self.config.context, ability)
                 .await?;
         }
+        let cursor_advanced = cutoff > self.binding.cursor;
         self.advance(cutoff).await?;
+        // A concurrent empty-folder rename/deletion between `reconcile_disk`
+        // and `seed()` advances `vault_head()` without changing any notes or
+        // abilities; wake parked path waiters so `reconcile_all` / the next
+        // dirty pass retries them even when `read_changes()` starts at `cutoff`.
+        if cursor_advanced {
+            self.release_all_path_waiters();
+        }
         self.read_changes().await
     }
 

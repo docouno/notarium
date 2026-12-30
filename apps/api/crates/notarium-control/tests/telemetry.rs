@@ -146,6 +146,26 @@ async fn exercise(pg: bool) {
     );
     let delegated = AccountContext::new(ctx.auth().for_pat(BTreeMap::new()).unwrap(), budget());
     assert!(service.telemetry_settings(delegated.clone()).await.is_err());
+    // Bump the admin's user revision independently of `agent_telemetry_config.version`
+    // so live `update_telemetry_settings` and replay exercise diverging counters.
+    let _ep = service
+        .start_or_resume_episode(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 90).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: EpisodeId::from_bytes([0x90; 16]),
+                        name: Some("bump-owner-rev".into()),
+                    },
+                    project_hint: None,
+                    active_role: None,
+                    expected_project_hint: ExpectedEpisodeProject::Any,
+                },
+            },
+        )
+        .await
+        .unwrap();
     let enable = AccountMutation {
         identity: identity(&service, &ctx, 1).await,
         input: TelemetrySettings {
@@ -153,15 +173,22 @@ async fn exercise(pg: bool) {
             ..settings
         },
     };
+    assert_ne!(
+        enable.identity.expected, enable.input.revision,
+        "owner.revision must diverge from agent_telemetry_config.version before update"
+    );
     let enabled = service
         .update_telemetry_settings(ctx.clone(), enable.clone())
         .await
         .unwrap();
     assert!(enabled.value.detailed_enabled);
-    service
+    assert_eq!(enabled.value.revision.get(), 1);
+    let replayed = service
         .update_telemetry_settings(ctx.clone(), enable)
         .await
         .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.value.revision, enabled.value.revision);
     service
         .begin_agent_call(ctx.clone(), start(2))
         .await
@@ -777,11 +804,14 @@ async fn cleanup_operational_tables(pg: bool) {
                 },
                 TargetRecord::RevocationEvents {
                     event_id: RequestId::from_bytes([63; 16]).to_string(),
-                    selector: serde_json::to_string(&RevocationSelector::ProviderCall(
-                        RequestId::from_bytes([63; 16]),
-                    ))
-                    .unwrap(),
-                    reason: serde_json::to_string(&RevocationReason::PermissionChanged).unwrap(),
+                    selector: format!(
+                        r#"{{"version":1,"selector":{}}}"#,
+                        serde_json::to_string(&RevocationSelector::ProviderCall(
+                            RequestId::from_bytes([63; 16]),
+                        ))
+                        .unwrap()
+                    ),
+                    reason: "permission_changed".into(),
                     authority_version: 1,
                     committed_at: now,
                     delivered_at: None,
@@ -789,11 +819,14 @@ async fn cleanup_operational_tables(pg: bool) {
                 },
                 TargetRecord::RevocationEvents {
                     event_id: RequestId::from_bytes([64; 16]).to_string(),
-                    selector: serde_json::to_string(&RevocationSelector::ProviderCall(
-                        RequestId::from_bytes([64; 16]),
-                    ))
-                    .unwrap(),
-                    reason: serde_json::to_string(&RevocationReason::PermissionChanged).unwrap(),
+                    selector: format!(
+                        r#"{{"version":1,"selector":{}}}"#,
+                        serde_json::to_string(&RevocationSelector::ProviderCall(
+                            RequestId::from_bytes([64; 16]),
+                        ))
+                        .unwrap()
+                    ),
+                    reason: "permission_changed".into(),
                     authority_version: 1,
                     committed_at: old,
                     delivered_at: Some(old),
@@ -905,11 +938,11 @@ async fn cleanup_operational_tables(pg: bool) {
                 },
                 TargetRecord::McpDedup {
                     owner: owner.to_string(),
-                    actor: "gc-actor".into(),
+                    actor: owner.to_string(),
                     request_key: CommandKey::from_bytes([72; 16]).to_string(),
                     request_hash: vec![72; 32],
                     operation: "search".into(),
-                    safe_result: "{}".into(),
+                    safe_result: r#"{"kind":"invocation","plan":true}"#.into(),
                     effect: "read".into(),
                     expires_at: old + 1000,
                     state: "committed".into(),
@@ -929,27 +962,33 @@ async fn cleanup_operational_tables(pg: bool) {
         .await
         .unwrap();
     let terminal_rows = |settled_at, finished_at| {
+        let call_res = ProviderResourceId::from_bytes([73; 16]).to_string();
+        let win_start = old - (old % 60_000);
+        let win_end = win_start + 60_000;
         [
             TargetRecord::ProviderCallLog {
                 call_id: RequestId::from_bytes([73; 16]).to_string(),
                 owner_id: owner.to_string(),
                 principal: owner.to_string(),
                 run_id: None,
-                scope_id: format!("space:{personal_id}"),
+                scope_id: "account".into(),
                 intent_key: CommandKey::from_bytes([73; 16]).to_string(),
                 request_hash: vec![73; 32],
-                resource_id: ProviderResourceId::from_bytes([73; 16]).to_string(),
+                resource_id: call_res.clone(),
                 credential_id: None,
-                policy_epochs: "{}".into(),
+                policy_epochs: "[2,1,1,null,[],null]".into(),
                 participating_spaces: "[]".into(),
                 model_id: None,
-                reserved_tokens: 10,
-                bucket_keys: "[]".into(),
+                reserved_tokens: 0,
+                bucket_keys: serde_json::json!([
+                    { "kind": "resource", "owner": call_res, "start": win_start, "end": win_end }
+                ])
+                .to_string(),
                 delivery_state: "settled".into(),
                 outcome: Some("completed".into()),
-                usage_source: "exact".into(),
-                input_tokens: Some(5),
-                output_tokens: Some(5),
+                usage_source: "unknown".into(),
+                input_tokens: None,
+                output_tokens: None,
                 diagnostic: None,
                 dispatch_owner: None,
                 created_at: old,
@@ -992,7 +1031,13 @@ async fn cleanup_operational_tables(pg: bool) {
                 claim_request_hash: vec![75; 32],
                 claimed_schedule_revision: 0,
                 approved_skills: "[]".into(),
-                keeper_log_id: None,
+                keeper_log_id: notarium_control::service::schedule_log_id(
+                    &ScheduleId::from_bytes([74; 16]),
+                    owner.as_str(),
+                    &personal_id,
+                    None,
+                )
+                .to_string(),
                 keeper_project_folder_id: None,
                 reserved_next_slot: Some(old - (old % 60_000) + 60_000),
                 status: "succeeded".into(),
@@ -1606,6 +1651,8 @@ async fn reject_broken_operations(
     let mut mismatch = receipt.clone();
     let TargetRecord::ControlCommands {
         command_key,
+        expected,
+        result_revision,
         safe_result: Some(raw),
         ..
     } = &mut mismatch
@@ -1618,7 +1665,26 @@ async fn reject_broken_operations(
             saved["value"]["space"] = serde_json::json!(SpaceId::from_bytes([99; 16]));
             *raw = saved.to_string();
         }
-        "change-space-lifecycle" => *command_key = CommandKey::from_bytes([99; 16]).to_string(),
+        "change-space-lifecycle" => {
+            // Changing command_key without updating the bound revocation event ID
+            // is caught immediately at row validation during append.
+            let mut bad_key = receipt.clone();
+            if let TargetRecord::ControlCommands { command_key, .. } = &mut bad_key {
+                *command_key = CommandKey::from_bytes([99; 16]).to_string();
+            }
+            let mut bad_import = fixture
+                .store
+                .begin_target_import(restore_ctx())
+                .await
+                .unwrap();
+            assert_invalid_state(bad_import.append(&[bad_key]).await.unwrap_err());
+            // Shifting both expected and result_revision keeps the row
+            // self-consistent so cross-page finish() binding catches the
+            // mismatch against control_operations.
+            let _ = command_key;
+            *expected += 1;
+            *result_revision = result_revision.map(|r| r + 1);
+        }
         "create-account" => return,
         _ => unreachable!(),
     }

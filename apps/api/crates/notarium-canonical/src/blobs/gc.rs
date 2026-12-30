@@ -126,7 +126,7 @@ impl CanonicalStore {
                     |(result, _handoff)| Ok(result),
                     move |tx| {
                         Box::pin(async move {
-                            lock_and_check_space_tx(tx, &owner, epoch).await?;
+                            lock_and_check_space_tx(&worker.inner, tx, &owner, epoch).await?;
                             let now = job_clock_ms(tx).await?;
                             let result = plan_candidate_tx(
                                 tx,
@@ -164,6 +164,13 @@ impl CanonicalStore {
                 Ok(Decision::Quarantine) => page.quarantined += 1,
                 Ok(Decision::Retire(_)) => page.retirements += 1,
                 Err(error) => {
+                    if matches!(
+                        &error,
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidAuthority
+                    ) {
+                        return Err(error);
+                    }
                     page.failure.get_or_insert(error);
                 }
             }

@@ -11,7 +11,7 @@ use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use notarium_canonical::vault::{VaultBinding, VaultObservation};
 use notarium_core::{
-    ids::{CommandKey, ContentDigest, NoteId, RevisionId},
+    ids::{CommandKey, ContentDigest, FolderId, NoteId, RevisionId},
     model::HistoryScope,
 };
 use serde::{Deserialize, Serialize};
@@ -25,13 +25,14 @@ use crate::{
     sync::PendingMint,
 };
 
-pub(crate) const MAX_ENTRY_BYTES: u64 = 96 * 1024;
+pub(crate) const MAX_ENTRY_BYTES: u64 = 128 * 1024;
 // Saving a stage adds one stamp to the original serialized intent.
 const STAGED_STAMP_HEADROOM: u64 = 512;
 
 /// A paired rename awaiting admission. The current binding, source absence
 /// and target file identity must all be checked again before moving the note.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PendingMove {
     pub note: NoteId,
     pub source: PathBuf,
@@ -62,11 +63,14 @@ pub(crate) enum PublishPurpose {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DesiredFile {
     pub note: NoteId,
     pub revision: RevisionId,
+    pub ancestors: Vec<FolderId>,
     pub carrier_digest: ContentDigest,
     pub disk_digest: ContentDigest,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub conversion_path: Option<PathBuf>,
 }
 
@@ -74,21 +78,25 @@ impl DesiredFile {
     pub fn same_revision_bytes(&self, other: &Self) -> bool {
         self.note == other.note
             && self.revision == other.revision
+            && self.ancestors == other.ancestors
             && self.carrier_digest == other.carrier_digest
             && self.disk_digest == other.disk_digest
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ConversionName {
     pub published: PathBuf,
     pub canonical: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum CaptureOwner {
     Note(NoteId),
     Conversion {
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         old: Option<NoteId>,
         successor: NoteId,
     },
@@ -132,6 +140,7 @@ impl CaptureOwner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ArchivedCapture {
     pub operation: ContentDigest,
     pub target: PathBuf,
@@ -145,16 +154,21 @@ pub(crate) struct ArchivedCapture {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PublishAction {
     pub desired: DesiredFile,
     pub purpose: PublishPurpose,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub expected: Option<FileStamp>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub staged: Option<FileStamp>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub retire: Option<(PathBuf, FileStamp)>,
     pub abandoned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum Action {
     Publish(Box<PublishAction>),
     Withdraw {
@@ -164,6 +178,7 @@ pub(crate) enum Action {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Intent {
     pub scope: HistoryScope,
     pub generation: ContentDigest,
@@ -306,11 +321,22 @@ fn clear_unfinished_note_records(dir: &Dir) -> io::Result<()> {
 }
 
 impl Journal {
+    pub(crate) fn prepare_generation_dir(
+        private: &Dir,
+        space_id: &notarium_core::ids::SpaceId,
+        generation: &ContentDigest,
+    ) -> io::Result<crate::filesystem::PreparedGenerationDir> {
+        crate::filesystem::PreparedGenerationDir::prepare(
+            private,
+            format!("vault-notes-{space_id}"),
+            generation.to_hex(),
+        )
+    }
+
     pub fn open(private: &Dir, binding: &VaultBinding) -> io::Result<Self> {
         let space =
             open_private_state_dir(private, &format!("vault-notes-{}", binding.scope.space_id))?;
         let dir = open_private_state_dir(&space, &binding.generation.to_hex())?;
-        clear_unfinished_writes(private)?;
         clear_unfinished_note_records(&dir)?;
         let mut journal = Self {
             dir,
@@ -398,19 +424,31 @@ impl Journal {
                     "vault conflict copy name mismatch",
                 ));
             }
+            validate_desired_ancestors(&path, &desired)?;
             journal.copies.insert(key, (path, desired));
         }
         Ok(journal)
     }
 
-    /// Rebinding invalidates mutation authority, not the evidence that a
-    /// previous conversion displaced a plaintext file. Keep its ownership
-    /// for receipt replay even when its file identity is already fenced.
-    /// An ordinary publication can have installed a second copy before
-    /// conversion took over. Its note must be checked against the purge fence.
-    pub fn prior_displacements(&self, private: &Dir) -> io::Result<PriorDisplacements> {
-        let space_name = format!("vault-notes-{}", self.binding.scope.space_id);
-        let space = open_existing_private_state_dir(private, std::ffi::OsStr::new(&space_name))?;
+    /// Validate, clean unfinished note records, and collect prior-generation
+    /// displacements in a single pass BEFORE replacing the active SQL vault
+    /// binding so a corrupt prior intent or directory error never orphans the
+    /// previous binding.
+    pub fn load_and_clean_prior_displacements(
+        private: &Dir,
+        scope: &HistoryScope,
+        current_generation: Option<ContentDigest>,
+        replaced_binding: Option<&VaultBinding>,
+    ) -> io::Result<PriorDisplacements> {
+        let space_name = format!("vault-notes-{}", scope.space_id);
+        let space =
+            match open_existing_private_state_dir(private, std::ffi::OsStr::new(&space_name)) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(PriorDisplacements::default());
+                }
+                Err(error) => return Err(error),
+            };
         let mut prior = PriorDisplacements::default();
         for entry in space.entries()? {
             let name = entry?.file_name();
@@ -418,12 +456,15 @@ impl Journal {
             else {
                 continue;
             };
-            if generation == self.binding.generation {
+            if current_generation == Some(generation) {
                 continue;
             }
             let dir = open_existing_private_state_dir(&space, &name)?;
             clear_unfinished_note_records(&dir)?;
-            for (_, capture) in read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)? {
+            for (record_name, capture) in
+                read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)?
+            {
+                validate_prior_capture(&record_name, &capture)?;
                 prior.record_owner(&capture.owner);
                 let owner = match capture.owner {
                     CaptureOwner::Conversion { .. } => None,
@@ -435,7 +476,11 @@ impl Journal {
                     .or_default()
                     .push(owner);
             }
-            for (_, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
+            let replaced_scope = replaced_binding
+                .filter(|binding| binding.generation == generation)
+                .map(|binding| &binding.scope);
+            for (record_name, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
+                validate_prior_intent(scope, generation, &record_name, &intent, replaced_scope)?;
                 match &intent.action {
                     Action::Withdraw { owner, .. } => prior.record_owner(owner),
                     Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
@@ -468,6 +513,7 @@ impl Journal {
             action,
             disposing: false,
         };
+        crate::publication::slot(&intent)?;
         if serde_json::to_vec(&intent)?.len() as u64 + STAGED_STAMP_HEADROOM > MAX_ENTRY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidFilename,
@@ -732,6 +778,7 @@ impl Journal {
     }
 
     pub fn record_conflict_copy(&mut self, path: &Path, desired: &DesiredFile) -> io::Result<()> {
+        validate_desired_ancestors(path, desired)?;
         let key = watcher_key(path);
         self.write(
             &entry_name(key.to_string_lossy().as_ref(), "copy"),
@@ -1137,7 +1184,9 @@ impl Journal {
     pub fn revalidate_disposals(&mut self, vault: &crate::filesystem::VaultDir) -> io::Result<()> {
         let mut pending = Vec::new();
         for intent in self.intents.values().filter(|intent| intent.disposing) {
-            pending.push((intent.id, crate::publication::slot(intent)?));
+            if let Ok(slot) = crate::publication::slot(intent) {
+                pending.push((intent.id, slot));
+            }
         }
         pending.extend(
             self.captures
@@ -1198,12 +1247,78 @@ impl Journal {
                 "stale vault publication",
             ));
         }
+        if let Action::Publish(action) = &intent.action {
+            validate_desired_ancestors(&intent.target, &action.desired)?;
+        }
         Ok(())
     }
 
     fn write<T: Serialize>(&self, name: &str, record: &T) -> io::Result<()> {
         write_record(&self.dir, name, record, MAX_ENTRY_BYTES)
     }
+}
+
+fn validate_prior_capture(name: &str, capture: &ArchivedCapture) -> io::Result<()> {
+    if name != format!("{}.capture", capture.operation.to_hex()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault capture name mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_prior_intent(
+    scope: &HistoryScope,
+    generation: ContentDigest,
+    name: &str,
+    intent: &Intent,
+    replaced_scope: Option<&HistoryScope>,
+) -> io::Result<()> {
+    let scope_ok = match replaced_scope {
+        Some(expected) => intent.scope == *expected,
+        None => intent.scope.space_id == scope.space_id,
+    };
+    if !scope_ok || intent.generation != generation {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stale vault publication",
+        ));
+    }
+    if name != format!("{}.intent", intent.id.to_hex()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault intent name mismatch",
+        ));
+    }
+    if let Action::Publish(action) = &intent.action {
+        validate_desired_ancestors(&intent.target, &action.desired)?;
+    }
+    Ok(())
+}
+
+fn validate_desired_ancestors(target: &Path, desired: &DesiredFile) -> io::Result<()> {
+    let depth = target.parent().map_or(0, |p| p.components().count());
+    if depth > notarium_core::model::MAX_FOLDER_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault ancestor depth exceeds limit",
+        ));
+    }
+    if desired.ancestors.len() != depth {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault ancestor depth mismatch",
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(desired.ancestors.len());
+    if !desired.ancestors.iter().all(|folder| seen.insert(folder)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault duplicate ancestor folder",
+        ));
+    }
+    Ok(())
 }
 
 fn minimal_watcher_prefixes(paths: &std::collections::HashSet<PathBuf>) -> Vec<PathBuf> {
@@ -1325,9 +1440,11 @@ fn entry_name(key: &str, extension: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DiskConflict {
     pub path: String,
     pub reason: ConflictReason,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub preserved_path: Option<PathBuf>,
 }
 
@@ -1393,6 +1510,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn planning_rejects_an_oversized_slot_without_saving_an_intent() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let mut journal = Journal::open(&private, &binding()).unwrap();
+        let target = crate::filesystem::tests::oversized_slot_target();
+        let note = NoteId::from_bytes([6; 16]);
+        let expected = FileStamp {
+            identity: FileIdentity { volume: 1, file: 2 },
+            size: 10,
+            mtime_ns: 1,
+            digest: ContentDigest::from_bytes([5; 32]),
+        };
+        let publish = Action::Publish(Box::new(PublishAction {
+            desired: DesiredFile {
+                note: note.clone(),
+                revision: RevisionId::from_bytes([7; 16]),
+                ancestors: vec![],
+                carrier_digest: expected.digest,
+                disk_digest: expected.digest,
+                conversion_path: None,
+            },
+            purpose: PublishPurpose::Note,
+            expected: None,
+            staged: None,
+            retire: None,
+            abandoned: false,
+        }));
+        let withdraw = Action::Withdraw {
+            expected,
+            owner: CaptureOwner::Note(note),
+        };
+        for action in [publish, withdraw] {
+            let err = journal.plan_intent(target.clone(), action).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidFilename);
+        }
+        assert!(journal.intents().next().is_none());
+        assert!(journal.dir.entries().unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_full_seed_prunes_only_detached_names_and_move_candidates() {
         use crate::paths::vault_path;
         use notarium_canonical::vault::VaultFileStamp;
@@ -1429,6 +1587,7 @@ mod tests {
             note: note.clone(),
             revision: RevisionId::from_bytes([1; 16]),
             path: vault_path(Path::new(rel)).unwrap(),
+            ancestors: vec![],
             file: VaultFileStamp {
                 identity,
                 size: 10,
@@ -1496,12 +1655,15 @@ mod tests {
             .unwrap();
         let rebound = VaultBinding {
             generation: random_digest().unwrap(),
-            ..binding
+            ..binding.clone()
         };
-        Journal::open(&private, &rebound)
-            .unwrap()
-            .prior_displacements(&private)
-            .unwrap();
+        Journal::load_and_clean_prior_displacements(
+            &private,
+            &rebound.scope,
+            Some(rebound.generation),
+            Some(&binding),
+        )
+        .unwrap();
         assert!(!reopened.dir.exists(temporary));
         assert!(!reopened.dir.exists(orphan));
         assert_eq!(reopened.dir.read(paired).unwrap(), b"required");
@@ -1656,6 +1818,7 @@ mod tests {
         let desired = |tag: u8| DesiredFile {
             note: NoteId::from_bytes([1; 16]),
             revision: RevisionId::from_bytes([tag; 16]),
+            ancestors: vec![FolderId::from_bytes([tag; 16])],
             carrier_digest: ContentDigest::from_bytes([tag; 32]),
             disk_digest: ContentDigest::from_bytes([tag + 1; 32]),
             conversion_path: None,
@@ -1693,6 +1856,39 @@ mod tests {
             .clear_conflict_copy(Path::new("Notes/Doc.conflict-01.md"))
             .unwrap();
         assert!(copy_files().is_empty());
+
+        // Malformed `.copy` records (ancestor depth mismatch or duplicate) must fail on write & reopen.
+        let mut bad_depth = desired(4);
+        bad_depth.ancestors.clear();
+        assert_eq!(
+            reopened
+                .record_conflict_copy(Path::new("Notes/Bad.conflict-01.md"), &bad_depth)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let bad_name = entry_name(
+            watcher_key(Path::new("Notes/Bad.conflict-01.md"))
+                .to_string_lossy()
+                .as_ref(),
+            "copy",
+        );
+        reopened
+            .dir
+            .write(
+                &bad_name,
+                serde_json::to_vec(&(PathBuf::from("Notes/Bad.conflict-01.md"), bad_depth))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            Journal::open(&private, &binding)
+                .err()
+                .expect("malformed .copy must fail Journal::open")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        reopened.dir.remove_file(&bad_name).unwrap();
     }
 
     #[cfg(unix)]
@@ -1763,6 +1959,7 @@ mod tests {
                     desired: DesiredFile {
                         note: NoteId::from_bytes([23; 16]),
                         revision: RevisionId::from_bytes([23; 16]),
+                        ancestors: vec![FolderId::from_bytes([23; 16])],
                         carrier_digest: ContentDigest::from_bytes([23; 32]),
                         disk_digest: ContentDigest::from_bytes([24; 32]),
                         conversion_path: None,
@@ -1779,7 +1976,7 @@ mod tests {
             .plan_intent(
                 PathBuf::from("notes/oldname.md"),
                 Action::Withdraw {
-                    expected: stamp,
+                    expected: stamp.clone(),
                     owner: CaptureOwner::Note(NoteId::from_bytes([24; 16])),
                 },
             )
@@ -1855,6 +2052,133 @@ mod tests {
                 .conflicts_for_key(Path::new("notes/other.md"))
                 .next()
                 .is_none()
+        );
+        let base_desired = DesiredFile {
+            note: NoteId::from_bytes([25; 16]),
+            revision: RevisionId::from_bytes([25; 16]),
+            ancestors: vec![FolderId::from_bytes([25; 16])],
+            carrier_digest: ContentDigest::from_bytes([25; 32]),
+            disk_digest: ContentDigest::from_bytes([26; 32]),
+            conversion_path: None,
+        };
+        let mut moved_ancestors = base_desired.clone();
+        moved_ancestors.ancestors = vec![FolderId::from_bytes([26; 16])];
+        assert!(base_desired.same_revision_bytes(&base_desired));
+        assert!(
+            !base_desired.same_revision_bytes(&moved_ancestors),
+            "same_revision_bytes must reject intents whose ancestor chains diverge"
+        );
+
+        // Strict intent deserialization and ancestor validation on reopen.
+        let mut two_level_desired = base_desired.clone();
+        two_level_desired.ancestors = vec![
+            FolderId::from_bytes([27; 16]),
+            FolderId::from_bytes([28; 16]),
+        ];
+        let strict_intent = journal
+            .plan_intent(
+                PathBuf::from("alpha/beta/strict.md"),
+                Action::Publish(Box::new(PublishAction {
+                    purpose: PublishPurpose::Note,
+                    desired: two_level_desired,
+                    expected: Some(stamp.clone()),
+                    staged: None,
+                    retire: None,
+                    abandoned: false,
+                })),
+            )
+            .unwrap();
+        // Valid 2-level intent with two distinct ancestors must reopen cleanly.
+        assert!(Journal::open(&private, &binding).is_ok());
+
+        let intent_path = format!("{}.intent", strict_intent.id.to_hex());
+        let valid_json: serde_json::Value =
+            serde_json::from_str(&journal.dir.read_to_string(&intent_path).unwrap()).unwrap();
+        serde_json::from_value::<Intent>(valid_json.clone())
+            .expect("valid persisted intent must round-trip");
+
+        // Unknown field on Intent and nested FileStamp/FileIdentity must be rejected.
+        let mut with_extra = valid_json.clone();
+        with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<Intent>(with_extra).is_err());
+
+        let mut with_nested_extra = valid_json.clone();
+        with_nested_extra["action"]["Publish"]["expected"]["identity"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<Intent>(with_nested_extra).is_err(),
+            "nested FileIdentity inside FileStamp must reject unknown fields"
+        );
+
+        // Missing nullable `conversion_path` in `DesiredFile` must be rejected.
+        let mut missing_conv = valid_json.clone();
+        missing_conv["action"]["Publish"]["desired"]
+            .as_object_mut()
+            .unwrap()
+            .remove("conversion_path");
+        assert!(serde_json::from_value::<Intent>(missing_conv).is_err());
+
+        // Depth mismatch (1 ancestor for a 2-level path) must fail with depth error.
+        let dup_folder = FolderId::from_bytes([27; 16]);
+        let mut shallow = valid_json.clone();
+        shallow["action"]["Publish"]["desired"]["ancestors"] = serde_json::json!([dup_folder]);
+        journal
+            .dir
+            .write(&intent_path, serde_json::to_vec(&shallow).unwrap())
+            .unwrap();
+        let shallow_err = Journal::open(&private, &binding)
+            .err()
+            .expect("depth mismatch must fail Journal::open");
+        assert!(
+            shallow_err.to_string().contains("depth mismatch"),
+            "unexpected depth mismatch error: {shallow_err}"
+        );
+
+        // Duplicate FolderId cycle at valid depth 2 must fail specifically on duplicate check.
+        let mut cyclic = valid_json.clone();
+        cyclic["action"]["Publish"]["desired"]["ancestors"] =
+            serde_json::json!([dup_folder, dup_folder]);
+        journal
+            .dir
+            .write(&intent_path, serde_json::to_vec(&cyclic).unwrap())
+            .unwrap();
+        let cyclic_err = Journal::open(&private, &binding).err().expect(
+            "Journal::open must reject persisted intents with duplicate ancestor FolderIds",
+        );
+        assert!(
+            cyclic_err.to_string().contains("duplicate ancestor"),
+            "unexpected cyclic ancestor error: {cyclic_err}"
+        );
+
+        // Over-deep path (> MAX_FOLDER_DEPTH) with matching unique ancestors must also fail.
+        let over_depth = notarium_core::model::MAX_FOLDER_DEPTH + 1;
+        let deep_target = format!("{}deep.md", "d/".repeat(over_depth));
+        let unique_ancestors: Vec<FolderId> = (0..over_depth)
+            .map(|i| {
+                let mut bytes = [0u8; 16];
+                bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+                bytes[15] = 0x99;
+                FolderId::from_bytes(bytes)
+            })
+            .collect();
+        let mut too_deep = valid_json;
+        too_deep["target"] = serde_json::json!(deep_target);
+        too_deep["action"]["Publish"]["desired"]["ancestors"] = serde_json::json!(unique_ancestors);
+        journal
+            .dir
+            .write(&intent_path, serde_json::to_vec(&too_deep).unwrap())
+            .unwrap();
+        let deep_err = Journal::open(&private, &binding)
+            .err()
+            .expect("Journal::open must reject persisted intents exceeding MAX_FOLDER_DEPTH");
+        assert!(
+            deep_err.to_string().contains("depth exceeds limit"),
+            "unexpected max depth error: {deep_err}"
         );
     }
 }

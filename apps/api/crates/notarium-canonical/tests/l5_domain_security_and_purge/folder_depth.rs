@@ -7,6 +7,95 @@ fn folder(index: u32) -> FolderId {
     FolderId::from_bytes(u128::from(index + 10_000).to_be_bytes())
 }
 
+#[tokio::test]
+async fn skewed_parent_buckets_keep_recursive_folder_probes_indexed_on_pg16() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(77), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, root) = seed_default_space(
+        &store,
+        sample_space_id(77),
+        sample_incarnation(77),
+        sample_principal_id(77),
+    )
+    .await;
+    let mut conn = fixtures.open_raw_pg().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {schema}; SET plan_cache_mode = force_generic_plan;
+         SET seq_page_cost = 0.2; SET random_page_cost = 0.2"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // Exactly two non-null parent keys. A leaf must not scan the Space
+    // because the generic plan estimates half its rows under every parent.
+    for (parent, prefix, count) in [(root.as_str(), "flat", 8192), ("flat1", "leaf", 512)] {
+        sqlx::query(
+            "INSERT INTO folder_heads
+             (space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
+              display_name, is_project, lifecycle_state, rev_seq, head_rev_id,
+              created_seq, updated_seq, updated_at_sec, updated_at_nsec)
+             SELECT $1, id, $2, 0, id, id, id, 0, 'active', 1, 'rev', 1, 1, 0, 0
+             FROM (SELECT $3::text || i AS id FROM generate_series(1, $4::int) i) AS children",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(parent)
+        .bind(prefix)
+        .bind(count)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    sqlx::query("ANALYZE folder_heads")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    const LOCKS: &str = include_str!("../../src/domain/folder_locks.postgres.sql");
+    const OWN: &str = include_str!("../../src/domain/own_folder_cut_changed.postgres.sql");
+    const CLASSES: &str = include_str!("../../src/domain/folder_classes.postgres.sql");
+    for (parent, rows) in [(root.as_str(), 8705), ("flat1", 513)] {
+        for sql in [LOCKS, OWN, CLASSES, PG_QUERY] {
+            let explain =
+                format!("EXPLAIN (ANALYZE, FORMAT TEXT, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}");
+            let query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(explain))
+                .bind(scope.space_id.as_str());
+            let query = match sql {
+                LOCKS => query.bind(parent).bind(1_i32),
+                OWN => query
+                    .bind(1_i64)
+                    .bind(parent)
+                    .bind(false)
+                    .bind(".abilities"),
+                CLASSES => query.bind(parent).bind(false),
+                _ => query.bind(parent).bind(257_i64),
+            };
+            let plan = query.fetch_all(&mut conn).await.unwrap().join("\n");
+            let mut lines = plan.lines();
+            let union = lines.find(|line| line.contains("Recursive Union")).unwrap();
+            assert!(union.contains(&format!("actual rows={rows} ")), "{plan}");
+            let indent = |line: &str| line.len() - line.trim_start().len();
+            let recursive = lines
+                .take_while(|line| indent(line) > indent(union))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(recursive.contains("WorkTable Scan"), "{plan}");
+            assert!(
+                recursive
+                    .lines()
+                    .any(|line| line.contains("Index Cond:") && line.contains("parent_folder_id")),
+                "{plan}"
+            );
+            assert!(!recursive.contains("Seq Scan on folder_heads"), "{plan}");
+        }
+    }
+    drop(conn);
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
 async fn wide_tree(store: &CanonicalStore) -> (HistoryScope, FolderId) {
     let owner = sample_principal_id(76);
     let (scope, root) = seed_default_space(
@@ -154,6 +243,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             &scope,
             sqlite_cut,
             std::slice::from_ref(&sqlite_wide_parent),
+            None,
         )
         .await
         .expect(
@@ -555,6 +645,28 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             if phase == "post-ANALYZE" {
                 conn.execute_batch("ANALYZE").unwrap();
             }
+            let guards = include_str!("../../src/domain/folder_classes.sqlite.sql");
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {guards}"))
+                .unwrap()
+                .query_map(
+                    rusqlite::params![scope.space_id.as_str(), source.as_str(), false],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains(
+                    "idx_note_heads_non_user_docs (space_id=? AND parent_folder_id=? AND doc_class=?)"
+                ) && plan.contains(
+                    "idx_note_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
+                ) && plan.contains(
+                    "idx_folder_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
+                ),
+                "{phase} folder class probes:\n{plan}"
+            );
             let mut comp_plan = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {COMPACTION_CANDIDATES_SQL}"))
                 .unwrap();
@@ -587,8 +699,8 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             let rb_coll_details = rb_coll_plan
                 .query_map(
                     rusqlite::params![
-                        scope.space_id.as_str(),
                         format!(r#"[["{}","ab-note-0001"]]"#, source.as_str()),
+                        scope.space_id.as_str(),
                     ],
                     |r| r.get::<_, String>(3),
                 )
@@ -1124,6 +1236,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             &scope,
             pg_cut,
             std::slice::from_ref(&pg_wide_parent),
+            None,
         )
         .await
         .expect("PostgreSQL 16 paged read_projection_folder_children_at_cut (HEADS_PG) must succeed for > 200 children");
@@ -1154,6 +1267,39 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
         "{details}"
     );
     assert!(!details.contains("Seq Scan on folder_heads"), "{details}");
+
+    // Both checks must stay scoped to the current parent, even with no
+    // statistics. A scan of all siblings at every level is quadratic.
+    for (locks, query) in [
+        (
+            true,
+            include_str!("../../src/domain/folder_locks.postgres.sql"),
+        ),
+        (
+            false,
+            include_str!("../../src/domain/folder_classes.postgres.sql"),
+        ),
+    ] {
+        let explain = format!("EXPLAIN (COSTS OFF) {query}");
+        let query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(explain))
+            .bind(scope.space_id.as_str())
+            .bind(source.as_str());
+        let query = if locks {
+            query.bind(1_i32)
+        } else {
+            query.bind(false)
+        };
+        let plan = query.fetch_all(&mut conn).await.unwrap().join("\n");
+        let seeks = |column: &str| {
+            plan.lines()
+                .any(|line| line.contains("Index Cond:") && line.contains(column))
+        };
+        assert!(seeks("parent_folder_id = parent.folder_id"), "{plan}");
+        if !locks {
+            assert!(seeks("parent_folder_id = s.folder_id"), "{plan}");
+            assert!(!plan.contains("Seq Scan on note_heads"), "{plan}");
+        }
+    }
 
     // Seed rank revisions (with 3-part keys) and view_rank_overlays on PG16,
     // ANALYZE, and verify PG16 EXPLAIN plans for `ranks_at_batch` and all 4 purge DELETEs.

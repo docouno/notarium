@@ -5,6 +5,8 @@ mod auth_port;
 mod authority;
 mod canonical_effects;
 mod commands;
+#[cfg(test)]
+pub(crate) use commands::command_revocation_event_id;
 pub(crate) use commands::validate_command_operation_ref;
 mod context_state;
 mod control_port;
@@ -17,13 +19,15 @@ pub mod oauth;
 pub mod oidc;
 mod one_time;
 mod outbox;
+pub(crate) use outbox::validate_revocation_event_row;
 mod passwords;
 mod pats;
 pub mod provider;
 mod provisioning;
 pub use provisioning::BackupOperationLinks;
 mod schedules;
-pub(crate) use schedules::{schedule_log_id, validate_stored_calendar};
+pub use schedules::schedule_log_id;
+pub(crate) use schedules::validate_stored_calendar;
 #[cfg(test)]
 mod plan_tests;
 mod sessions;

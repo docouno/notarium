@@ -287,8 +287,8 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
                     _ => ("failed", Some(2100 + i64::from(s))),
                 };
                 sqlx::query(
-                    "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,status,started_at,finished_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at)
-                     VALUES (?1,?2,?3,1,?4,1,NULL,?5,10,?6,0,1,0,'scope',5000)",
+                    "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,status,started_at,finished_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at)
+                     VALUES (?1,?2,?3,1,?4,1,NULL,'thr_plan',?5,10,?6,0,1,0,'scope',5000)",
                 )
                 .bind(&run_id)
                 .bind(&sched_id)
@@ -897,13 +897,13 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .join("\n");
         assert!(
             joined_narrow.contains("USING INDEX attachment_personal")
-                && (joined_narrow.contains("USING INDEX attachment_space")
-                    || joined_narrow.contains("USING INDEX attachment_target"))
+                && joined_narrow.contains("USING INDEX attachment_space")
                 && joined_narrow.contains("USING INDEX attachment_project")
+                && !joined_narrow.contains("USING INDEX attachment_target")
                 && !joined_narrow.contains("SCAN provider_attachments")
                 && !joined_narrow.contains("SCAN pa")
                 && !joined_narrow.contains("TEMP B-TREE"),
-            "{phase} narrow_auth_attachments must seek exact indexes on all 3 UNION ALL arms with zero scans/temp B-trees, got:\n{joined_narrow}"
+            "{phase} narrow_auth_attachments must seek exact unique partial indexes on all 3 UNION ALL arms with zero scans/temp B-trees, got:\n{joined_narrow}"
         );
 
         // 21. list_agent_calls (tuple seek on `agent_call_owner`, zero TEMP B-TREE / SCAN)
@@ -1255,8 +1255,8 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
                 };
                 let expires_at = 5000 + i64::from(u) * 1000 + i64::from(s) * 10 + i64::from(r);
                 sqlx::query(
-                    "INSERT INTO v1_control.agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,status,started_at,finished_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at)
-                     VALUES ($1,$2,$3,1,$4,1,NULL,$5,10,$6,0,1,0,'scope',$7)",
+                    "INSERT INTO v1_control.agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,status,started_at,finished_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at)
+                     VALUES ($1,$2,$3,1,$4,1,NULL,'thr_plan',$5,10,$6,0,1,0,'scope',$7)",
                 )
                 .bind(&run_id)
                 .bind(&sched_id)

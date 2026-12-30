@@ -1427,7 +1427,7 @@ async fn disconnected_pg_hold_cannot_confirm_or_release_its_successor() {
             .fetch_one(&mut sql)
             .await
             .unwrap();
-        assert!(ArtifactId::parse_v1(&generation).is_ok());
+        assert!(ArtifactId::parse(&generation).is_ok());
         // Only terminate the dedicated backend tagged with this test's freshly minted generation.
         let terminated: Vec<bool> = sqlx::query_scalar(
             "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
@@ -4199,6 +4199,7 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
             ContentDigest::from_bytes([61; 32]),
             ContentDigest::from_bytes([62; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4628,6 +4629,7 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
             binding.root_identity,
             ContentDigest::from_bytes([63; 32]),
             Some(binding.generation),
+            None,
         )
         .await
         .unwrap();
@@ -4714,19 +4716,19 @@ async fn postgres_restore_cursors_rotates_space_schema_clears_incarnation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_backup_witness_and_hold_order_legacy_and_v1_spaces_in_c_collation() {
+async fn postgres_backup_witness_and_hold_order_spaces_in_c_collation() {
     let case = BackendCase::open_pg_s3().await;
     let owner = sample_principal_id(0x88);
-    let legacy_space = notarium_core::ids::SpaceId::parse("ZZ1234567890").unwrap();
-    let v1_space = sample_space_id(0x01);
+    let lower_space = sample_space_id(0x00);
+    let higher_space = sample_space_id(0x01);
     assert!(
-        legacy_space.as_str() < v1_space.as_str(),
-        "Rust / C collation orders uppercase legacy IDs before lowercase sp_ IDs"
+        lower_space.as_str() < higher_space.as_str(),
+        "Rust / C collation orders lower v1 SpaceIds before higher ones"
     );
 
     for (space_id, inc_seed, slug, root_seed) in [
-        (v1_space.clone(), 0x11, "v1-space", 0x12),
-        (legacy_space.clone(), 0x21, "legacy-space", 0x22),
+        (higher_space.clone(), 0x11, "higher-space", 0x12),
+        (lower_space.clone(), 0x21, "lower-space", 0x22),
     ] {
         case.store
             .create_space(CreateSpaceSpec {
@@ -4767,7 +4769,7 @@ async fn postgres_backup_witness_and_hold_order_legacy_and_v1_spaces_in_c_collat
         .collect();
     assert_eq!(
         ordered_ids,
-        vec![legacy_space.as_str(), v1_space.as_str()],
+        vec![lower_space.as_str(), higher_space.as_str()],
         "PG pin witness must sort SpaceIds in COLLATE \"C\" byte order"
     );
 

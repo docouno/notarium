@@ -436,51 +436,55 @@ fn nota_fences(
         .collect()
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct JournaledViewSchema {
-    revision: Option<RevisionId>,
+use notarium_core::ports::mcp_journal::ViewSchemaPlan as JournaledViewSchema;
+
+enum SchemaJournalError {
+    Engine(PortError),
+    Apply(PortError),
+}
+
+impl SchemaJournalError {
+    fn into_port(self) -> PortError {
+        match self {
+            Self::Engine(error) | Self::Apply(error) => error,
+        }
+    }
 }
 
 /// Plan a view edit while journaling only the Space schema revision ID in
 /// content-free `control.mcp_dedup` so retries survive schema drift, project
 /// trash, and large view payloads without storing user-authored content in
 /// control storage.
-pub(super) async fn plan_view_edit_with_schema_journal(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    journal_label: &str,
-    input: &EditInput,
-    original: &str,
-    class: DocClass,
-    route: &NoteRoute,
-) -> Result<(CarrierPatchPlan, Option<RevisionId>), PortError> {
-    with_journaled_view_schema(call, scope, journal_label, None, None, |fields| {
-        input.plan(original, class, route, fields)
-    })
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn plan_view_edit_with_fresh_schema(
+async fn plan_view_edit_for_direct_edit(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    journal_label: &str,
     input: &EditInput,
     original: &str,
     class: DocClass,
     route: &NoteRoute,
-    fresh_schema: (Option<RevisionId>, CarrierPatchPlan),
+    trashed_replay: bool,
+    fresh_schema: Option<(Option<RevisionId>, CarrierPatchPlan)>,
 ) -> Result<(CarrierPatchPlan, Option<RevisionId>), PortError> {
-    with_journaled_view_schema(
+    match with_journaled_view_schema(
         call,
         scope,
-        journal_label,
+        "edit-note-view-schema",
         None,
-        Some(fresh_schema),
+        fresh_schema,
         |fields| input.plan(original, class, route, fields),
     )
     .await
+    {
+        Ok(planned) => Ok(planned),
+        Err(SchemaJournalError::Engine(error)) => Err(error),
+        Err(SchemaJournalError::Apply(error)) => {
+            if call.is_in_app() && trashed_replay {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Revalidate a confirmed view edit against the live Space schema on initial
@@ -506,7 +510,8 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
             Ok(())
         },
     )
-    .await?;
+    .await
+    .map_err(SchemaJournalError::into_port)?;
     Ok(schema_revision)
 }
 
@@ -517,7 +522,7 @@ async fn with_journaled_view_schema<T>(
     replay_operational_label: Option<&'static str>,
     fresh_precomputed: Option<(Option<RevisionId>, T)>,
     apply: impl Fn(&BTreeMap<String, FieldSchema>) -> Result<T, PortError>,
-) -> Result<(T, Option<RevisionId>), PortError> {
+) -> Result<(T, Option<RevisionId>), SchemaJournalError> {
     let apply = &apply;
     let apply_saved = |saved: JournaledViewSchema| async move {
         let fields = match saved.revision.clone() {
@@ -525,20 +530,29 @@ async fn with_journaled_view_schema<T>(
                 let loaded = call
                     .registry
                     .engine
-                    .space_schema_snapshot(call.refresh_space(scope)?, Some(rev))
+                    .space_schema_snapshot(
+                        call.refresh_space(scope)
+                            .map_err(SchemaJournalError::Engine)?,
+                        Some(rev),
+                    )
                     .await;
                 let snapshot = match (loaded, replay_operational_label) {
                     (Ok(snapshot), _) => snapshot,
                     (Err(error), Some(label)) => {
-                        return Err(super::batch_operational_error(label, error, true));
+                        return Err(SchemaJournalError::Engine(
+                            super::finish_commit_receipt_error(label, true, error),
+                        ));
                     }
-                    (Err(error), None) => return Err(error),
+                    (Err(error), None) => return Err(SchemaJournalError::Engine(error)),
                 };
                 snapshot.fields
             }
             None => BTreeMap::new(),
         };
-        Ok((apply(&fields)?, saved.revision))
+        Ok((
+            apply(&fields).map_err(SchemaJournalError::Apply)?,
+            saved.revision,
+        ))
     };
     if let Some(saved) = call
         .lookup_journal_with_key::<JournaledViewSchema>(
@@ -546,9 +560,10 @@ async fn with_journaled_view_schema<T>(
             &call.request_key,
             call.request_hash,
         )
-        .await?
+        .await
+        .map_err(SchemaJournalError::Engine)?
     {
-        call.mark_replayed();
+        call.mark_plan_cached();
         return apply_saved(saved).await;
     }
     let (fresh_revision, outcome) = if let Some((rev, precomputed)) = fresh_precomputed {
@@ -558,23 +573,33 @@ async fn with_journaled_view_schema<T>(
             let snapshot = call
                 .registry
                 .engine
-                .space_schema_snapshot(call.refresh_space(scope)?, None)
-                .await?;
-            let outcome = apply(&snapshot.fields)?;
-            Ok::<_, PortError>((snapshot.revision, outcome))
+                .space_schema_snapshot(
+                    call.refresh_space(scope)
+                        .map_err(SchemaJournalError::Engine)?,
+                    None,
+                )
+                .await
+                .map_err(SchemaJournalError::Engine)?;
+            let outcome = apply(&snapshot.fields).map_err(SchemaJournalError::Apply)?;
+            Ok::<_, SchemaJournalError>((snapshot.revision, outcome))
         }
         .await;
         match fresh_attempt {
             Ok(pair) => pair,
             Err(error)
                 if matches!(
-                    error,
-                    PortError::Domain(
+                    &error,
+                    SchemaJournalError::Engine(PortError::Domain(
                         DomainError::ResourceNotFound
                             | DomainError::RevisionConflict { .. }
                             | DomainError::PathConflict { .. }
                             | DomainError::ValidationFailed { .. }
-                    )
+                    )) | SchemaJournalError::Apply(PortError::Domain(
+                        DomainError::ResourceNotFound
+                            | DomainError::RevisionConflict { .. }
+                            | DomainError::PathConflict { .. }
+                            | DomainError::ValidationFailed { .. }
+                    ))
                 ) =>
             {
                 if let Some(saved) = call
@@ -583,9 +608,10 @@ async fn with_journaled_view_schema<T>(
                         &call.request_key,
                         call.request_hash,
                     )
-                    .await?
+                    .await
+                    .map_err(SchemaJournalError::Engine)?
                 {
-                    call.mark_replayed();
+                    call.mark_plan_cached();
                     return apply_saved(saved).await;
                 }
                 return Err(error);
@@ -602,14 +628,60 @@ async fn with_journaled_view_schema<T>(
                 revision: fresh_revision.clone(),
             },
         )
-        .await?;
+        .await
+        .map_err(SchemaJournalError::Engine)?;
     if replayed {
-        call.mark_replayed();
+        call.mark_plan_cached();
     }
     if recorded.revision != fresh_revision {
         return apply_saved(recorded).await;
     }
     Ok((outcome, fresh_revision))
+}
+
+pub(super) enum EditReplaySchema {
+    Ready(Option<Option<RevisionId>>),
+    MissingJournal,
+}
+
+pub(super) async fn lookup_edit_schema_revision(
+    call: &ToolCallContext<'_>,
+    schema_label: Option<&str>,
+) -> Result<EditReplaySchema, PortError> {
+    let Some(label) = schema_label else {
+        return Ok(EditReplaySchema::Ready(None));
+    };
+    let Some(saved) = call.lookup_journal::<JournaledViewSchema>(label).await? else {
+        return Ok(EditReplaySchema::MissingJournal);
+    };
+    Ok(EditReplaySchema::Ready(Some(saved.revision)))
+}
+
+pub(super) async fn replay_edit(
+    call: &ToolCallContext<'_>,
+    writer: SpaceContext,
+    route: &NoteRoute,
+    identity: notarium_core::receipt::CommandIdentity,
+    plan_digest: notarium_core::ids::ContentDigest,
+    schema_revision: Option<Option<RevisionId>>,
+) -> Result<Option<notarium_core::ports::Committed<notarium_core::ports::NoteRevision>>, PortError>
+{
+    let mut pre = preconditions(route);
+    pre.schema_revision = schema_revision;
+    call.registry
+        .engine
+        .replay_note_write(
+            writer,
+            Mutation {
+                identity,
+                preconditions: pre,
+                input: notarium_core::ports::NoteWriteProof::Edit {
+                    note: route.note.clone(),
+                    plan_digest,
+                },
+            },
+        )
+        .await
 }
 
 pub(super) async fn edit_note(
@@ -618,20 +690,54 @@ pub(super) async fn edit_note(
 ) -> Result<Value, PortError> {
     let input: EditInput = decode(arguments)?;
     input.validate()?;
-    let (route, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
+    let super::RoutedEdit {
+        route,
+        digest,
+        trashed_replay,
+        fresh_data: fresh_edit,
+    } = route_for_edit(call, &input).await?;
+    let replay_schema = if fresh_edit.is_none() {
+        Some(
+            lookup_edit_schema_revision(
+                call,
+                input.edits_view().then_some("edit-note-view-schema"),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(EditReplaySchema::Ready(schema_revision)) = replay_schema {
+        let scope = call.confined_space(route.scope.clone()).await?;
+        let writer = call.corpus_writer(scope).await?;
+        let post_scope = call.post_write_scope(&writer)?;
+        if let Some(committed) = replay_edit(
+            call,
+            writer,
+            &route,
+            call.command_identity(&route.scope, "edit_note", 0),
+            digest,
+            schema_revision,
+        )
+        .await?
+        {
+            call.mark_write_outcome(committed.replayed);
+            return receipt_result(call, post_scope, &route, committed, "edited").await;
+        }
+    }
     let (scope, plan, expected_schema_revision) = if !trashed_replay && let Some(fresh) = fresh_edit
     {
         let scope = call.refresh_space(&fresh.scope)?;
         if input.edits_view() {
-            let (plan, schema_rev) = plan_view_edit_with_fresh_schema(
+            let (plan, schema_rev) = plan_view_edit_for_direct_edit(
                 call,
                 &scope,
-                "edit-note-view-schema",
                 &input,
                 &fresh.source,
                 fresh.observed.document.class(),
                 &route,
-                (fresh.schema_revision, fresh.plan),
+                false,
+                Some((fresh.schema_revision, fresh.plan)),
             )
             .await?;
             (scope, plan, Some(schema_rev))
@@ -640,22 +746,29 @@ pub(super) async fn edit_note(
         }
     } else {
         let (scope, observed) = route_snapshot(call, &route).await?;
+        let scope = if call.is_in_app() {
+            call.confine_post_write_scope(scope).await?
+        } else {
+            scope
+        };
+        let metadata = observed.document.metadata();
         let source = if trashed_replay {
-            let metadata = observed.document.metadata();
             corpus::admit_note_metadata_write(call, &scope, &metadata).await?;
+            call.record_note_metadata(&metadata)?;
             observed.document.explicit_read(scope.auth())?.to_owned()
         } else {
             corpus::note_document(call, &scope, &observed.document).await?
         };
         let (plan, expected_schema_revision) = if input.edits_view() {
-            let (plan, schema_rev) = plan_view_edit_with_schema_journal(
+            let (plan, schema_rev) = plan_view_edit_for_direct_edit(
                 call,
                 &scope,
-                "edit-note-view-schema",
                 &input,
                 &source,
                 observed.document.class(),
                 &route,
+                trashed_replay,
+                None,
             )
             .await?;
             (plan, Some(schema_rev))
@@ -667,13 +780,18 @@ pub(super) async fn edit_note(
         };
         (scope, plan, expected_schema_revision)
     };
+    if notarium_syntax::patch::plan_digest(&plan) != digest {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     let mut pre = preconditions(&route);
     pre.schema_revision = expected_schema_revision;
+    let writer = call.corpus_writer(scope).await?;
+    let post_scope = call.post_write_scope(&writer)?;
     let committed = call
         .registry
         .engine
         .edit_note(
-            call.corpus_writer(scope.clone()).await?,
+            writer,
             Mutation {
                 identity: call.command_identity(&route.scope, "edit_note", 0),
                 preconditions: pre,
@@ -684,8 +802,8 @@ pub(super) async fn edit_note(
             },
         )
         .await?;
-    call.mark_committed();
-    receipt_result(call, scope, &route.note, committed, "edited").await
+    call.mark_write_outcome(committed.replayed);
+    receipt_result(call, post_scope, &route, committed, "edited").await
 }
 
 #[cfg(test)]
@@ -706,6 +824,8 @@ mod tests {
             },
             note: NoteId::from_bytes([3; 16]),
             revision: RevisionId::from_bytes([4; 16]),
+            class: DocClass::UserDoc,
+            project: None,
         }
     }
 

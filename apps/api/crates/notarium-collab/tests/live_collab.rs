@@ -239,6 +239,12 @@ async fn live_collab_end_to_end_contract(store: &CanonicalStore, pg: bool) {
         postgres_takeover_in_same_hub(store, &owner).await;
     }
     policy_edges(store).await;
+    Box::pin(live_edits_and_restore(store)).await;
+}
+
+async fn live_edits_and_restore(store: &CanonicalStore) {
+    let scope = test_scope();
+    let owner = owner_context(&scope);
     let editor = context(
         &scope,
         PrincipalId::from_bytes([27; 16]),

@@ -62,9 +62,11 @@ fn note_with_id(
                 class: DocClass::UserDoc,
                 project: project.clone(),
                 ancestor_folders: project.into_iter().collect(),
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
     reference
@@ -243,16 +245,13 @@ async fn exercise(pg: bool) {
     };
     fixture.catalog.project_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
-        ProjectInfo {
-            project_slug: "project".into(),
-            folder: project.clone(),
-            name: "Project".into(),
-        },
+        project_info(project.clone(), "Project", "project"),
     );
     fixture.catalog.folder_entries.lock().unwrap().insert(
         (project.space_id.clone(), project.folder_id.clone()),
         CatalogFolder {
             reference: project.clone(),
+            project: Some(project.folder_id.clone()),
             space: shared.space.clone(),
             lifecycle: Lifecycle::Active,
             ancestor_folders: vec![],
@@ -1014,19 +1013,11 @@ fn exercise_project_pinned_bootstrap<'a>(
         };
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj_pin_a.space_id.clone(), proj_pin_a.folder_id.clone()),
-            ProjectInfo {
-                folder: proj_pin_a.clone(),
-                name: "Proj Pin A".into(),
-                project_slug: "proj-pin-a".into(),
-            },
+            project_info(proj_pin_a.clone(), "Proj Pin A", "proj-pin-a"),
         );
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj_pin_b.space_id.clone(), proj_pin_b.folder_id.clone()),
-            ProjectInfo {
-                folder: proj_pin_b.clone(),
-                name: "Proj Pin B".into(),
-                project_slug: "proj-pin-b".into(),
-            },
+            project_info(proj_pin_b.clone(), "Proj Pin B", "proj-pin-b"),
         );
         let in_proj_note = note(
             fixture,
@@ -1309,11 +1300,7 @@ fn exercise_hidden_bundle_and_order_isolation<'a>(
         };
         fixture.catalog.project_entries.lock().unwrap().insert(
             (proj_c.space_id.clone(), proj_c.folder_id.clone()),
-            ProjectInfo {
-                folder: proj_c.clone(),
-                name: "Proj C".into(),
-                project_slug: "proj-c".into(),
-            },
+            project_info(proj_c.clone(), "Proj C", "proj-c"),
         );
         attach(
             service,
@@ -1525,6 +1512,20 @@ async fn context_set_visibility_batches(pg: bool) {
             .unwrap();
         sets.push(saved.value);
     }
+    fixture
+        .catalog
+        .advance_on_full_batch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let stale = service
+        .list_context_sets(
+            ctx.clone(),
+            home.clone(),
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic })) if diagnostic.reason==ValidationReason::CursorStale)
+    );
     let hidden = sets[0].notes.pop().unwrap();
     fixture
         .catalog
@@ -1547,8 +1548,8 @@ async fn context_set_visibility_batches(pg: bool) {
     assert!(first.continuation.is_some());
     let rest = service
         .list_context_sets(
-            ctx,
-            home,
+            ctx.clone(),
+            home.clone(),
             ControlPageRequest::new(10, first.continuation).unwrap(),
         )
         .await
@@ -1560,6 +1561,71 @@ async fn context_set_visibility_batches(pg: bool) {
         assert_eq!(actual.notes, expected.notes);
         assert_eq!(actual.unavailable, 0);
     }
+
+    // Pure replay of `put_context_set` must preserve `AuthenticationFailed` and
+    // `CommitEffect::NotCommitted` operational errors from post-replay visibility
+    // filtering without wrapping them as `Unavailable(CommitEffect::Unknown)`.
+    let replay_note = note_with_id(&fixture, &space, NoteId::from_bytes([77; 16]), None);
+    let replay_mutation = AccountMutation {
+        identity: identity(&service, &ctx, 77).await,
+        input: PutContextSet {
+            id: ContextSetId::from_bytes([77; 16]),
+            home: home.clone(),
+            name: "Replay Set".into(),
+            notes: vec![replay_note],
+            expected: None,
+        },
+    };
+    let fresh = service
+        .put_context_set(ctx.clone(), replay_mutation.clone())
+        .await
+        .unwrap();
+    assert!(!fresh.replayed);
+
+    *fixture
+        .catalog
+        .fail_next_visible_notes_batch
+        .lock()
+        .unwrap() = Some((1, PortError::Domain(DomainError::AuthenticationFailed)));
+    let auth_err = service
+        .put_context_set(ctx.clone(), replay_mutation.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        auth_err,
+        PortError::Domain(DomainError::AuthenticationFailed),
+        "put_context_set pure replay must not mask AuthenticationFailed as Unavailable(Unknown)"
+    );
+
+    let transient_nc = PortError::Unavailable(
+        notarium_core::error::OperationalFailure::new(
+            notarium_core::ids::ContentDigest::from_bytes([88; 32]),
+            notarium_core::error::CommitEffect::NotCommitted,
+            notarium_core::error::RetryAdvice::After(std::time::Duration::from_millis(5)),
+            true,
+        )
+        .unwrap(),
+    );
+    *fixture
+        .catalog
+        .fail_next_visible_notes_batch
+        .lock()
+        .unwrap() = Some((1, transient_nc));
+    let op_err = service
+        .put_context_set(ctx.clone(), replay_mutation.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            op_err,
+            PortError::Unavailable(ref failure)
+                if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "put_context_set pure replay must preserve NotCommitted operational error: {op_err:?}"
+    );
+    let replayed_ok = service.put_context_set(ctx, replay_mutation).await.unwrap();
+    assert!(replayed_ok.replayed);
+
     drop(service);
     fixture.close().await;
 }

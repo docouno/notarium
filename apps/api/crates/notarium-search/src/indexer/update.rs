@@ -5,7 +5,6 @@ use crate::{
     layout::{FolderDictionary, FolderOrd, SearchLayout},
     lexical::{SeedLease, Update},
     model::{Embedder, IndexNote, NoteIndexOutcome, NotePreparation},
-    ports::SearchIndexedNote,
     vector::{
         MutableOperation, QuantizedVector, StagedNoteSegments, VectorChunk, VectorError,
         VectorSnapshot,
@@ -16,7 +15,7 @@ use notarium_core::{
     classes::{ClassEgressFence, DocClass, SearchContent},
     ids::{ChatThreadId, ContentDigest, FolderId, NoteId, SpaceSeq, ThreadEntrySeq},
     model::Lifecycle,
-    ports::{Cancellation, Change, ChangeKind, EntityId, PageLimit},
+    ports::{Cancellation, Change, ChangeKind, EntityId},
     receipt::ChangeCursor,
 };
 use std::{
@@ -81,7 +80,8 @@ pub(super) async fn apply(
                 if change.lifecycle == Lifecycle::Active {
                     active_folders.push(folder);
                 }
-                if matches!(change.kind, ChangeKind::Restore | ChangeKind::Move)
+                if (change.folder_effects.project_boundary_changed
+                    || change.kind == ChangeKind::Restore)
                     && disk.manifest.active_model.as_ref().is_some_and(|target| {
                         matches!(
                             target.backend,
@@ -97,19 +97,21 @@ pub(super) async fn apply(
             EntityId::Job(_) => {}
         }
     }
-    let old_folder_count = disk.folders.len();
+    let mut working_folders = disk.folders.clone();
     for folder in active_folders {
-        disk.folders.get_or_insert_shared(&folder)?;
+        working_folders.get_or_insert_shared(&folder)?;
     }
     if notes.is_empty() && threads.is_empty() {
-        if disk.folders.len() != old_folder_count {
+        if working_folders.len() != disk.persisted_folder_count {
+            let prev_persisted = disk.persisted_folder_count;
             let layout = disk.layout.clone();
-            let snapshot_folders = disk.folders.clone();
+            let snapshot_folders = working_folders.clone();
             tokio::task::spawn_blocking(move || {
-                build::save_new_folders(&layout, &snapshot_folders, old_folder_count)
+                build::save_new_folders(&layout, &snapshot_folders, prev_persisted)
             })
             .await
             .map_err(|_| IndexError::Inconsistent)??;
+            disk.commit_persisted_folders(working_folders)?;
         }
         disk.manifest.tantivy_seq = cutoff.after;
         disk.publish_manifest().await?;
@@ -147,35 +149,75 @@ pub(super) async fn apply(
         .map_err(|_| IndexError::Inconsistent)??
     };
 
-    let mut updated_notes = Vec::new();
+    let mut updated_note_ids = Vec::new();
     let mut missing_or_denied = Vec::new();
-    for ids in active.chunks(200) {
-        for (id, carrier) in cx
-            .services
-            .deps
-            .carriers
-            .read_note_documents_at_cutoff(
-                cx.services.authority.clone(),
-                cx.budget(),
-                cutoff.scope.clone(),
-                cutoff.after,
-                ids.to_vec(),
-            )
-            .await?
-        {
-            if let Some(row) = carrier
-                && let Some(content) = build::prepare_note(cx, &row)
-            {
-                let folder = disk.folders.get_or_insert_shared(&row.parent_folder_id)?;
-                updated_notes.push(PreparedNote {
-                    row,
-                    content,
-                    folder,
-                });
+    let mut staged_notes: Option<SeedLease> = None;
+    let mut max_batch = 200usize;
+    let mut offset = 0usize;
+    while offset < active.len() {
+        let note_clock = crate::engine::Clock::new(&cx.budget())?;
+        let slice = &active[offset..(offset + max_batch).min(active.len())];
+        let fetched =
+            build::selected_notes(cx.services, &note_clock, &cutoff, slice, &mut max_batch).await?;
+        let step = fetched.len();
+        let mut batch_notes = Vec::with_capacity(step);
+        for (id, carrier) in fetched {
+            if let Some(row) = carrier {
+                let note_id = row.note_id;
+                let parent_folder_id = row.parent_folder_id;
+                let title = row.title;
+                if let Some(content) = build::prepare_note(cx, row.document) {
+                    let folder = working_folders.get_or_insert_shared(&parent_folder_id)?;
+                    updated_note_ids.push(note_id);
+                    batch_notes.push(PreparedNote {
+                        title,
+                        content,
+                        folder,
+                    });
+                } else {
+                    missing_or_denied.push(id);
+                }
             } else {
                 missing_or_denied.push(id);
             }
         }
+        if !batch_notes.is_empty() {
+            let prev_persisted = disk.persisted_folder_count;
+            let needs_folders = working_folders.len() != prev_persisted;
+            let folders_snapshot = needs_folders.then(|| working_folders.clone());
+            let layout = disk.layout.clone();
+            let lexical_stage = lexical.clone();
+            let writers = cx.services.writers.clone();
+            let (folders_saved, stage_res) =
+                tokio::task::spawn_blocking(move || -> (bool, Result<SeedLease, IndexError>) {
+                    if let Some(dict) = folders_snapshot
+                        && let Err(err) = build::save_new_folders(&layout, &dict, prev_persisted)
+                    {
+                        return (false, Err(err));
+                    }
+                    let updates: Vec<_> = batch_notes
+                        .iter()
+                        .map(|note| Update::Note {
+                            content: &note.content,
+                            title: &note.title,
+                            folder: note.folder,
+                        })
+                        .collect();
+                    (
+                        needs_folders,
+                        lexical_stage
+                            .stage_updates(&writers, &updates)
+                            .map_err(IndexError::from),
+                    )
+                })
+                .await
+                .map_err(|_| IndexError::Inconsistent)?;
+            if folders_saved {
+                disk.commit_persisted_folders(working_folders.clone())?;
+            }
+            staged_notes = Some(stage_res?);
+        }
+        offset += step.max(1);
     }
     if !missing_or_denied.is_empty() {
         let lexical_check = lexical.clone();
@@ -198,55 +240,61 @@ pub(super) async fn apply(
     let chat = reconcile_chats(
         cx,
         &lexical,
-        &mut disk.folders,
+        &mut working_folders,
         previous_cutoff,
         &cutoff,
         threads,
     )
     .await?;
     let has_chat_removed = !chat.removed.is_empty();
-    let updated_note_ids: Vec<NoteId> = updated_notes
-        .iter()
-        .map(|note| note.row.note_id.clone())
-        .collect();
     let deleted_ids: Vec<NoteId> = deleted.iter().cloned().collect();
 
-    let needs_folders = disk.folders.len() != old_folder_count;
-    let folders_snapshot = needs_folders.then(|| disk.folders.clone());
+    let prev_persisted = disk.persisted_folder_count;
+    let needs_folders = working_folders.len() != prev_persisted;
+    let folders_snapshot = needs_folders.then(|| working_folders.clone());
     let layout = disk.layout.clone();
     let writers = cx.services.writers.clone();
     let lexical_apply = lexical.clone();
     let chat_removed = chat.removed;
-    let new_commit_id = tokio::task::spawn_blocking(move || -> Result<Option<u64>, IndexError> {
-        if let Some(dict) = folders_snapshot {
-            build::save_new_folders(&layout, &dict, old_folder_count)?;
+    let combined_staged = match (staged_notes, chat.staged) {
+        (Some(notes_lease), Some(chat_lease)) => {
+            drop(notes_lease);
+            Some(chat_lease)
         }
-        let mut updates =
-            Vec::with_capacity(chat_removed.len() + deleted.len() + updated_notes.len());
-        for (thread, seq) in &chat_removed {
-            updates.push(Update::RemoveChat(thread, *seq));
-        }
-        for id in &deleted {
-            updates.push(Update::RemoveNote(id));
-        }
-        for note in &updated_notes {
-            updates.push(Update::Note {
-                content: &note.content,
-                title: &note.row.title,
-                folder: note.folder,
-            });
-        }
-        if updates.is_empty() && chat.staged.is_none() {
-            return Ok(None);
-        }
-        lexical_apply.commit_updates(&writers, &updates, chat.staged)?;
-        if !chat_removed.is_empty() {
-            lexical_apply.merge_deleted(&writers)?;
-        }
-        Ok(Some(lexical_apply.commit_id()?))
-    })
-    .await
-    .map_err(|_| IndexError::Inconsistent)??;
+        (notes_lease, chat_lease) => notes_lease.or(chat_lease),
+    };
+    let (folders_saved, commit_res) =
+        tokio::task::spawn_blocking(move || -> (bool, Result<Option<u64>, IndexError>) {
+            if let Some(dict) = folders_snapshot
+                && let Err(err) = build::save_new_folders(&layout, &dict, prev_persisted)
+            {
+                return (false, Err(err));
+            }
+            let res = (|| -> Result<Option<u64>, IndexError> {
+                let mut updates = Vec::with_capacity(chat_removed.len() + deleted.len());
+                for (thread, seq) in &chat_removed {
+                    updates.push(Update::RemoveChat(thread, *seq));
+                }
+                for id in &deleted {
+                    updates.push(Update::RemoveNote(id));
+                }
+                if updates.is_empty() && combined_staged.is_none() {
+                    return Ok(None);
+                }
+                lexical_apply.commit_updates(&writers, &updates, combined_staged)?;
+                if !chat_removed.is_empty() {
+                    lexical_apply.merge_deleted(&writers)?;
+                }
+                Ok(Some(lexical_apply.commit_id()?))
+            })();
+            (needs_folders, res)
+        })
+        .await
+        .map_err(|_| IndexError::Inconsistent)?;
+    if folders_saved {
+        disk.commit_persisted_folders(working_folders)?;
+    }
+    let new_commit_id = commit_res?;
 
     if let Some(commit_id) = new_commit_id {
         disk.manifest.tantivy_commit = commit_id;
@@ -363,6 +411,7 @@ pub(super) enum EmbedBatchOutcome {
         was_full_sweep: bool,
         last_attempted: Option<NoteId>,
         selected: Vec<NoteId>,
+        dirty_max_batch: Option<std::num::NonZeroU16>,
         retry_notes: Vec<NoteId>,
         provider_backoff: Option<Duration>,
     },
@@ -397,45 +446,43 @@ pub(super) async fn run_embed_batch(
         }
     }
 
-    let (was_full_sweep, mut next_sweep_after, items) = match &mode {
-        EmbedBatchMode::DirtyNotes(ids) => {
-            let rows = services
-                .deps
-                .carriers
-                .read_note_documents_at_cutoff(
-                    services.authority.clone(),
-                    new_budget(&cancel),
-                    cutoff.scope.clone(),
-                    cutoff.after,
-                    ids.clone(),
-                )
-                .await?;
-            (false, None, rows)
-        }
-        EmbedBatchMode::FullSweep { after } => {
-            let page = services
-                .deps
-                .carriers
-                .read_searchable_notes_seed_page(
-                    services.authority.clone(),
-                    new_budget(&cancel),
-                    cutoff.scope.clone(),
-                    Some(cutoff.after),
-                    after.clone(),
-                    PageLimit::new(REPAIR_CARRIER_PAGE as u16)?,
-                )
-                .await?;
-            if page.cutoff != cutoff {
-                return Err(IndexError::Inconsistent);
+    let (was_full_sweep, mut next_sweep_after, fetched_dirty_len, dirty_max_batch, items) =
+        match &mode {
+            EmbedBatchMode::DirtyNotes(ids) => {
+                let clock = crate::engine::Clock::new(&new_budget(&cancel))?;
+                let mut max_batch = ids.len().max(1);
+                let rows =
+                    build::selected_notes(&services, &clock, &cutoff, ids, &mut max_batch).await?;
+                let fetched_len = rows.len();
+                if fetched_len > ids.len() {
+                    return Err(IndexError::Inconsistent);
+                }
+                let narrowed = (max_batch < ids.len())
+                    .then(|| {
+                        u16::try_from(max_batch)
+                            .ok()
+                            .and_then(std::num::NonZeroU16::new)
+                    })
+                    .flatten();
+                (false, None, fetched_len, narrowed, rows)
             }
-            let rows = page
-                .notes
-                .into_iter()
-                .map(|note| (note.note_id.clone(), Some(note)))
-                .collect();
-            (true, page.next_after, rows)
-        }
-    };
+            EmbedBatchMode::FullSweep { after } => {
+                let (page, _) = build::note_page_raw(
+                    &services,
+                    &cancel,
+                    &cutoff,
+                    after.clone(),
+                    REPAIR_CARRIER_PAGE as u16,
+                )
+                .await?;
+                let rows = page
+                    .notes
+                    .into_iter()
+                    .map(|note| (note.note_id.clone(), Some(note)))
+                    .collect();
+                (true, page.next_after, 0, None, rows)
+            }
+        };
 
     let priority = if was_full_sweep {
         Priority::BulkImportBackfill
@@ -554,7 +601,10 @@ pub(super) async fn run_embed_batch(
                     break;
                 }
             }
-            folded = Some((content.into_recorded_ancestor_folders(), chunks));
+            folded = Some((
+                content.into_recorded_ancestor_folders(&services.authority)?,
+                chunks,
+            ));
         }
         let (ancestor_folders, chunks) = folded.unwrap_or_default();
         let chunks = chunks.unwrap_or_else(|| EmbeddedChunks::Inline(Vec::new()));
@@ -608,16 +658,20 @@ pub(super) async fn run_embed_batch(
         was_full_sweep,
         last_attempted: last_processed,
         selected: match mode {
-            EmbedBatchMode::DirtyNotes(ids) => ids,
+            EmbedBatchMode::DirtyNotes(mut ids) => {
+                ids.truncate(fetched_dirty_len);
+                ids
+            }
             EmbedBatchMode::FullSweep { .. } => Vec::new(),
         },
+        dirty_max_batch,
         retry_notes,
         provider_backoff,
     })
 }
 
 struct PreparedNote {
-    row: SearchIndexedNote,
+    title: String,
     content: SearchContent,
     folder: FolderOrd,
 }
@@ -638,6 +692,7 @@ async fn reconcile_chats(
 ) -> Result<ChatChanges, IndexError> {
     let mut changes = ChatChanges::default();
     for thread in threads {
+        let _ = crate::engine::Clock::new(&cx.budget())?;
         let plan = cx
             .services
             .deps
@@ -667,6 +722,7 @@ async fn reconcile_chats(
         };
         let mut before = None;
         loop {
+            let _ = crate::engine::Clock::new(&cx.budget())?;
             let (page, next) = build::chat_page_until(cx, cutoff, &thread, before, stop_at).await?;
             let mut rows = Vec::new();
             for hit in page {

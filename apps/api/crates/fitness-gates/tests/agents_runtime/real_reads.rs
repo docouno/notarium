@@ -10,6 +10,24 @@ use notarium_search::{
     config::{SearchConfig, VectorMode},
 };
 
+pub(super) async fn wait_projected(fixture: &RuntimeFixture, ctx: &SpaceContext) {
+    let head = fixture
+        .canonical
+        .space(budget(), ctx.scope().space_id.clone())
+        .await
+        .unwrap()
+        .last_seq;
+    fixture
+        .projections
+        .real
+        .get()
+        .unwrap()
+        .projection
+        .wait_for_projected(ctx.scope(), head, &budget())
+        .await
+        .unwrap();
+}
+
 pub(super) struct DerivedReads {
     pub projection_calls: std::sync::Mutex<Vec<(std::time::Duration, Option<SpaceSeq>)>>,
     pub notes: ProjectedNoteReadPort,
@@ -53,23 +71,27 @@ impl ProjectorHarness {
                 .or(fixture.temporary_blob_root.as_ref())
                 .unwrap(),
         );
-        match &fixture.canonical_config.sql {
+        Self::open_for(
+            &fixture.canonical,
+            &fixture.canonical_config,
+            root,
+            schema_prefix,
+        )
+        .await
+    }
+
+    pub(super) async fn open_for(
+        canonical: &CanonicalStore,
+        config: &CanonicalConfig,
+        root: DataRoot,
+        schema_prefix: &'static str,
+    ) -> Self {
+        match &config.sql {
             SqlBackendConfig::Postgres { connect, .. } => {
-                let mut options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
-                    .username(&connect.username)
-                    .database(&connect.database);
-                options = match &connect.transport {
-                    PgTransport::UnixSocket { socket_dir, port } => {
-                        options.socket(socket_dir).port(*port)
-                    }
-                    PgTransport::Tcp { host, port, .. } => options.host(host).port(*port),
-                };
-                if !connect.password.is_empty() {
-                    options = options.password(&connect.password);
-                }
+                let options = notarium_canonical::build_pg_connect_options(connect);
                 let pool = sqlx::PgPool::connect_with(options).await.unwrap();
                 let projector = ProjectorRuntime::start_postgres_ephemeral(
-                    fixture.canonical.clone(),
+                    canonical.clone(),
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Projection),
                         budget: budget(),
@@ -91,7 +113,7 @@ impl ProjectorHarness {
             }
             SqlBackendConfig::Sqlite { .. } => {
                 let projector = ProjectorRuntime::start_sqlite(
-                    fixture.canonical.clone(),
+                    canonical.clone(),
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Projection),
                         budget: budget(),
@@ -110,6 +132,34 @@ impl ProjectorHarness {
                 }
             }
         }
+    }
+
+    pub(super) async fn bind_reads(
+        fixture: &RuntimeFixture,
+        schema_prefix: &'static str,
+        scope: &notarium_core::model::HistoryScope,
+    ) -> (Self, Arc<ProjectionEngine>, Arc<SearchEngine>) {
+        let proj_harness = Self::open(fixture, schema_prefix).await;
+        let root = proj_harness.root.clone();
+        let projection = proj_harness.projector.engine();
+        let search = Arc::new(SearchEngine::start(
+            SearchConfig::new(root, VectorMode::Disabled),
+            SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
+        ));
+        search.start_space(scope.clone()).unwrap();
+        assert!(
+            fixture
+                .projections
+                .real
+                .set(DerivedReads {
+                    projection_calls: Default::default(),
+                    notes: projection.note_reads(),
+                    projection: projection.clone(),
+                    search: search.clone(),
+                })
+                .is_ok()
+        );
+        (proj_harness, projection, search)
     }
 
     pub(super) async fn shutdown(self) {
@@ -142,26 +192,8 @@ async fn postgres_project_scoped_mcp_reads_follow_committed_changes() {
 async fn exercise_project_scoped_mcp_reads_follow_committed_changes(pg: bool) {
     let fixture = RuntimeFixture::open_named(pg, "mcp_derived_reads").await;
     let space = fixture.personal_scope().await;
-    let proj_harness = ProjectorHarness::open(&fixture, "proj_derived_reads").await;
-    let root = proj_harness.root.clone();
-    let projection = proj_harness.projector.engine();
-    let search = Arc::new(SearchEngine::start(
-        SearchConfig::new(root, VectorMode::Disabled),
-        SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
-    ));
-    search.start_space(space.scope().clone()).unwrap();
-    assert!(
-        fixture
-            .projections
-            .real
-            .set(DerivedReads {
-                projection_calls: Default::default(),
-                notes: projection.note_reads(),
-                projection: projection.clone(),
-                search: search.clone(),
-            })
-            .is_ok()
-    );
+    let (proj_harness, projection, search) =
+        ProjectorHarness::bind_reads(&fixture, "proj_derived_reads", space.scope()).await;
 
     let home = fixture
         .canonical
@@ -476,6 +508,7 @@ async fn recall_packs_after_recipient_consent(
         .await
         .unwrap();
     let query = SearchQuery {
+        exclude_space_service: false,
         text: "recallrank".into(),
         filter: notarium_core::query::FieldFilterAstV1 {
             version: 1,
@@ -1390,6 +1423,705 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         ),
         "reusing list_notes folder cursor after adding sibling folder must return CursorStale: {stale_dir:?}"
     );
+
+    // 6. Empty folder-scoped view (`status: "ready", rows: []`) must still emit a
+    //    `FolderEgressWitness` for its authorized source folder so marking that folder
+    //    as a nested project invalidates egress re-authorization and degrades subsequent
+    //    project-pinned `get_note` views to `"incomplete"`.
+    let atlas_ref = FolderRef {
+        space_id: space.scope().space_id.clone(),
+        folder_id: project_id.clone(),
+    };
+    let empty_view_id = FolderId::from_bytes([88; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: space.scope().clone(),
+            active_epoch: home.active_epoch,
+            folder_id: empty_view_id.clone(),
+            parent: Some(project_id.clone()),
+            slug: "empty-view-dir".into(),
+            display_name: "Empty View Dir".into(),
+            is_project: false,
+            project_slug: None,
+            actor: fixture.human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let empty_view_key = ViewKey::from_bytes([88; 16]);
+    let empty_view_note_created = call(
+        &fixture,
+        &fixture.human,
+        88,
+        "create_note",
+        json!({
+            "project": project,
+            "title": "Empty Folder View",
+            "body": format!(
+                "# Empty View\n\n```nota\nid: {empty_view_key}\ntype: table\nsource: {{scope: folder, folder: \"/atlas/empty-view-dir\"}}\n```\n"
+            ),
+        }),
+    )
+    .await
+    .unwrap();
+    let empty_view_note = NoteId::parse(
+        empty_view_note_created.structured_content["noteId"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    wait_projected(&fixture, &space).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let human_acct = AccountContext::new(fixture.human.auth().clone(), budget());
+    let local_provider =
+        super::runtime_ability_cases::loopback_provider(&fixture, &human_acct, &listener, 89, true)
+            .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human_acct,
+        &local_provider,
+        94,
+        notarium_core::ports::ProviderAttachmentTarget::Personal {
+            owner: human_acct.auth().principal().clone(),
+            space: space.scope().space_id.clone(),
+        },
+        [notarium_core::classes::DocClass::UserDoc].into(),
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human_acct,
+        &local_provider,
+        95,
+        notarium_core::ports::ProviderAttachmentTarget::Project(atlas_ref.clone()),
+        [notarium_core::classes::DocClass::UserDoc].into(),
+    )
+    .await;
+    let pinned_auth = fixture
+        .human
+        .auth()
+        .restrict_to_project(&atlas_ref)
+        .unwrap()
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes([89; 16]),
+            space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            fixture
+                .human
+                .auth()
+                .restrict_to_project(&atlas_ref)
+                .unwrap()
+                .spaces()
+                .clone(),
+        )
+        .unwrap();
+    let empty_get = local_provider
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(pinned_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local_provider.resource.id.clone(),
+                    model: local_provider.model.clone(),
+                    primary_project: Some(atlas_ref.clone()),
+                },
+                request_key: CommandKey::from_bytes([89; 16]),
+            },
+            "get_note",
+            json!({"ref": empty_view_note}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_get.structured_content["views"][0]["status"], "ready");
+    assert_eq!(empty_get.structured_content["views"][0]["rows"], json!([]));
+    assert!(
+        empty_get
+            .egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.scope().space_id.clone(),
+                project: Some(project_id.clone()),
+            }),
+        "empty folder-scoped view must record project folder scope: {:?}",
+        empty_get.egress
+    );
+    assert!(
+        empty_get
+            .egress
+            .disclosed_notes
+            .contains(&notarium_core::model::NoteRef {
+                space_id: space.scope().space_id.clone(),
+                note_id: empty_view_note.clone(),
+            }),
+        "get_note must record disclosed note in disclosed_notes: {:?}",
+        empty_get.egress
+    );
+
+    // Record the captured `empty_get.egress` on a chat branch before `empty-view-dir`
+    // becomes a nested project, then verify live `acquire_egress` rejects it afterward.
+    let thread = notarium_core::ids::ChatThreadId::from_bytes([91; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([91; 16]),
+                    hash: ContentDigest::from_bytes([91; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateChat {
+                    thread: thread.clone(),
+                    kind: notarium_core::ports::ChatThreadKind::Personal,
+                    owner: fixture.human.auth().principal().clone(),
+                    project_folder: Some(project_id.clone()),
+                    title: "Empty View Egress".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let pinned_run_scope =
+        SpaceContext::new(pinned_auth.clone(), space.scope().clone(), budget()).unwrap();
+    let claim = fixture
+        .canonical
+        .claim_active_run(
+            pinned_run_scope.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: thread.clone(),
+                run: notarium_core::ids::AgentRunId::from_bytes([89; 16]),
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim, notarium_core::ports::ClaimChatRunOutcome::Claimed);
+    let appended = fixture
+        .canonical
+        .append_chat(
+            pinned_run_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: pinned_auth.principal().clone(),
+                    key: CommandKey::from_bytes([92; 16]),
+                    hash: ContentDigest::from_bytes([92; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::AppendChat {
+                    thread: thread.clone(),
+                    parent: notarium_core::ids::ThreadEntrySeq::ZERO,
+                    kind: notarium_core::ports::ChatEntryKind::Model,
+                    body: notarium_core::ports::ChatInputBody::Text("recorded".into()),
+                    tool_calls: vec![],
+                    compacts_through: None,
+                    egress_delta: Some(empty_get.egress.clone()),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let entry_origin = notarium_core::classes::ProviderOrigin::Chat {
+        space: space.scope().space_id.clone(),
+        thread: thread.clone(),
+        entry: appended.value.seq,
+        digest: ContentDigest::from_bytes(*blake3::hash(b"recorded").as_bytes()),
+        project: Some(project_id.clone()),
+    };
+    let control_lease = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(pinned_auth.clone(), budget()),
+            notarium_core::ports::ProviderEgressRequest {
+                origins: vec![entry_origin.clone()],
+                primary: space.scope().clone(),
+                project: Some(atlas_ref.clone()),
+                extra_spaces: std::collections::BTreeSet::new(),
+                project_folders: std::collections::BTreeSet::new(),
+                approved_abilities: None,
+            },
+            notarium_core::ports::Cancellation::default(),
+        )
+        .await
+        .expect(
+            "positive control: acquire_egress must succeed before folder becomes nested project",
+        );
+    drop(control_lease);
+
+    // Mark `empty-view-dir` as a nested project: live folder disclosure under `atlas`
+    // must now reject the folder and a fresh `get_note` must degrade the view to `"incomplete"`.
+    let empty_snap = fixture
+        .canonical
+        .resolve_folder_path(space.clone(), Some(empty_view_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .canonical
+        .mark_project(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([90; 16]),
+                    hash: ContentDigest::from_bytes([90; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(empty_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MarkProject {
+                    folder: empty_view_id.clone(),
+                    project_slug: "empty-nested".into(),
+                    display_name: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    wait_projected(&fixture, &space).await;
+
+    let reauth = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(pinned_auth.clone(), budget()),
+            notarium_core::ports::ProviderEgressRequest {
+                origins: vec![entry_origin.clone()],
+                primary: space.scope().clone(),
+                project: Some(atlas_ref.clone()),
+                extra_spaces: std::collections::BTreeSet::new(),
+                project_folders: std::collections::BTreeSet::new(),
+                approved_abilities: None,
+            },
+            notarium_core::ports::Cancellation::default(),
+        )
+        .await;
+    assert!(
+        reauth.is_ok(),
+        "empty folder becoming a nested project keeps disclosed atlas note & atlas project scope valid: {:?}",
+        reauth.err()
+    );
+    drop(reauth);
+
+    let after_mark_get = local_provider
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(pinned_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local_provider.resource.id.clone(),
+                    model: local_provider.model.clone(),
+                    primary_project: Some(atlas_ref.clone()),
+                },
+                request_key: CommandKey::from_bytes([93; 16]),
+            },
+            "get_note",
+            json!({"ref": empty_view_note}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_mark_get.structured_content["views"][0]["status"], "incomplete",
+        "project-pinned get_note must degrade view targeting newly nested project to incomplete: {}",
+        after_mark_get.structured_content
+    );
+
+    // Space-wide `nota` view targeting top-level project `/atlas` (which now contains
+    // nested project `empty-nested`) must emit `space_metadata`, preventing later
+    // re-egress when narrowed to `project = Some(atlas_ref)`.
+    let wide_view_key = ViewKey::from_bytes([94; 16]);
+    let wide_subtree_view = NoteId::from_bytes([94; 16]);
+    fixture
+        .canonical
+        .create_note(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([94; 16]),
+                    hash: ContentDigest::from_bytes([94; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: wide_subtree_view.clone(),
+                    parent: Some(project_id.clone()),
+                    slug: "wide-subtree-view".into(),
+                    class: notarium_core::classes::DocClass::UserDoc,
+                    folder_page: false,
+                    carrier: format!(
+                        "# Wide Subtree\n\n```nota\nid: {wide_view_key}\ntype: table\nsource: {{scope: folder, folder: \"/atlas\"}}\n```\n"
+                    ),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    wait_projected(&fixture, &space).await;
+    let wide_auth = fixture
+        .human
+        .auth()
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes([94; 16]),
+            space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            fixture.human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let wide_get = local_provider
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(wide_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local_provider.resource.id.clone(),
+                    model: local_provider.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([94; 16]),
+            },
+            "get_note",
+            json!({"ref": wide_subtree_view}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wide_get.structured_content["views"][0]["status"], "ready",
+        "Space-wide subtree view must render ready: {}",
+        wide_get.structured_content
+    );
+    assert!(
+        wide_get
+            .egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.scope().space_id.clone(),
+                project: None,
+            }),
+        "Space-wide nota view over top-level project must record Space-wide folder_scopes: {:?}",
+        wide_get.egress
+    );
+
+    // Lagged projection + empty moved folder across two top-level projects (`docs` -> `team`):
+    // `ViewResult.source_project` preserves the cut project (`docs`), so live origin (`team`)
+    // triggers `witness_folder_project_change` (`space_metadata` + `space_projects`).
+    let docs_id = FolderId::from_bytes([95; 16]);
+    let team_id = FolderId::from_bytes([96; 16]);
+    let api_id = FolderId::from_bytes([97; 16]);
+    for (fid, parent, slug, is_project, pslug) in [
+        (docs_id.clone(), None, "docs", true, Some("docs")),
+        (team_id.clone(), None, "team", true, Some("team")),
+        (api_id.clone(), Some(docs_id.clone()), "api", false, None),
+    ] {
+        fixture
+            .canonical
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: space.scope().clone(),
+                active_epoch: fixture
+                    .canonical
+                    .read_space(&space.scope().space_id)
+                    .await
+                    .unwrap()
+                    .active_epoch,
+                folder_id: fid,
+                parent,
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project,
+                project_slug: pslug.map(str::to_owned),
+                actor: fixture.human.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let lagged_view_key = ViewKey::from_bytes([98; 16]);
+    let lagged_view_note = NoteId::from_bytes([98; 16]);
+    fixture
+        .canonical
+        .create_note(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([98; 16]),
+                    hash: ContentDigest::from_bytes([98; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: lagged_view_note.clone(),
+                    parent: Some(team_id.clone()),
+                    slug: "lagged-empty-view".into(),
+                    class: notarium_core::classes::DocClass::UserDoc,
+                    folder_page: false,
+                    carrier: format!(
+                        "# Lagged Empty\n\n```nota\nid: {lagged_view_key}\ntype: table\nsource: {{scope: folder, folder: \"/docs/api\"}}\n```\n"
+                    ),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    wait_projected(&fixture, &space).await;
+
+    let pause_proj = projector
+        .engine()
+        .pause_before_projection_for_test(space.scope(), 1)
+        .unwrap();
+    let api_snap = fixture
+        .canonical
+        .resolve_folder_path(space.clone(), Some(api_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .canonical
+        .move_folder(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([99; 16]),
+                    hash: ContentDigest::from_bytes([99; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(api_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MoveFolder {
+                    folder: api_id.clone(),
+                    new_parent: Some(team_id.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let lagged_get = local_provider
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(wide_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local_provider.resource.id.clone(),
+                    model: local_provider.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([99; 16]),
+            },
+            "get_note",
+            json!({"ref": lagged_view_note}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        lagged_get
+            .egress
+            .folder_scopes
+            .contains(&notarium_core::ports::FolderEgressScope {
+                space_id: space.scope().space_id.clone(),
+                project: None,
+            }),
+        "lagged-projection empty moved-folder view must record Space-wide folder_scopes: {:?}",
+        lagged_get.egress
+    );
+    // Directly assert `ViewResult.{source_folder, source_project}` on the paused lagging cut.
+    let direct_lagged_view = projector
+        .engine()
+        .query_view(
+            space.clone(),
+            notarium_core::query::ReadRequest::Open {
+                query: notarium_core::ports::ViewQuery {
+                    view: notarium_core::ports::ViewRef {
+                        note: lagged_view_note.clone(),
+                        key: lagged_view_key.clone(),
+                    },
+                    filter: notarium_core::query::FieldFilterAstV1 {
+                        version: 1,
+                        predicate: notarium_core::query::Predicate::All(Vec::new()),
+                    },
+                    sort: None,
+                    group_by: None,
+                    limit: notarium_core::ports::PageLimit::new(20).unwrap(),
+                },
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct_lagged_view.source_folder.folder_id, api_id);
+    assert_eq!(direct_lagged_view.source_project, Some(docs_id.clone()));
+    drop(pause_proj);
+
+    // Lagging-cut `project_root`-pinned `view_page` must not leak an enclosing parent
+    // project's `FolderId` via `ViewResult.source_project` when the child folder was
+    // marked as a project after `projected_seq`.
+    let abilities_dir_id = FolderId::from_bytes([100; 16]);
+    let child_proj_id = FolderId::from_bytes([103; 16]);
+    let active_epoch = fixture
+        .canonical
+        .read_space(&space.scope().space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: space.scope().clone(),
+            active_epoch,
+            folder_id: abilities_dir_id.clone(),
+            parent: None,
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: fixture.human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: space.scope().clone(),
+            active_epoch,
+            folder_id: child_proj_id.clone(),
+            parent: Some(docs_id.clone()),
+            slug: "lagged-child".into(),
+            display_name: "lagged-child".into(),
+            is_project: false,
+            project_slug: None,
+            actor: fixture.human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let child_view_key = ViewKey::from_bytes([101; 16]);
+    let child_view_note = NoteId::from_bytes([101; 16]);
+    fixture
+        .canonical
+        .create_note(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([101; 16]),
+                    hash: ContentDigest::from_bytes([101; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: child_view_note.clone(),
+                    parent: Some(abilities_dir_id),
+                    slug: "lagged-child-view".into(),
+                    class: notarium_core::classes::DocClass::Skill,
+                    folder_page: false,
+                    carrier: format!(
+                        "---\nkind: skill\nname: lagged-child-view\n---\n\n```nota\nid: {child_view_key}\ntype: table\nsource: {{scope: space}}\n```\n"
+                    ),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    wait_projected(&fixture, &space).await;
+    let pause_child_proj = projector
+        .engine()
+        .pause_before_projection_for_test(space.scope(), 1)
+        .unwrap();
+    let child_snap = fixture
+        .canonical
+        .resolve_folder_path(space.clone(), Some(child_proj_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .canonical
+        .mark_project(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([102; 16]),
+                    hash: ContentDigest::from_bytes([102; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(child_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MarkProject {
+                    folder: child_proj_id.clone(),
+                    project_slug: "lagged-child".into(),
+                    display_name: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let keeper_view_ref = notarium_core::model::NoteRef {
+        space_id: space.scope().space_id.clone(),
+        note_id: child_view_note.clone(),
+    };
+    let keeper_auth = fixture
+        .human
+        .auth()
+        .for_keeper(
+            notarium_core::ids::AgentRunId::from_bytes([104; 16]),
+            space.scope().space_id.clone(),
+            Some(child_proj_id.clone()),
+            std::collections::BTreeSet::from([keeper_view_ref]),
+        )
+        .unwrap();
+    let pinned_child_space =
+        SpaceContext::new(keeper_auth, space.scope().clone(), budget()).unwrap();
+    let view_query = || notarium_core::query::ReadRequest::Open {
+        query: notarium_core::ports::ViewQuery {
+            view: notarium_core::ports::ViewRef {
+                note: child_view_note.clone(),
+                key: child_view_key.clone(),
+            },
+            filter: notarium_core::query::FieldFilterAstV1 {
+                version: 1,
+                predicate: notarium_core::query::Predicate::All(Vec::new()),
+            },
+            sort: None,
+            group_by: None,
+            limit: notarium_core::ports::PageLimit::new(20).unwrap(),
+        },
+        causal: CausalBasis::Await(Default::default()),
+    };
+    let pinned_lag_err = projector
+        .engine()
+        .query_view(pinned_child_space.clone(), view_query())
+        .await
+        .expect_err("project_root-pinned lagging cut view_page must fail closed instead of leaking parent project_folder_id");
+    assert_eq!(
+        pinned_lag_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    drop(pause_child_proj);
+    wait_projected(&fixture, &space).await;
+    let caught_up_view = projector
+        .engine()
+        .query_view(pinned_child_space, view_query())
+        .await
+        .expect("once projection catches up, pinned Keeper must read its own view_page");
+    assert_eq!(caught_up_view.source_folder.folder_id, child_proj_id);
+    assert_eq!(caught_up_view.source_project, Some(child_proj_id));
 
     search.shutdown().await;
     projector.shutdown().await.unwrap();

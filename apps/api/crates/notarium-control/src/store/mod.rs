@@ -526,16 +526,10 @@ impl ControlStore {
                     .after_connect(|connection, _| {
                         Box::pin(async move {
                             sqlx::raw_sql(
-                                "SET synchronous_commit TO on; SET search_path TO v1_control, pg_catalog",
+                                "SET synchronous_commit TO on; SET search_path TO v1_control, pg_catalog; SET statement_timeout TO '250ms'; SET idle_in_transaction_session_timeout TO '500ms'",
                             )
-                            .execute(&mut *connection)
+                            .execute(connection)
                             .await?;
-                            sqlx::query("SET statement_timeout TO '250ms'")
-                                .execute(&mut *connection)
-                                .await?;
-                            sqlx::query("SET idle_in_transaction_session_timeout TO '500ms'")
-                                .execute(connection)
-                                .await?;
                             Ok(())
                         })
                     })
@@ -569,15 +563,11 @@ impl ControlStore {
                     .acquire_timeout(read_acquire)
                     .after_connect(|connection, _| {
                         Box::pin(async move {
-                            sqlx::query("SET search_path TO v1_control, pg_catalog")
-                                .execute(&mut *connection)
-                                .await?;
-                            sqlx::query("SET statement_timeout TO '250ms'")
-                                .execute(&mut *connection)
-                                .await?;
-                            sqlx::query("SET idle_in_transaction_session_timeout TO '500ms'")
-                                .execute(connection)
-                                .await?;
+                            sqlx::raw_sql(
+                                "SET search_path TO v1_control, pg_catalog; SET statement_timeout TO '250ms'; SET idle_in_transaction_session_timeout TO '500ms'",
+                            )
+                            .execute(connection)
+                            .await?;
                             Ok(())
                         })
                     })

@@ -12,7 +12,7 @@ composition layers.
 provider tools. An external read PAT or OAuth token discovers 11 of the 27
 names, including full inspection of visible abilities. A write token
 discovers all 27. Invocation by name uses the same scope check. Authoring,
-editing and deleting ability notes (`.abilities/*.md`, `DocClass::Skill`) also
+editing and deleting ability notes (`DocClass::Skill`) also
 require live `Cap::AbilityWrite`.
 That capability requires a separate interactive attestation or a durable
 write-token opt-in, and is unavailable to chat runs and Keepers. See the
@@ -58,7 +58,8 @@ with an empty edge list.
 List cards and ability catalogs each have a 128 MiB budget for batched
 metadata. Cards count the encoded title, slug, tags, raw fields and view
 blocks. Bucketed tag lookups also check the candidate scan before loading
-each page, skipping view blocks during tag verification. Ability catalog
+each page, counting only tag and raw-field payloads and skipping card
+fields during tag verification. Ability catalog
 scans count the revision snapshots they load. A small `limit` can still
 require scanning a large set of candidates. If a batch exceeds its budget,
 the call fails with `BudgetExceeded` and returns no partial page. Narrow the
@@ -69,10 +70,10 @@ read them. Folder disclosures count the encoded JSON for each requested
 occurrence. `get_my_projects` checks each Space's project list and the
 combined JSON result across Spaces against the same 128 MiB limit.
 
-For committed `link_many` items, both the change log reader and the
-receipt lookup extract the required facts from each revision as it
-arrives. Raw and evaluated fields do not accumulate across the batch.
-Provider checks also retain only the fields needed to verify each source.
+Each committed link returns the source note ID and the exact revision
+created by that command. A retry reads the same result from the command
+receipt, even if a project change has since hidden the original log entry.
+Provider checks retain only the fields needed to verify each source.
 Checking a search candidate for provider access does not load the note body.
 
 When linking by stable ID, `link` and `link_many` can add the target title
@@ -81,8 +82,8 @@ contains invalid label markup, the link uses the ID alone. Retries preserve
 the original decision.
 
 `create_note` creates missing intermediate folders atomically with the note in
-one canonical command (`create_note_at`), requires an unused destination and
-accepts the legacy optional `versionToken`. `create_notes` commits each item
+one canonical command (`create_note_at`). The destination must be unused.
+Creation rejects `versionToken`. `create_notes` commits each item
 independently and returns outcomes in input order. Creation checks every
 generated link in the complete Markdown document. If a reference definition
 hides a generated wikilink, validation fails before that note commits.
@@ -93,15 +94,44 @@ stable ID when exactly one other committed item matches the title (a
 self-reference to the note being created remains authored by title). Otherwise,
 the link remains authored by title. The tool journals each item's link decision
 before the edit, so retries recover the same receipt even when another item
-later succeeds. Operational or rate-limit failures during link upgrades
+later succeeds. After a project boundary changes, external callers can
+retrieve the separate creation and link receipts with current write access
+to the recorded targets. New writes remain bound to the selected project.
+Operational or rate-limit failures during link upgrades
 propagate with `CommitEffect::Unknown` and `RetryAdvice::RetrySameCommand` so
 callers retry with the same key; a `linkError` on a successful item reports a
 deterministic domain failure of the link upgrade. This includes a replacement
 that Markdown would hide, in which case the original title links remain.
 Confirmed creation proposals persist the title links shown during review.
-Creation and move proposals check the full destination depth after resolving
-an optional project prefix. The 256-folder limit includes the project and
-its ancestors below the Space root.
+Explicit note targets also retain their observed project assignments. Preview
+shows these as `linkTargets`. Each new write verifies the assignments and
+checks the caller's access to the targets. Receipt replay checks current
+readability without rewriting the approved content.
+Creation and move proposals check the full destination depth. The 256-folder
+limit includes the project and its ancestors below the Space root. For
+creation, a live relative path takes precedence over a pasted project prefix
+under the caller's read grant. The destination must also pass the write check.
+For a project-scoped provider, `move_note` requires the visible project prefix
+and strips it before resolving the destination. A Space-wide provider uses
+a Space-relative path. The direct move journal keeps the starting folder ID
+and prefix length alongside the original slug digest. If the grant changes,
+the same command can retrieve its receipt after current authorization of the
+live note, destination and addressed path. It cannot start a new move under a
+different base. A fixed memory slot cannot be moved directly or offered as a move proposal.
+
+`project` accepts a Space slug for a marked root, or
+`<space>/<project-slug>` for any project in that Space. The project slug is
+unique across the Space regardless of folder depth. For example, a project
+at `Team/Docs` can have the handle `library/team-docs`. A bare Space slug
+fails if the root is unmarked. Omitting `project` leaves the session or chat
+binding in effect. An unbound session stays unbound when the root becomes a
+project. `get_my_projects` returns the short handle for the root and hides
+archived projects. Archive status leaves direct access, saved bindings,
+descendants and access checks unchanged. `rename_project` requires Space-wide
+write authority and accepts `slug`, `displayName`, or both. On the root it
+changes the logical name and slug while the folder keeps its empty path.
+`rename_folder` permits spelling-only leaf updates on non-root projects under
+Space-wide write authority and rejects folded-key changes.
 
 `start_session` resumes an existing flat session by `session.id`, finds or
 creates a session by unique `(owner, session.name)` (requiring an unnarrowed
@@ -112,13 +142,36 @@ with `abilitiesTruncated: true` if inventory bounds are exceeded after session
 commit), and an optional opaque server-side `abilitiesNextCursor` when
 additional abilities can be paged through `list_abilities`. Pass the returned
 `session.id` on subsequent calls to reuse the session's bound project and role.
-Folder listing,
-moves and renames resolve relative paths using the explicit project, then the
-project bound to the session.
+Folder listing, moves and renames resolve relative paths using the explicit
+project, then the project bound to the session. A missing cover's
+`folderPage.createWith` identifies the nearest writable project by its
+current handle and supplies a path relative to it. This hint is omitted when
+that project-relative path exceeds the tool input limit of 4096 UTF-8 bytes.
+
+Opening the selected project with `list_notes` lists its immediate folders
+and user documents across its visible subtree. Project searches and counts
+follow the same structural boundary. Search checks current membership before
+counting a hit toward the requested limit. For example, a Space-wide reader
+selecting `Team` can see notes in the nested project `Team/Docs`. A grant,
+provider or chat pinned to `Team` stops at that project's boundary. A reader
+pinned to `Docs` sees paths starting at `Docs` with the parent hidden.
+Ordinary folder browsing lists direct children. Project listings and
+counts omit folder covers, which have a separate `folderPage` entry. Covers
+remain searchable. Profile notes belong to the Space wherever they live.
+Root project queries also exclude personal memory, unbound root memory and
+Space abilities, even for a Space-wide reader. The folder selection excludes
+Space abilities on every page and when an explicit path names that service
+directory or one of its descendants. Ordinary Space browsing keeps those folders.
+
 `list_notes` and `list_abilities` share bounded per-instance server-side opaque
 continuation stores with per-principal quotas inside the global cap
 (`cursor_stale` on expiry, failover, or non-canonical tokens). `list_notes`
-binds caller authority, folder, filter criteria and projection cut;
+binds caller authority, folder, filter criteria and projection cut. Moving
+the selected folder or revising its visible ancestors invalidates the cursor
+even when all child folders have already been returned. The first page
+checks the direct children against the selected note page's cut. A concurrent
+rename or move can return `cursor_stale` even when the parent stays in place.
+Reopen the directory in that case.
 `list_abilities` binds caller authority, effective Space grants, egress target,
 resolved target Space/project, filter criteria, and Space `HistoryIncarnation`
 over live catalog reads. Both return `cursor_scope_mismatch` on same-Space
@@ -150,20 +203,37 @@ commit.
 `SystemAbilityCatalog` exposes the shipped `research` and `grooming` roles and
 their supporting skills. Supply the same decorated catalog to control inventory
 and provider disclosure. User-authored roles and skills are ordinary Markdown
-notes under `.abilities/*.md` (`DocClass::Skill`) living in a project folder, a
-Space root (Personal or Shared), or the singleton instance-wide Space
-(`SpaceKind::Instance`), with per-user suppression stored in `ability_mutes`.
-Each structural `.abilities/` folder enforces a 512-ability active cap
+notes under `.abilities/*.md` (`DocClass::Skill`) in a non-root project folder,
+a Space root (Personal or Shared), or the singleton instance-wide Space
+(`SpaceKind::Instance`). A project on the root has its own
+`.project-abilities/*.md` directory. Space abilities stay in `.abilities/`.
+Per-user suppression lives in `ability_mutes`. The public mute list includes
+only visible identities. Runtime selection checks the account's mute filter on
+each admitted ability, including skills that moved into scope during the read.
+Each ability directory enforces a 512-ability active cap
 atomically on write, `edit_ability` separates canonical content edits from
 per-user `muted` toggles and applies combined rename-plus-edit updates in one
 atomic canonical `RenameNote` command, and `start_session` validates role
 activation budgets and persists `active_role` atomically inside `StartEpisode`.
+A retry of a content edit checks the canonical receipt using a digest of
+the planned patch. For a committed edit the response uses the authorized
+result revision. The caller needs no access to the previous project's
+history, and the control journal stores no copy of the skill text.
 After `start_session` commits, a batch budget failure in an optional
 section preserves the session ID. The response identifies the affected
 section through `profile.truncated`, `role_unavailable`, `abilitiesTruncated`,
 `project.index.truncated` for child folders or
 `project.index.countsAvailable=false` for counts. A later call can load
-the section again.
+the section again. Project identity, folder, children and cover come from a
+single canonical snapshot. Counts can use a later projection cut after
+ordinary note writes. If a folder change such as a new project boundary or
+cover replacement intervenes, the response omits counts and `knownValues`
+and sets `countsAvailable=false`. A credential revocation prevents delivery.
+
+Project memory binds to the exact project folder ID and category. A new
+root-project slot uses `project-memory-<category>` so it can coexist with
+personal `memory-<category>` in the same folder. A root-project grant alone
+cannot access personal memory.
 
 An external caller can replay a committed `use_role` binding even if the
 catalog has grown too large to look up attached skills. The response includes
@@ -171,20 +241,27 @@ the pinned role instructions and sets `skillsUnavailable=true`. The two
 skill lists are empty. Initial activation still checks the budget before
 binding the role.
 
-Effective precedence is project, Space, Instance, then System; runtime
-activation pins exact canonical note revisions. Under in-app provider execution,
+Effective precedence is the selected project, Space, Instance, then System.
+Resolution skips ancestor projects. Runtime activation pins exact canonical
+note revisions. Under in-app provider execution,
 project-confined providers stay strictly inside their consented project (plus
 `Instance` and `System` abilities when `Skill` is consented) without reading
 Space-root `.abilities/`, unscoped `list_abilities` and bare-name or bare-ID
 lookups stay local to the primary Space, `Instance`, and `System`, and explicit
-foreign `space`, `project`, or `note:<space>:<id>` targets require Space-wide
-`Skill` consent and stage branch taint plus `skill_spaces` witness before
-probing the foreign catalog (settling them on `Ok` or `commits_on_error` /
-foreign cursor incarnation drift and rolling back cleanly on transient
-failures). Directory browsing uses canonical folder paths and cover notes.
+foreign `space`, `project`, or `note:<space>:<id>` targets (and episodes
+carrying a foreign `project_hint`, inspected via Control-only
+`episode_project_hint` before any foreign catalog lookup) require Space-wide
+`Skill` consent and record branch taint plus coarse `class_scopes(Skill)` /
+`folder_scopes` post-admission (keeping them on `Ok` or `commits_on_error` and
+discarding them on uncommitted transient or authentication failures). Directory
+browsing uses canonical folder paths and cover notes, and `ViewResult` carries
+`source_folder` and `source_project` (rejected fail-closed on lagging cuts when
+a `project_root`-pinned caller's recorded folder does not match the pin) so
+project drift records coarse `folder_scopes`.
 Unscoped `search` and `recall` (without `project` or an episode `project_hint`)
-stay scoped to the caller's single current Space (pinned Space for runs/Keepers,
-personal Space for external callers), matching `list_notes` and `list_abilities`;
+stay scoped to the caller's single default Space (pinned Space for runs/Keepers,
+Personal Space or sole project-pinned Space for external callers), matching
+`list_notes`, folder operations, and `list_abilities`;
 explicitly targeting a consented foreign `project` crosses the Space boundary
 and commits branch taint. Search, recall and detailed note views
 delegate to the injected ports. Recall budgets apply to approved chunks, with
@@ -194,17 +271,40 @@ credential and Space visibility before returning results. Provider results also
 require consent for the actual source and its project placement; reading
 instance-level abilities from `SpaceKind::Instance` is exempt from cross-space
 branch taint while still enforcing `DocClass::Skill` egress consent. Under
-`InAppProvider`, read and egress helpers in `corpus.rs` uniformly collapse
-hidden disclosure/consent failures (`ClassEgressForbidden`,
-`ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
-`Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
-Primary-Space preflight rejections leave empty error egress (preserving
-`edit_note` body-read witnesses), consented foreign-Space rejections roll back
-partial witnesses to a single Space-level witness (`space_metadata`,
-`space_projects`, or `skill_spaces`) with external-read taint, and transient
-operational errors roll back pre-error egress at the single tool exit unless
-completed-read egress was explicitly preserved.
-Encrypted notes are excluded from both surfaces.
+`InAppProvider`, `ToolRegistry::call` enforces a single conservative exit
+chokepoint: hidden disclosure/consent failures (`ClassEgressForbidden`,
+`ProviderConsentRequired`, `AccessDenied`, `Provider::Unavailable`) collapse to
+`ResourceNotFound` via `corpus::provider_hidden` (preserving `SpaceReadOnly`
+where non-hidden). Preflight candidate filtering isolates untainted probes via
+`with_preflight_taint()`; coarse `class_scopes` and `folder_scopes` are recorded
+strictly post-admission, and exact `disclosed_notes` are recorded only on `Ok`
+content disclosures (`get_note`, `search`, `recall`, `preview_proposal`, prompt
+references, `get_ability`, `use_role`, `use_skill`). Directory and view
+listings (`list_notes`, `query_view`) record coarse `class_scopes` and
+`folder_scopes` without inserting every listed card into `disclosed_notes`.
+A monotonic `ToolEffectState` lattice (`None < PlanCached < ReplayedCommitted <
+CommittedNew`) distinguishes cached journal plans from committed canonical
+mutations. On `Err`, uncommitted transient and authentication errors discard
+pending egress and taint; `PendingTaint::commits_on_error` domain errors or
+committed mutations keep conservative post-admission `class_scopes` and
+`folder_scopes`, clear `disclosed_notes`, and commit admitted taint with zero
+post-error RPC settlement. `get_note` accepts an optional `space` selector for
+unambiguous lookup when the same `NoteId` appears across Spaces. Tool display
+text is rendered header-first (`noteId`, `spaceId`, `folderId`, `projectId`,
+`versionToken`, `nextCursor`, `abilitiesNextCursor`, `truncated`, plus fixed-size
+atomic identifiers/tokens of nested `folderPage` and `activeRole`) before
+variable-length metadata (`path`, `title`, `degraded`, `nextAction`), content,
+or item tails; display budgeting truncates only free-text string fields (while
+keeping generated `[nota view]` and `## <noteId>` lines atomic), shrinks
+structured collections (`items`, `notes`, `abilities`, `results`, `projects`,
+`sources`, `skills`, `folders`) by whole elements, and budgets JSON tool error
+replies atomically so truncation never emits malformed JSON, severs atomic
+tokens, or skips unseen paginated items.
+`DomainError::AuthenticationFailed` is excluded from
+`PendingTaint::commits_on_error`, and both `AgentRunSupervisor` and
+`KeeperTurn` abort immediately instead of returning a tool error reply to the
+model. Scope overflow fails closed with `BudgetExceeded`. Encrypted notes are
+excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text
 within a run's pinned Space under the same provider, project and class consent
@@ -270,8 +370,19 @@ returns `PathConflict`.
 
 For `link` and `link_many`, the preview identifies the source revision and
 the intended target from metadata. Preparing a batch does not require
-parsing up to 100 source documents for link placement. At confirmation,
-Canonical checks that the inserted link would be visible in the Markdown.
+parsing up to 100 source documents for link placement. If a ready step no
+longer matches its source revision or project assignments, the whole preview
+fails. Only items rejected while preparing the plan appear as rejected items.
+Previews check all stable endpoints together per Space, including links inside
+creation proposals. A move or creation preview requires the same Space
+sequence across its source, destination and link checks. Previewing a
+changed source revision returns a revision conflict.
+After a folder transfer, retries of note edits, moves, renames and links
+can recover a completed receipt under current authorization even if the
+caller cannot read an earlier revision. A patch, file name or link title
+digest can identify an existing command but cannot supply new content.
+At confirmation, Canonical checks that the inserted link would be visible in
+the Markdown.
 For example, an unclosed code fence can cause `validation_failed` and leave
 the source unchanged. A batch reports this failure on the affected item.
 
@@ -280,16 +391,23 @@ sentinel framing inside message text, are read via `ChatPort::read_chat_proposal
 under interactive `DirectHuman` personal-owner authority (separate from
 `ChatPort::read_chat`, which reads chat entries), and are verified at commit by
 canonical storage.
+For a create or move, preview and confirmation check the destination path
+and the entire ancestor chain recorded by the proposal. A reviewer whose
+access has narrowed to part of that chain must request a new proposal.
+Both checks reject a previously missing path component created independently.
+A later step may reuse an unchanged prefix created by the same proposal.
+The displayed destination for a create remains relative to its project.
 Confirmation identifies its thread, entry and digest, and enforces the typed
 canonical effect kind recorded on the proposal row. Control revalidates
 the credential independently for read and write, so reading the tainted
-branch cannot taint the write context. Under `InAppProvider`, proposal
-preparation verifies live provider consent before reading target bodies or
-titles, stages taint (including external taint when a foreign Space was
-targeted or observed) on the per-call auth context so the single tool exit
-commits taint and Space-level witnesses on `Ok` or `commits_on_error` domain
-rejections while rolling back cleanly on transient failures, and validates
-previews and proposal envelope size inside the rollback boundary. Canonical storage checks the exact
+branch cannot taint the write context. Under `InAppProvider`, proposal preparation verifies live provider consent
+before reading target bodies or titles, records disclosed edit previews in
+`disclosed_notes`, stages admitted taint (including external taint when a
+foreign Space was targeted or observed) on the per-call auth context so the
+single `ToolRegistry::call` exit commits admitted scope and taint on `Ok` or
+`commits_on_error` domain rejections while discarding cleanly on transient and
+authentication failures, and validates previews and proposal envelope size
+before returning. Canonical storage checks the exact
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.
 Applying a proposal requires no provider call. Revocation covers the
@@ -319,17 +437,20 @@ before cancelling that specific run, while `rollback_run` performs
 stop-and-drain for an authorized local active run.
 
 Provider dispatch rechecks every canonical source referenced by the prompt
-alongside the branch's monotonic `BranchEgressScope` (accumulated disclosed
-document classes, project confinement and bounded note/folder egress witnesses).
-Admission uses current membership, document classes, source projects and the
-selected provider's consent. A note disclosure binds the note class and nearest
-project at disclosure; moving a note can invalidate its prior disclosures even
-when its revision and bytes stay the same. If admission fails, choose an
-authorized provider or an earlier clean branch. Redaction stamps
-`chat_entries.redacted_at_seq` and invalidates all descendant `Compaction`
-summaries on the branch, while provider egress verifies that no derived entry
-has an ancestor redacted after its `created_space_seq` rather than traversing
-per-edge provenance proofs.
+alongside the branch's monotonic 4-field `BranchEgressScope` (`class_scopes`,
+`folder_scopes`, `disclosed_notes`, `system_ability`).
+Admission uses current membership, document classes, live note/project
+placements (via `ProviderEgressLease::verified_disclosed_notes()`), `Active`
+lifecycle, and the selected provider's consent. Moving a disclosed note from
+project `P1` to `P2` blocks dispatch under a `project_only(P1)` provider while
+remaining valid under an authorized Space-wide provider; moving, renaming, or
+deleting unrelated notes or folders never invalidates the branch. If admission
+fails, choose an authorized provider, start a new thread, or fork from an
+earlier clean entry (compaction inherits `BranchEgressScope` monotonically).
+Redaction stamps `chat_entries.redacted_at_seq` and invalidates all descendant
+`Compaction` summaries on the branch, while provider egress verifies that no
+derived entry has an ancestor redacted after its `created_space_seq` rather
+than traversing per-edge provenance proofs.
 Automatic compaction records `compacts_through` on the `Compaction` entry and
 keeps newer turns in the next prompt using a pure `select_compaction_cut`
 selector that preserves tool-call/result groups and skips prior checkpoints.
@@ -458,7 +579,9 @@ permission fences and calendar behavior. The
 registry and runtimes with SQLite and PostgreSQL 16 storage and offline
 loopback providers. The project-scoped MCP tests run the projection and
 search engines against SQLite and PostgreSQL 16, then check listing, inline
-views, search and recall after canonical writes. Fault-injection fixtures exercise retries
+views, search and recall after canonical writes. Session tests pause between
+the canonical snapshot and the projection read, and check the messages sent
+to a loopback provider by bound and unbound chats. Fault-injection fixtures exercise retries
 and lost acknowledgements. Canonical and control tests cover database receipts,
 storage schemas and recovery. HTTP transport and production cluster authority have separate
 integration requirements.

@@ -89,13 +89,13 @@ macro_rules! tools {
 }
 
 tools! {
-    StartSession("start_session", "Start or resume a session and load workspace context.", Context, false),
+    StartSession("start_session", "Start or resume a session. Select a project by space/slug or a root project by space.", Context, false),
     ListAbilities("list_abilities", "List visible roles and skills.", Ability, false),
     UseRole("use_role", "Activate a role and load its instructions and skills.", Ability, false),
     UseSkill("use_skill", "Load instructions from an effective skill.", Ability, false),
     Whoami("whoami", "Inspect your current workspace access.", Context, false),
-    GetMyProjects("get_my_projects", "List the projects you can access.", List, false),
-    ListNotes("list_notes", "List notes and folders at a workspace path.", List, false),
+    GetMyProjects("get_my_projects", "List visible, unarchived projects and their handles.", List, false),
+    ListNotes("list_notes", "List child folders and notes. Opening a project includes notes in its visible subtree.", List, false),
     Search("search", "Search visible notes.", Search, false),
     GetNote("get_note", "Read a note and its current revision.", Read, false),
     Recall("recall", "Collect related note context within a token budget.", Search, false),
@@ -115,7 +115,7 @@ tools! {
     RenameNote("rename_note", "Change the title of a note.", Mutation, true),
     MoveFolder("move_folder", "Move a folder within its Space.", Mutation, true),
     RenameFolder("rename_folder", "Rename a workspace folder.", Mutation, true),
-    RenameProject("rename_project", "Rename a project and update its handle.", Mutation, true),
+    RenameProject("rename_project", "Change a project's slug, display name, or both.", Mutation, true),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -264,7 +264,11 @@ impl ToolName {
                 opt("cursor", cursor()),
                 opt("limit", integer(1, 100)),
             ],
-            GetNote => vec![req("ref", key()), opt("responseFormat", response_format())],
+            GetNote => vec![
+                req("ref", key()),
+                opt("space", key()),
+                opt("responseFormat", response_format()),
+            ],
             Search => vec![
                 req("query", byte_string(1, 4096)),
                 opt("project", key()),
@@ -281,11 +285,7 @@ impl ToolName {
             ],
             CreateNote => {
                 let mut fields = note_input(true);
-                fields.extend([
-                    req("project", key()),
-                    opt("folderPage", Input::True),
-                    opt("versionToken", cursor()),
-                ]);
+                fields.extend([req("project", key()), opt("folderPage", Input::True)]);
                 fields
             }
             CreateNotes => vec![
@@ -354,8 +354,11 @@ impl ToolName {
             ],
             RenameProject => vec![
                 req("project", key()),
-                req("slug", key()),
-                opt("displayName", key()),
+                opt("slug", key()),
+                opt(
+                    "displayName",
+                    byte_string(1, notarium_core::ports::MAX_PROJECT_DISPLAY_NAME_BYTES),
+                ),
             ],
             Link => link_tool_fields(),
             LinkMany => vec![req("links", array(object(link_tool_fields()), 1, 100))],
@@ -363,6 +366,10 @@ impl ToolName {
         let mut fields = fields;
         fields.push(opt("session", Input::Episode));
         match self {
+            RenameProject => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::AnyOfRequired(&["slug", "displayName"]),
+            },
             Link => Input::ConstrainedObject {
                 fields,
                 rule: ObjectRule::OneOfRequired(&["to", "toTitle"]),
@@ -850,7 +857,7 @@ impl Input {
             }
             Self::Episode => json!({
                 "type":"string",
-                "pattern":"^(ses_[0-9a-f]{32}|ses_[A-Za-z0-9_-]{12}|[A-Za-z0-9_-]{12}|[0-9a-fA-F]{16})$"
+                "pattern":"^ses_[0-9a-f]{32}$"
             }),
             Self::Choice(values) => json!({"type":"string","enum":values}),
             Self::Integer { min, max } => json!({"type":"integer","minimum":min,"maximum":max}),
@@ -1027,8 +1034,10 @@ fn integer(min: i64, max: i64) -> Input {
 fn key() -> Input {
     string(1, 1024)
 }
+pub(super) const MAX_PATH_BYTES: usize = 4096;
+
 fn path() -> Input {
-    byte_string(0, 4096)
+    byte_string(0, MAX_PATH_BYTES)
 }
 fn cursor() -> Input {
     string(1, 4096)
@@ -1109,14 +1118,22 @@ mod tests {
     }
 
     #[test]
-    fn names_and_structures_keep_legacy_identity_and_reject_other_fields() {
-        let mut args = json!({"ref":"ABCDEF012345", "title":"New", "session":"ses_A0b1C2d3E4_-"});
+    fn tools_validate_selectors_and_reject_unknown_fields() {
+        assert!(
+            ToolName::CreateNote
+                .validate(&mut json!({
+                    "project":"a/b","body":"New", "versionToken":"ignored"
+                }))
+                .is_err()
+        );
+        let v1_session = "ses_0123456789abcdef0123456789abcdef";
+        let mut args = json!({"ref":"nt_0123456789abcdef0123456789abcdef", "title":"New", "session":v1_session});
         ToolName::RenameNote.validate(&mut args).unwrap();
         args["fileName"] = json!("new");
         assert!(ToolName::RenameNote.validate(&mut args).is_err());
         assert!(
             ToolName::GetAbility
-                .validate(&mut json!({"ref":"ab12","session":"ses_A0b1C2d3E4_+"}))
+                .validate(&mut json!({"ref":"ab12","session":"ses_A0b1C2d3E4_-"}))
                 .is_err()
         );
         assert!(
@@ -1154,12 +1171,17 @@ mod tests {
         );
         assert!(
             ToolName::StartSession
-                .validate(&mut json!({"session":{"id":"ses_A0b1C2d3E4_-","name":"alpha"}}))
+                .validate(&mut json!({"session":{"id":v1_session,"name":"alpha"}}))
                 .is_err()
         );
         ToolName::StartSession
-            .validate(&mut json!({"session":{"id":"ses_A0b1C2d3E4_-"}}))
+            .validate(&mut json!({"session":{"id":v1_session}}))
             .unwrap();
+        assert!(
+            ToolName::StartSession
+                .validate(&mut json!({"session":{"id":"ses_A0b1C2d3E4_-"}}))
+                .is_err()
+        );
         ToolName::StartSession
             .validate(&mut json!({"session":{"name":"alpha"}}))
             .unwrap();

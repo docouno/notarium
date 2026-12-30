@@ -242,13 +242,20 @@ impl ControlService {
             (key, home, order_sets_out, precheck)
         };
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision, saved) = budget.run(async {
+        let (revision, saved, replayed) = budget.run(async {
             let owner = self.context_manager(tx.inner_mut(), &ctx).await?;
-            if let Some(replay) = command.replay::<ContextScopeInfo>(tx.inner_mut()).await? {
+            if let Some((revision, saved)) = command.replay::<ContextScopeInfo>(tx.inner_mut()).await? {
                 let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
                 let key = scope_key(&owner, &scope)?;
                 Self::context_scope_grant_ok(&auth, &scope, &key)?;
-                return Ok(replay);
+                let expected_changed = expected.checked_next()?;
+                if saved.value.scope != scope
+                    || saved.value.revision != expected_changed
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                return Ok((revision, saved, true));
             }
             let key = scope_key(&owner, &scope)?;
             if key != pre_key {
@@ -332,12 +339,17 @@ impl ControlService {
             let revision = self.bump_context_spaces(tx.inner_mut(), &owner, &spaces).await?;
             let saved = SavedResult { value: ContextScopeInfo { scope, revision: changed }, events: vec![] };
             command.save(tx.inner_mut(), revision, &saved, self.clock.now_ms()?).await?;
-            Ok((revision, saved))
+            Ok((revision, saved, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
 }

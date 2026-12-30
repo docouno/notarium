@@ -1734,3 +1734,114 @@ fn matches_file_metadata_rejects_file_renamed_after_open() {
         "file renamed away after open must fail file_name_matches / still_names"
     );
 }
+
+pub(crate) fn oversized_slot_target() -> PathBuf {
+    // The target is 32,716 bytes, but its sibling with a 64-digit ID needs 32,792.
+    let mut path: PathBuf = std::iter::repeat_n("a".repeat(231), 141).collect();
+    path.push("x.md");
+    assert_eq!(path.as_os_str().len(), 32_716);
+    assert!(validate_relative_path(&path).is_ok());
+    path
+}
+
+#[test]
+fn operation_slot_and_publication_path_reject_oversized_stage_slot() {
+    let fixture = Fixture::new();
+    #[cfg(unix)]
+    let roots = fixture.open();
+    #[cfg(unix)]
+    let vault = roots.vault().unwrap();
+    #[cfg(windows)]
+    let vault = fixture.open_vault();
+    let path = oversized_slot_target();
+    assert!(VaultDir::operation_slot(&path, &"0".repeat(64)).is_err());
+    let err = vault.validate_publication_path(&path).unwrap_err();
+    assert!(err.raw_os_error().is_none());
+    assert_eq!(err.kind(), io::ErrorKind::InvalidFilename);
+}
+
+#[cfg(unix)]
+pub(crate) fn target_near_path_max(root: &Path, prefix: &str) -> PathBuf {
+    // Leave room for the note but not its 80-byte staging name.
+    let mut path = PathBuf::from(prefix);
+    let limit = libc::PATH_MAX as usize - root.as_os_str().len() - 1;
+    while path.as_os_str().len() < limit - 64 {
+        let remaining = limit - 64 - path.as_os_str().len();
+        path.push("d".repeat(remaining.saturating_sub(1).clamp(1, 200)));
+    }
+    path.push("x.md");
+    assert!(validate_relative_path(&path).is_ok());
+    assert!(path.parent().unwrap().components().count() <= notarium_core::model::MAX_FOLDER_DEPTH);
+    assert!(path.as_os_str().len() < limit);
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn withdrawal_rejects_an_unreadable_stage_before_renaming_the_target() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let target = target_near_path_max(&fixture.vault, "notes");
+    let slot = VaultDir::operation_slot(&target, &"0".repeat(64)).unwrap();
+    let parent = target.parent().unwrap();
+    fs::create_dir_all(fixture.vault.join(parent)).unwrap();
+    fs::write(fixture.vault.join(&target), b"keep").unwrap();
+    let original = vault.read(&target, 16).unwrap().unwrap();
+    let err = vault.withdraw(&target, &slot, &original.stamp).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+    let dir = vault.open_dir(parent).unwrap();
+    assert_eq!(
+        dir.read(target.file_name().unwrap()).unwrap(),
+        original.bytes
+    );
+    assert_eq!(
+        dir.symlink_metadata(slot.file_name().unwrap())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_generation_dir_cleanup_refuses_swapped_inode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let space_dir = "vault-notes-swaptest".to_owned();
+    let gen_dir = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+    let prepared = super::PreparedGenerationDir::prepare(
+        roots.private_dir(),
+        space_dir.clone(),
+        gen_dir.clone(),
+    )
+    .unwrap();
+    let gen_path = fixture.data.root().join(&space_dir).join(&gen_dir);
+    assert!(gen_path.is_dir());
+
+    // Replace the generation directory with a brand-new empty directory at the
+    // exact same path (different inode). cleanup_empty must refuse to delete it.
+    let backup = fixture.data.root().join(&space_dir).join("moved-orig");
+    fs::rename(&gen_path, &backup).unwrap();
+    fs::create_dir(&gen_path).unwrap();
+    fs::set_permissions(&gen_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    prepared.cleanup_empty(roots.private_dir());
+    assert!(
+        gen_path.is_dir(),
+        "cleanup_empty must never delete a directory whose inode changed"
+    );
+
+    // Restoring the original inode (even with widened mode 0755) allows cleanup_empty
+    // to remove our own empty directory cleanly.
+    fs::remove_dir(&gen_path).unwrap();
+    fs::rename(&backup, &gen_path).unwrap();
+    fs::set_permissions(&gen_path, fs::Permissions::from_mode(0o755)).unwrap();
+    prepared.cleanup_empty(roots.private_dir());
+    assert!(
+        !gen_path.exists(),
+        "cleanup_empty must remove the original self-created directory even after mode drift"
+    );
+}

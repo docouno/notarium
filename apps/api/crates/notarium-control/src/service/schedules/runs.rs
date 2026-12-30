@@ -324,7 +324,7 @@ impl ControlService {
                     claimed_schedule_revision: row.revision,
                     reserved_next_slot: next_slot,
                     approved_skills: row.approved_skills.clone(),
-                    keeper_log_id: Some(log_id.to_string()),
+                    keeper_log_id: log_id.to_string(),
                     keeper_project_folder_id: scope.project.map(|project| project.folder_id.to_string()),
                     status: "claimed".into(),
                     started_at: now,
@@ -356,7 +356,12 @@ impl ControlService {
                     return Err(err);
                 }
             };
-            self.commit_revocations(tx, &write_budget, &enqueued).await?;
+            if claimed_at.is_none() && enqueued.is_empty() {
+                write_budget.rollback_tx(tx).await;
+            } else {
+                self.commit_revocations(tx, &write_budget, &enqueued)
+                    .await?;
+            }
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;
             if let (ScheduleClaim::Claimed { context, .. }, Some(claimed_at)) =
@@ -406,7 +411,11 @@ impl ControlService {
                 return Err(err);
             }
         };
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if enqueued.is_empty() {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
         self.flush_pending_events(&budget, &events, &enqueued)
             .await?;
         Ok(receipt)

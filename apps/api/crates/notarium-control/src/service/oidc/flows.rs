@@ -44,6 +44,7 @@ pub(super) struct Flow {
     redirect: String,
     config: [u8; 32],
     browser: [u8; 32],
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub bound: Option<BoundUser>,
     pub expires: i64,
     created: i64,

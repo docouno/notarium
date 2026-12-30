@@ -12,10 +12,10 @@ use notarium_core::{
     model::{FolderRef, HistoryScope, NoteRef},
     ports::{
         AccountContext, CallBudget, Cancellation, MemoryTarget, MemoryTargetSnapshot, PortFuture,
-        ResolvedMemoryTarget, SpaceContext,
+        SpaceContext,
         catalog::{
             AbilitySummary, CatalogDisclosure, CatalogFolder, CatalogNote, CatalogSpace,
-            ControlCatalogPort, EnsureCatalogSpace, ScheduleAbilityLease,
+            ControlCatalogPort, EnsureCatalogSpace, FolderWriteCheck, ScheduleAbilityLease,
         },
         control::*,
         provider::{
@@ -126,9 +126,10 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
     fn projects(
         &self,
         ctx: SpaceContext,
+        visibility: ProjectVisibility,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
-        self.owned.projects(ctx, page)
+        self.owned.projects(ctx, visibility, page)
     }
 
     fn project(&self, ctx: SpaceContext, project: FolderRef) -> PortFuture<'_, ProjectInfo> {
@@ -137,6 +138,10 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
 
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
         self.owned.project_by_slug(ctx, slug)
+    }
+
+    fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo> {
+        self.owned.root_project(ctx)
     }
 
     fn list_space_abilities(
@@ -166,6 +171,14 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
             }
             other => self.owned.ability_summary(ctx, other),
         }
+    }
+
+    fn locate_ability_summaries(
+        &self,
+        ctx: AccountContext,
+        note: NoteId,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        self.owned.locate_ability_summaries(ctx, note)
     }
 
     fn ability_summaries(
@@ -316,10 +329,10 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        expected: RevisionId,
-    ) -> PortFuture<'_, ()> {
+        check: FolderWriteCheck,
+    ) -> PortFuture<'_, bool> {
         self.owned
-            .authorize_folder_subtree_write(ctx, folder, expected)
+            .authorize_folder_subtree_write(ctx, folder, check)
     }
 
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {
@@ -334,8 +347,8 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         self.owned.visible_notes_batch(ctx, notes)
     }
 
-    fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
-        self.owned.locate_note(ctx, note)
+    fn locate_notes(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, Vec<CatalogNote>> {
+        self.owned.locate_notes(ctx, note)
     }
 
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder> {
@@ -393,16 +406,6 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
             .change_lifecycle(budget, identity, scope, lifecycle)
     }
 
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: MemoryTarget,
-        category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget> {
-        self.owned
-            .resolve_or_ensure_memory_target(ctx, target, category)
-    }
-
     fn inspect_memory_target(
         &self,
         ctx: AccountContext,
@@ -456,6 +459,15 @@ impl ProviderEgressLease for SystemEgressLease {
 
     fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
         self.inner.verified_spaces()
+    }
+
+    fn verified_disclosed_notes(
+        &self,
+    ) -> &std::collections::BTreeMap<
+        notarium_core::model::NoteRef,
+        notarium_core::ports::ResolvedDisclosedNote,
+    > {
+        self.inner.verified_disclosed_notes()
     }
 
     fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {

@@ -494,35 +494,24 @@ impl Drop for RetirementHandoff {
 /// Owns a provisionally registered S3 publication until the last uploader or writer
 /// releases it. SQL removes the discard intent atomically when that publication wins.
 #[derive(Debug)]
-pub(crate) struct PublicationDiscard {
+struct PublicationDiscard {
     store: crate::CanonicalStore,
-    scope: HistoryScope,
-    epoch: LeaseEpoch,
-    publication: String,
+    pin: Arc<ReusePin>,
     armed: AtomicBool,
+    registration_confirmed: AtomicBool,
     selected_for_bind: AtomicBool,
 }
 
-impl PublicationDiscard {
-    pub(crate) async fn finish(&self) -> Result<(), PortError> {
-        if self.armed.load(Ordering::Acquire) {
-            self.store
-                .discard_publication(&self.scope, self.epoch, &self.publication)
-                .await?;
-            self.armed.store(false, Ordering::Release);
-        }
-        Ok(())
-    }
+#[cfg(test)]
+tokio::task_local! {
+    static INLINE_RETIREMENTS: std::cell::Cell<usize>;
 }
 
 impl Drop for PublicationDiscard {
     fn drop(&mut self) {
         if self.armed.load(Ordering::Acquire) {
-            self.store.schedule_retirements(
-                &self.scope,
-                self.epoch,
-                vec![self.publication.clone()],
-            );
+            self.pin.release();
+            self.store.schedule_drop_retirement(self);
         }
     }
 }
@@ -613,10 +602,6 @@ pub struct StagedBlobTicket {
 }
 
 impl StagedBlobTicket {
-    pub(crate) fn discard(&self) -> Option<Arc<PublicationDiscard>> {
-        self.discard.clone()
-    }
-
     /// Only a confirmed outer commit can release a pin or settle a winning private upload.
     /// A successful command may have bound another publication of this digest.
     pub(crate) fn confirm_publication(&self) {
@@ -627,6 +612,7 @@ impl StagedBlobTicket {
             && discard.selected_for_bind.load(Ordering::Acquire)
         {
             discard.armed.store(false, Ordering::Release);
+            discard.pin.release();
         }
     }
 
@@ -1519,7 +1505,28 @@ impl crate::CanonicalStore {
             }
         }
 
-        let unique_stagings = DeferredLocalStaging::dedup_unique(remaining);
+        // A bulk command can contain thousands of files. Close each window
+        // after fdatasync while retaining the pinned directories and cleanup
+        // guards. Publication still starts only after the entire batch syncs.
+        const OPEN_WINDOW: usize = 128;
+        let mut unique = DeferredLocalStaging::dedup_unique(remaining);
+        if unique.len() + preopened.len() <= OPEN_WINDOW {
+            return self.sync_staging_window(unique, preopened).await;
+        }
+
+        let mut synced = self.sync_staging_window(Vec::new(), preopened).await?;
+        while !unique.is_empty() {
+            let window = unique.split_off(unique.len().saturating_sub(OPEN_WINDOW));
+            synced.extend(self.sync_staging_window(window, Vec::new()).await?);
+        }
+        Ok(synced)
+    }
+
+    async fn sync_staging_window(
+        &self,
+        unique_stagings: Vec<DeferredLocalStaging>,
+        preopened: Vec<PreparedLocalStagingEntry>,
+    ) -> Result<Vec<PreparedLocalStagingEntry>, PortError> {
         let mut entries = if unique_stagings.is_empty() {
             preopened
         } else if unique_stagings.len() <= 8 {
@@ -1801,7 +1808,8 @@ impl crate::CanonicalStore {
                     .await
             }
             BlobBackendDriver::S3(s3) => {
-                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, None)).await
+                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, None, None))
+                    .await
             }
         }
     }
@@ -1814,9 +1822,27 @@ impl crate::CanonicalStore {
         epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
     ) -> Result<StagedBlobTicket, PortError> {
-        self.stage_blob_for_batch(scope, epoch, prepared).await
+        self.stage_blob_for_batch(scope, epoch, prepared, None)
+            .await
     }
+}
 
+#[derive(Clone)]
+pub(crate) enum StagingGuard {
+    Effect(notarium_core::ports::AuthorityGuard),
+    Archive(crate::peers::archive_import::ArchiveCommitAuthority),
+}
+
+impl StagingGuard {
+    fn check(&self) -> Result<(), PortError> {
+        match self {
+            Self::Effect(guard) => guard.check(),
+            Self::Archive(authority) => authority.check(),
+        }
+    }
+}
+
+impl crate::runtime::CanonicalStore {
     /// Stages a prepared CAS payload for execution inside `WriteBatchActor`, deferring local
     /// publication to the batch's coalesced Wave A before directory `fsync` and SQL `COMMIT`.
     pub(crate) async fn stage_blob_for_batch(
@@ -1824,9 +1850,16 @@ impl crate::CanonicalStore {
         scope: &HistoryScope,
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
+        effect: Option<&notarium_core::ports::AuthorityGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
-        self.stage_blob_for_batch_with_sql_budget(scope, active_epoch, prepared, None)
-            .await
+        self.stage_blob_for_batch_with_sql_budget(
+            scope,
+            active_epoch,
+            prepared,
+            None,
+            effect.cloned().map(StagingGuard::Effect),
+        )
+        .await
     }
 
     /// A longer transfer deadline must not extend the transactions that
@@ -1837,7 +1870,11 @@ impl crate::CanonicalStore {
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
         sql_budget: Option<&CallBudget>,
+        guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
+        if let Some(guard) = &guard {
+            guard.check()?;
+        }
         self.inner
             .check_writer_epoch(&scope.space_id, active_epoch)?;
         if prepared.codec != self.blob_codec() {
@@ -1866,14 +1903,22 @@ impl crate::CanonicalStore {
                         .is_some_and(|w| w.active_sqlite_ops_count() >= 32)
                     && crate::runtime::IMPORT_BLOCKING.try_with(|_| ()).is_err();
 
-                let deferred = if presync_in_phase1 {
+                let presynced_guard = presync_in_phase1
+                    .then(|| local.try_acquire_presynced_slot())
+                    .flatten();
+                let deferred = if presynced_guard.is_some() {
                     let local_cl = Arc::clone(local);
                     let space_cl = scope.space_id.clone();
                     let pub_cl = pub_id.clone();
                     let frame_cl = Arc::clone(&frame);
                     let (item_dirs, temp_file) = self
                         .run_local_cas_blocking("local_presync_join", move || {
-                            local_cl.stage_physical_file_deferred(&space_cl, &pub_cl, &frame_cl)
+                            local_cl.write_staging_file(
+                                &space_cl,
+                                &pub_cl,
+                                &frame_cl,
+                                presynced_guard,
+                            )
                         })
                         .await??;
                     DeferredLocalStaging::new_presynced(
@@ -1912,8 +1957,15 @@ impl crate::CanonicalStore {
                 })
             }
             BlobBackendDriver::S3(s3) => {
-                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, sql_budget))
-                    .await
+                Box::pin(self.stage_owned_s3_blob(
+                    s3,
+                    scope,
+                    active_epoch,
+                    prepared,
+                    sql_budget,
+                    guard,
+                ))
+                .await
             }
         }
     }
@@ -1981,30 +2033,26 @@ impl crate::CanonicalStore {
         epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
         sql_budget: Option<&CallBudget>,
+        guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
+        let publication = new_prefixed_hex_id("pub_")?;
         let discard = Arc::new(PublicationDiscard {
             store: self.clone(),
-            scope: scope.clone(),
-            epoch,
-            publication: new_prefixed_hex_id("pub_")?,
+            pin: self
+                .inner
+                .reused_publications
+                .pin(scope, epoch, &publication),
             armed: AtomicBool::new(false),
+            registration_confirmed: AtomicBool::new(false),
             selected_for_bind: AtomicBool::new(false),
         });
-        let staged = self
-            .stage_s3_publication(s3, scope, epoch, prepared, discard.clone(), sql_budget)
-            .await;
-        match staged {
-            Ok(mut ticket) => {
-                if discard.armed.load(Ordering::Acquire) {
-                    ticket.discard = Some(discard);
-                }
-                Ok(ticket)
-            }
-            Err(error) => {
-                discard.finish().await?;
-                Err(error)
-            }
+        let mut ticket = self
+            .stage_s3_publication(s3, prepared, discard.clone(), sql_budget, guard)
+            .await?;
+        if discard.armed.load(Ordering::Acquire) {
+            ticket.discard = Some(discard);
         }
+        Ok(ticket)
     }
 
     pub(crate) fn retirement_handoff(
@@ -2024,34 +2072,23 @@ impl crate::CanonicalStore {
         }
     }
 
-    async fn discard_publication(
-        &self,
-        scope: &HistoryScope,
-        epoch: LeaseEpoch,
-        publication: &str,
-    ) -> Result<(), PortError> {
-        match self
-            .drive_retirement_to_completion(scope, epoch, publication)
-            .await
-        {
-            // A successful bind removed the provisional discard in the same transaction.
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
-            result => result,
-        }
-    }
-
     async fn stage_s3_publication(
         &self,
         s3: &S3BlobStore,
-        scope: &HistoryScope,
-        active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
         discard: Arc<PublicationDiscard>,
         sql_budget: Option<&CallBudget>,
+        guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
+        let (scope, active_epoch, pub_id) = discard.pin.key.clone();
+        if let Some(guard) = &guard {
+            guard.check()?;
+        }
         s3.verify_runtime_bucket_mode().await?;
+        if let Some(guard) = &guard {
+            guard.check()?;
+        }
 
-        let pub_id = discard.publication.clone();
         let scope_cl = scope.clone();
         let prepared_cl = prepared.clone();
         let pub_id_cl = pub_id.clone();
@@ -2060,9 +2097,15 @@ impl crate::CanonicalStore {
 
         // Step 1: Under Space lock + active_epoch, either reuse an Active publication OR durably
         // register the Staging publication and ALL part keys BEFORE sending any HTTP PUT!
+        let inner_reg = Arc::clone(&self.inner);
+        let reg_guard = guard.clone();
+        let registering = discard.clone();
         let registration = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
-                lock_and_check_space_tx(tx, &scope_cl, active_epoch).await?;
+                lock_and_check_space_tx(&inner_reg, tx, &scope_cl, active_epoch).await?;
+                if let Some(guard) = &reg_guard {
+                    guard.check()?;
+                }
                 let registration = register_s3_staging_or_reuse_tx(
                     tx,
                     &scope_cl,
@@ -2077,12 +2120,15 @@ impl crate::CanonicalStore {
                     record_publication_discard_tx(tx, &scope_cl, active_epoch, &pub_id_cl).await?;
                     // Arm before COMMIT to cover a lost acknowledgement. Earlier
                     // cancellation (e.g. waiting for the Space lock) owns no work.
-                    discard.armed.store(true, Ordering::Release);
+                    registering.armed.store(true, Ordering::Release);
                 }
                 Ok(registration)
             })
         });
         let registration = run_blob_io_with_budget(sql_budget, registration).await?;
+        discard
+            .registration_confirmed
+            .store(true, Ordering::Release);
 
         let registered_parts = match registration {
             S3StageRegistration::ReusedActive {
@@ -2110,6 +2156,9 @@ impl crate::CanonicalStore {
 
         // Step 2: Upload each registered part via `If-None-Match: *` and record upload_confirmed.
         for (part, physical_key) in prepared.s3_parts.iter().zip(registered_parts.iter()) {
+            if let Some(guard) = &guard {
+                guard.check()?;
+            }
             let observed_vid = s3
                 .put_part_if_absent_or_reconcile(physical_key, part)
                 .await?;
@@ -2118,9 +2167,14 @@ impl crate::CanonicalStore {
             let pub_part = pub_id.clone();
             let part_idx = part.part_index;
             let digest = prepared.digest;
+            let inner_part = Arc::clone(&self.inner);
+            let part_guard = guard.clone();
             let confirmation = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 Box::pin(async move {
-                    lock_and_check_space_tx(tx, &scope_part, active_epoch).await?;
+                    lock_and_check_space_tx(&inner_part, tx, &scope_part, active_epoch).await?;
+                    if let Some(guard) = &part_guard {
+                        guard.check()?;
+                    }
                     confirm_s3_part_uploaded_tx(
                         tx,
                         &scope_part.space_id,
@@ -2389,8 +2443,9 @@ impl crate::CanonicalStore {
                 let scope_in = scope_cl.clone();
                 let digests_in = digests_vec.clone();
                 let purge_in = purge_opt.clone();
+                let inner_in = Arc::clone(&worker.inner);
                 Box::pin(async move {
-                    lock_and_check_space_tx(tx, &scope_in, active_epoch).await?;
+                    lock_and_check_space_tx(&inner_in, tx, &scope_in, active_epoch).await?;
                     if reason == RetirementReason::Purge {
                         ensure_no_backup_holds_tx(tx, &scope_in.space_id, reason).await?;
                     }
@@ -2445,9 +2500,10 @@ impl crate::CanonicalStore {
         digest: ContentDigest,
     ) -> Result<(), PortError> {
         let scope = scope.clone();
+        let inner = Arc::clone(&self.inner);
         self.with_write_tx_for_space(Some(scope.space_id.clone()), move |tx| {
             Box::pin(async move {
-                lock_and_check_space_tx(tx, &scope, epoch).await?;
+                lock_and_check_space_tx(&inner, tx, &scope, epoch).await?;
                 initiate_digest_retirement_tx(
                     tx,
                     &scope,
@@ -2471,17 +2527,21 @@ impl crate::CanonicalStore {
         active_epoch: LeaseEpoch,
         retirement_id: &str,
     ) -> Result<(), PortError> {
+        #[cfg(test)]
+        let _ = INLINE_RETIREMENTS.try_with(|count| count.set(count.get() + 1));
         self.inner
             .check_writer_epoch(&scope.space_id, active_epoch)?;
 
         let scope_cl = scope.clone();
         let ret_cl = retirement_id.to_owned();
+        let inner_ret = Arc::clone(&self.inner);
         let (reason, targets) = self
             .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 let scope_in = scope_cl.clone();
                 let ret_in = ret_cl.clone();
+                let inner_in = Arc::clone(&inner_ret);
                 Box::pin(async move {
-                    lock_and_check_space_tx(tx, &scope_in, active_epoch).await?;
+                    lock_and_check_space_tx(&inner_in, tx, &scope_in, active_epoch).await?;
                     let result =
                         load_pending_retirement_targets_tx(tx, &scope_in, active_epoch, &ret_in)
                             .await?;
@@ -2590,9 +2650,11 @@ impl crate::CanonicalStore {
                     let ret_done = retirement_id.to_owned();
                     let pub_done = target.publication_id.clone();
                     let part_idx = target.part_index;
+                    let inner_done = Arc::clone(&self.inner);
                     self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                         Box::pin(async move {
-                            lock_and_check_space_tx(tx, &scope_done, active_epoch).await?;
+                            lock_and_check_space_tx(&inner_done, tx, &scope_done, active_epoch)
+                                .await?;
                             mark_retirement_target_completed_tx(
                                 tx,
                                 &scope_done.space_id,
@@ -2643,9 +2705,10 @@ impl crate::CanonicalStore {
 
         let scope_fin = scope.clone();
         let ret_fin = retirement_id.to_owned();
+        let inner_fin = Arc::clone(&self.inner);
         self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
-                lock_and_check_space_tx(tx, &scope_fin, active_epoch).await?;
+                lock_and_check_space_tx(&inner_fin, tx, &scope_fin, active_epoch).await?;
                 finalize_retirement_tx(tx, &scope_fin.space_id, &ret_fin).await
             })
         })
@@ -2693,10 +2756,12 @@ pub struct RetirementTargetRow {
 }
 
 pub(crate) async fn lock_and_check_space_tx(
+    inner: &crate::runtime::CanonicalInner,
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     expected_epoch: LeaseEpoch,
 ) -> Result<crate::SpaceRecord, PortError> {
+    inner.check_writer_epoch(&scope.space_id, expected_epoch)?;
     if let BackendConn::Postgres(conn) = tx {
         let locked: Option<i64> =
             sqlx::query_scalar("SELECT active_epoch FROM spaces WHERE space_id = $1 FOR UPDATE")
@@ -2713,6 +2778,7 @@ pub(crate) async fn lock_and_check_space_tx(
     if rec.active_epoch != expected_epoch {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
+    inner.check_writer_epoch(&scope.space_id, expected_epoch)?;
     Ok(rec)
 }
 
@@ -3454,7 +3520,7 @@ pub(crate) async fn activate_and_bind_blob_ref_tx(
     }
 
     if let Some(discard) = &claim.ticket.discard {
-        let selected = effective_pub_id == discard.publication;
+        let selected = effective_pub_id == claim.ticket.publication_id;
         if selected {
             disarm_publication_discard_tx(tx, space_id, &effective_pub_id).await?;
         }
@@ -4783,7 +4849,10 @@ async fn record_publication_discard_tx(
                 .map(|_| ())
         }
     }
-    .map_err(|err| internal_not_committed("plan_publication_discard_parts", err.to_string()))
+    .map_err(|err| internal_not_committed("plan_publication_discard_parts", err.to_string()))?;
+    // Queue immediately, independent of clock skew between the host and SQL.
+    // The ticket pins the plan until drop. Binding deletes both rows by cascade.
+    gc_retry::enqueue_tx(tx, &scope.space_id, publication, 0).await
 }
 
 async fn disarm_publication_discard_tx(
@@ -5774,6 +5843,124 @@ mod zero_ref_tests {
 
 #[cfg(test)]
 #[tokio::test]
+async fn bulk_staging_closes_files_without_publishing_partial_windows() {
+    use crate::{CanonicalConfig, CanonicalRuntime};
+    use notarium_core::{epoch::DataRoot, ids::InstallationId};
+
+    let path = std::env::temp_dir().join(new_prefixed_hex_id("cas-bulk-").unwrap());
+    let root = DataRoot::new(&path);
+    let config = CanonicalConfig::local_default(InstallationId::from_bytes([7; 16]), root.clone());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let local = store.local_store_arc().unwrap();
+    let space = SpaceId::from_bytes([8; 16]);
+    let frame: Arc<[u8]> = encode_zstd_level3(b"batch").unwrap().into();
+    let staging = path.join("blobs/.staging");
+    // More publications than the standard 1,024 open-file limit, plus
+    // a duplicate ticket and a final partial window.
+    let mut batch: Vec<_> = (0..1_025)
+        .map(|i| {
+            DeferredLocalStaging::new(
+                Arc::clone(&local),
+                space.clone(),
+                format!("pub_{i:032x}"),
+                Arc::clone(&frame),
+            )
+        })
+        .collect();
+    batch.push(batch[0].clone());
+    let entries = store
+        .prepare_and_sync_local_stagings_async(batch)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1_025);
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), entries.len());
+    assert!(local.list_all_publications().unwrap().is_empty());
+    assert!(local.list_inflight_publications().unwrap().is_empty());
+
+    // A rollback before publication must remove every staged file.
+    drop(entries);
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    runtime.shutdown().await.unwrap();
+    drop((local, store));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn phase1_presync_bounds_open_files_under_sqlite_contention() {
+    use crate::{CanonicalConfig, CanonicalRuntime};
+    use local::MAX_PRESYNCED_OPEN_FILES;
+    use notarium_core::{
+        epoch::DataRoot,
+        ids::{HistoryIncarnation, InstallationId},
+    };
+
+    let path = std::env::temp_dir().join(new_prefixed_hex_id("cas-presync-").unwrap());
+    let staging = path.join("blobs/.staging");
+    let config =
+        CanonicalConfig::local_default(InstallationId::from_bytes([7; 16]), DataRoot::new(&path));
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let local = store.local_store_arc().unwrap();
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes([8; 16]),
+        incarnation: HistoryIncarnation::from_bytes([9; 16]),
+    };
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let writer = store.inner.writer().unwrap();
+    let active = writer.enter_write_op(&scope.space_id, 32);
+    assert!(writer.active_sqlite_ops_count() >= 32);
+
+    // Keep enough deferred files for a full writer window and a partial one.
+    const COUNT: usize = 200;
+    let mut batch = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let prepared = store.prepare_blob(&i.to_le_bytes()).unwrap();
+        let ticket = store
+            .stage_blob_for_batch_with_sql_budget(&scope, epoch, &prepared, None, None)
+            .await
+            .unwrap();
+        let item = ticket.take_deferred_local_staging().unwrap();
+        if i >= MAX_PRESYNCED_OPEN_FILES {
+            assert!(item.take_presynced().is_none());
+        }
+        batch.push(item);
+        assert_eq!(
+            local.presynced_open_count(),
+            (i + 1).min(MAX_PRESYNCED_OPEN_FILES)
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(&staging).unwrap().count(),
+        MAX_PRESYNCED_OPEN_FILES
+    );
+
+    let entries = store
+        .prepare_and_sync_local_stagings_async(batch)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), COUNT);
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), COUNT);
+    assert_eq!(local.presynced_open_count(), 0);
+
+    // A cancelled ticket releases its slot even while synced entries await publication.
+    let prepared = store.prepare_blob(b"cancelled").unwrap();
+    let ticket = store
+        .stage_blob_for_batch_with_sql_budget(&scope, epoch, &prepared, None, None)
+        .await
+        .unwrap();
+    assert_eq!(local.presynced_open_count(), 1);
+    drop(ticket);
+    assert_eq!(local.presynced_open_count(), 0);
+    drop(entries);
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    drop(active);
+    runtime.shutdown().await.unwrap();
+    drop((local, store));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn local_rollback_removes_only_links_created_by_the_failed_wave() {
     use crate::{CanonicalConfig, CanonicalRuntime};
     use notarium_core::{epoch::DataRoot, ids::InstallationId};
@@ -5845,5 +6032,395 @@ async fn local_rollback_removes_only_links_created_by_the_failed_wave() {
     }
     runtime.shutdown().await.unwrap();
     drop((local, store));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
+    use crate::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, S3AddressingStyle, S3BucketModePolicy,
+        S3Config, S3Credentials,
+        blobs::s3::{S3RawRequest, S3RawResponse, S3Transport},
+        peers::archive_import::ArchiveCommitAuthority,
+    };
+    use bytes::Bytes;
+    use futures_util::future::BoxFuture;
+    use notarium_core::{
+        auth::SpaceKind,
+        epoch::DataRoot,
+        error::CommitEffect,
+        ids::{InstallationId, PrincipalId, SpaceSeq},
+        ports::{ArchiveRevocationLease, AuthorityGuard, Cancellation, RevocationLease},
+    };
+    use reqwest::Method;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct RevokingPutTransport {
+        objects: std::sync::Mutex<BTreeMap<String, Bytes>>,
+        puts: Arc<AtomicUsize>,
+        revoke_after_first_put: Arc<AtomicBool>,
+        fail_second_put: Arc<AtomicBool>,
+    }
+
+    impl S3Transport for RevokingPutTransport {
+        fn send<'a>(
+            &'a self,
+            req: S3RawRequest,
+        ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+            Box::pin(async move {
+                if req.method == Method::GET && req.query.iter().any(|(k, _)| k == "versioning") {
+                    return Ok(S3RawResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: Bytes::from_static(
+                            b"<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>",
+                        ),
+                    });
+                }
+                let key = req.key.unwrap_or_default();
+                if req.method == Method::PUT {
+                    let mut guard = self.objects.lock().unwrap();
+                    let if_none_match = req
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("if-none-match") && v == "*");
+                    if if_none_match && guard.contains_key(&key) {
+                        return Ok(S3RawResponse {
+                            status: 412,
+                            headers: BTreeMap::new(),
+                            body: Bytes::new(),
+                        });
+                    }
+                    if key.contains("/cas-v1/") {
+                        let n = self.puts.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 && !self.fail_second_put.load(Ordering::SeqCst) {
+                            self.revoke_after_first_put.store(true, Ordering::SeqCst);
+                        } else if n >= 1 && self.fail_second_put.load(Ordering::SeqCst) {
+                            return Err(PortError::Unavailable(
+                                notarium_core::error::OperationalFailure::new(
+                                    ContentDigest::from_bytes([0xEE; 32]),
+                                    CommitEffect::NotCommitted,
+                                    notarium_core::error::RetryAdvice::Never,
+                                    false,
+                                )
+                                .unwrap(),
+                            ));
+                        }
+                    }
+                    guard.insert(key.clone(), req.body);
+                    return Ok(S3RawResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: Bytes::new(),
+                    });
+                }
+                if req.method == Method::GET {
+                    let guard = self.objects.lock().unwrap();
+                    return Ok(match guard.get(&key) {
+                        Some(body) => S3RawResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: body.clone(),
+                        },
+                        None => S3RawResponse {
+                            status: 404,
+                            headers: BTreeMap::new(),
+                            body: Bytes::new(),
+                        },
+                    });
+                }
+                if req.method == Method::DELETE {
+                    self.objects.lock().unwrap().remove(&key);
+                    return Ok(S3RawResponse {
+                        status: 204,
+                        headers: BTreeMap::new(),
+                        body: Bytes::new(),
+                    });
+                }
+                Ok(S3RawResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: Bytes::new(),
+                })
+            })
+        }
+    }
+
+    struct ToggleEffectLease(Arc<AtomicBool>);
+    impl RevocationLease for ToggleEffectLease {
+        fn check(&self) -> Result<(), PortError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(PortError::Domain(DomainError::ResourceNotFound));
+            }
+            Ok(())
+        }
+    }
+
+    struct ToggleArchiveLease(Arc<AtomicBool>);
+    impl RevocationLease for ToggleArchiveLease {
+        fn check(&self) -> Result<(), PortError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(PortError::Domain(DomainError::ResourceNotFound));
+            }
+            Ok(())
+        }
+    }
+    impl ArchiveRevocationLease for ToggleArchiveLease {
+        fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+            Box::pin(async move { self.check() })
+        }
+    }
+
+    let path = std::env::temp_dir().join(new_prefixed_hex_id("cas-s3-guard-").unwrap());
+    let root = DataRoot::new(&path);
+    let puts = Arc::new(AtomicUsize::new(0));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let fail_second_put = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn S3Transport> = Arc::new(RevokingPutTransport {
+        objects: std::sync::Mutex::new(BTreeMap::new()),
+        puts: Arc::clone(&puts),
+        revoke_after_first_put: Arc::clone(&revoked),
+        fail_second_put: Arc::clone(&fail_second_put),
+    });
+
+    let cfg = CanonicalConfig::local_default(InstallationId::from_bytes([9; 16]), root);
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let s3 = S3BlobStore::open(
+        S3Config {
+            endpoint: "http://127.0.0.1:9".into(),
+            region: "us-east-1".into(),
+            bucket: "unit-test-bucket".into(),
+            application_prefix: "notarium".into(),
+            addressing: S3AddressingStyle::PathStyle,
+            credentials: S3Credentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            },
+            custom_ca_pem: None,
+            unix_socket: None,
+            bucket_mode_policy: S3BucketModePolicy::ExplicitNeverVersioned,
+            request_timeout: Duration::from_secs(5),
+        },
+        Some(transport),
+    )
+    .await
+    .unwrap();
+    let space_id = SpaceId::from_bytes([0x9A; 16]);
+    let scope = HistoryScope {
+        space_id: space_id.clone(),
+        incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([0x9A; 16]),
+    };
+    let active_epoch = LeaseEpoch::new(1).unwrap();
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: notarium_core::ids::FolderId::from_bytes([0x9A; 16]),
+            slug: "s3-guard".into(),
+            kind: SpaceKind::Personal,
+            owner: PrincipalId::from_bytes([0x9A; 16]),
+            active_epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Multi-part payload (> S3_MAX_RAW_CHUNK_BYTES) so part-1 PUT triggers revocation
+    // before part-2 PUT or part-1 confirmation commits.
+    let mut payload = vec![0u8; S3_MAX_RAW_CHUNK_BYTES + 1024];
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte = (i.wrapping_mul(31) ^ (i >> 8)) as u8;
+    }
+    let prepared = PreparedBlobSource::prepare(&payload, BlobCodecTag::S3ChunkedV1).unwrap();
+    assert!(
+        prepared.s3_parts.len() >= 2,
+        "test payload must span at least two S3 parts"
+    );
+
+    let new_discard = |suffix: &str| {
+        Arc::new(PublicationDiscard {
+            store: store.clone(),
+            pin: store.inner.reused_publications.pin(
+                &scope,
+                active_epoch,
+                &format!("pub_s3_guard_{suffix}"),
+            ),
+            armed: AtomicBool::new(false),
+            registration_confirmed: AtomicBool::new(false),
+            selected_for_bind: AtomicBool::new(false),
+        })
+    };
+
+    // 1. StagingGuard::Effect revoked after part-1 PUT aborts before part-2 PUT and arms discard.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    let effect_discard = new_discard("effect");
+    let effect_guard = StagingGuard::Effect(AuthorityGuard::new(
+        Cancellation::default(),
+        None,
+        Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
+    ));
+    let effect_err = store
+        .stage_s3_publication(
+            &s3,
+            &prepared,
+            Arc::clone(&effect_discard),
+            None,
+            Some(effect_guard),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(effect_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        1,
+        "revoked Effect guard must stop after part-1 PUT before part-2 PUT"
+    );
+    assert!(
+        effect_discard.armed.load(Ordering::Acquire),
+        "PublicationDiscard must be armed after registering staging publication"
+    );
+
+    // 2. StagingGuard::Archive revoked after part-1 PUT aborts before part-2 PUT and arms discard.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    let archive_discard = new_discard("archive");
+    let archive_guard = StagingGuard::Archive(ArchiveCommitAuthority::new(Box::new(
+        ToggleArchiveLease(Arc::clone(&revoked)),
+    )));
+    let archive_err = store
+        .stage_s3_publication(
+            &s3,
+            &prepared,
+            Arc::clone(&archive_discard),
+            None,
+            Some(archive_guard),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        archive_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        1,
+        "revoked Archive guard must stop after part-1 PUT before part-2 PUT"
+    );
+    assert!(archive_discard.armed.load(Ordering::Acquire));
+
+    // 3. Cancelled AuthorityGuard fails before ANY S3 PUT with CommitEffect::NotCommitted.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    let cancel_discard = new_discard("cancelled");
+    let cancel = Cancellation::default();
+    cancel.cancel();
+    let cancelled_guard = StagingGuard::Effect(AuthorityGuard::new(
+        cancel,
+        None,
+        Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
+    ));
+    let cancel_err = store
+        .stage_s3_publication(
+            &s3,
+            &prepared,
+            Arc::clone(&cancel_discard),
+            None,
+            Some(cancelled_guard),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        cancel_err,
+        PortError::Cancelled(ref op) if op.effect() == CommitEffect::NotCommitted
+    ));
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    assert!(!cancel_discard.armed.load(Ordering::Acquire));
+
+    // Only the caller runs in this task-local scope. A spawned retirement
+    // worker must never delay staging or replace its primary failure.
+    let pending = || {
+        store.with_read_tx(|tx| {
+            Box::pin(async move {
+                let BackendConn::Sqlite(conn) = tx else {
+                    unreachable!()
+                };
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM blob_retirements WHERE status = 'pending'",
+                )
+                .fetch_one(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("pending_discards", err.to_string()))
+            })
+        })
+    };
+    let active_budget = CallBudget {
+        request: notarium_core::ids::RequestId::from_bytes([0xEA; 16]),
+        cancellation: Cancellation::default(),
+        remaining: Duration::from_secs(5),
+    };
+    let expired_budget = CallBudget {
+        remaining: Duration::ZERO,
+        ..active_budget.clone()
+    };
+    // 4. Revocation after PUT 1. 5-6. Transport failure on PUT 2 with a
+    // live guard, with and without a SQL budget. Expiry prevents registration.
+    for (expected_puts, budget) in [
+        (1, None),
+        (2, None),
+        (2, Some(&active_budget)),
+        (0, Some(&expired_budget)),
+    ] {
+        let before = pending().await.unwrap();
+        puts.store(0, Ordering::SeqCst);
+        revoked.store(false, Ordering::SeqCst);
+        fail_second_put.store(expected_puts == 2, Ordering::SeqCst);
+        let guard = StagingGuard::Effect(AuthorityGuard::new(
+            Cancellation::default(),
+            None,
+            Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
+        ));
+        let error = INLINE_RETIREMENTS
+            .scope(std::cell::Cell::new(0), async {
+                let error = store
+                    .stage_owned_s3_blob(&s3, &scope, active_epoch, &prepared, budget, Some(guard))
+                    .await
+                    .unwrap_err();
+                assert_eq!(INLINE_RETIREMENTS.with(std::cell::Cell::get), 0);
+                error
+            })
+            .await;
+        assert_eq!(puts.load(Ordering::SeqCst), expected_puts);
+        match expected_puts {
+            0 => assert!(matches!(error, PortError::DeadlineExceeded(_))),
+            1 => assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound)),
+            2 => assert_eq!(
+                error,
+                PortError::Unavailable(
+                    notarium_core::error::OperationalFailure::new(
+                        ContentDigest::from_bytes([0xEE; 32]),
+                        CommitEffect::NotCommitted,
+                        notarium_core::error::RetryAdvice::Never,
+                        false,
+                    )
+                    .unwrap()
+                )
+            ),
+            _ => unreachable!(),
+        }
+        // This local runtime cannot retire the mock S3 parts.
+        assert_eq!(
+            pending().await.unwrap(),
+            before + i64::from(expected_puts > 0)
+        );
+    }
+
+    runtime.shutdown().await.unwrap();
+    drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }

@@ -19,7 +19,7 @@ use notarium_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
@@ -28,6 +28,7 @@ use std::{
 struct Egress {
     current: Mutex<Vec<ProviderCurrentContent>>,
     verified_spaces: Mutex<Vec<notarium_core::auth::Space>>,
+    verified_disclosed_notes: Mutex<BTreeMap<NoteRef, ResolvedDisclosedNote>>,
     deny: AtomicBool,
     active: Arc<AtomicUsize>,
     admitted: Arc<AtomicUsize>,
@@ -37,6 +38,7 @@ struct EgressLease {
     project_folders: BTreeSet<FolderId>,
     current: Vec<ProviderCurrentContent>,
     verified_spaces: Vec<notarium_core::auth::Space>,
+    verified_disclosed_notes: BTreeMap<NoteRef, ResolvedDisclosedNote>,
     project: Option<FolderRef>,
     active: Arc<AtomicUsize>,
     admitted: Arc<AtomicUsize>,
@@ -60,6 +62,9 @@ impl ProviderEgressLease for EgressLease {
     }
     fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
         &self.verified_spaces
+    }
+    fn verified_disclosed_notes(&self) -> &BTreeMap<NoteRef, ResolvedDisclosedNote> {
+        &self.verified_disclosed_notes
     }
     fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {
         assert!(!std::mem::replace(&mut self.dispatched, true));
@@ -103,6 +108,7 @@ impl ProviderEgressCatalogPort for Egress {
                     .collect::<Result<_, _>>()?
             };
             let verified_spaces = self.verified_spaces.lock().unwrap().clone();
+            let verified_disclosed_notes = self.verified_disclosed_notes.lock().unwrap().clone();
             self.active.fetch_add(1, Ordering::SeqCst);
             self.cancellations
                 .lock()
@@ -112,6 +118,7 @@ impl ProviderEgressCatalogPort for Egress {
                 project_folders: request.project_folders,
                 current,
                 verified_spaces,
+                verified_disclosed_notes,
                 project: request.project,
                 active: self.active.clone(),
                 admitted: self.admitted.clone(),
@@ -405,6 +412,7 @@ impl Setup {
                 class: DocClass::UserDoc,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
@@ -561,12 +569,16 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
     let text = "Current summary";
     let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
     let mut allowed_scope = BranchEgressScope::default();
-    allowed_scope.record_note_metadata(&note_meta);
+    allowed_scope.insert_class_scope(ClassEgressScope {
+        space_id: space_obj.id.clone(),
+        project: note_meta.project().map(|project| project.folder_id),
+        class: note_meta.class(),
+    });
     let mut forbidden_scope = BranchEgressScope::default();
-    forbidden_scope.notes.insert(NoteEgressWitness {
-        reference: note_meta.reference().clone(),
-        class: DocClass::Skill,
+    forbidden_scope.insert_class_scope(ClassEgressScope {
+        space_id: space_obj.id.clone(),
         project: None,
+        class: DocClass::Skill,
     });
     let make_pair = |scope: BranchEgressScope| {
         let scope = std::sync::Arc::new(scope);
@@ -636,58 +648,73 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
         .await
         .is_ok()
     );
-    // Collapsed NoteBucketEgressWitness enforces the exact same class fence as individual witnesses.
-    let mut forbidden_bucket_scope = BranchEgressScope::default();
-    forbidden_bucket_scope
-        .note_buckets
-        .insert(notarium_core::ports::NoteBucketEgressWitness {
-            space_id: space_obj.id.clone(),
-            class: DocClass::Skill,
-            project: None,
-            verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
-            verified_at_seq: SpaceSeq::new(1).unwrap(),
-        });
-    let mut allowed_bucket_scope = BranchEgressScope::default();
-    allowed_bucket_scope
-        .note_buckets
-        .insert(notarium_core::ports::NoteBucketEgressWitness {
-            space_id: space_obj.id.clone(),
-            class: DocClass::UserDoc,
-            project: None,
-            verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
-            verified_at_seq: SpaceSeq::new(1).unwrap(),
-        });
-    let (forbidden_b_cur, forbidden_b_sum) = make_pair(forbidden_bucket_scope);
-    let (allowed_b_cur, allowed_b_sum) = make_pair(allowed_bucket_scope);
+    // Exact `disclosed_notes` enforces live resolved class and project from `ProviderEgressLease`.
+    let mut disclosed_scope = BranchEgressScope::default();
+    disclosed_scope.insert_disclosed_note(note_meta.reference().clone());
+    let (disclosed_cur, disclosed_sum) = make_pair(disclosed_scope);
     {
         let mut catalog = setup.egress.current.lock().unwrap();
         catalog.pop();
-        catalog.push(forbidden_b_cur);
+        catalog.push(disclosed_cur);
     }
+    // Missing resolved entry fails closed with SourceMismatch.
     assert!(
         complete(
             &setup.provider,
             setup.space.clone(),
-            request(33, &forbidden_b_sum),
+            request(33, &disclosed_sum),
         )
         .await
         .is_err(),
-        "unconsented collapsed NoteBucketEgressWitness must be rejected"
+        "disclosed_note missing from lease.verified_disclosed_notes must be rejected"
     );
-    {
-        let mut catalog = setup.egress.current.lock().unwrap();
-        catalog.pop();
-        catalog.push(allowed_b_cur);
-    }
+    // Resolved unconsented class (Skill) fails closed.
+    setup
+        .egress
+        .verified_disclosed_notes
+        .lock()
+        .unwrap()
+        .insert(
+            note_meta.reference().clone(),
+            ResolvedDisclosedNote {
+                class: DocClass::Skill,
+                project: None,
+                space_ability: false,
+            },
+        );
     assert!(
         complete(
             &setup.provider,
             setup.space.clone(),
-            request(34, &allowed_b_sum),
+            request(34, &disclosed_sum),
+        )
+        .await
+        .is_err(),
+        "disclosed_note resolved as unconsented Skill must be rejected"
+    );
+    // Resolved consented class (UserDoc) is admitted.
+    setup
+        .egress
+        .verified_disclosed_notes
+        .lock()
+        .unwrap()
+        .insert(
+            note_meta.reference().clone(),
+            ResolvedDisclosedNote {
+                class: DocClass::UserDoc,
+                project: None,
+                space_ability: false,
+            },
+        );
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(35, &disclosed_sum),
         )
         .await
         .is_ok(),
-        "consented collapsed NoteBucketEgressWitness must be admitted"
+        "disclosed_note resolved as consented UserDoc must be admitted"
     );
 }
 
@@ -1324,11 +1351,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         .unwrap()
         .insert(
             (project.space_id.clone(), project.folder_id.clone()),
-            ProjectInfo {
-                folder: project.clone(),
-                name: "Selected project".into(),
-                project_slug: "selected-project".into(),
-            },
+            project_info(project.clone(), "Selected project", "selected-project"),
         );
     let space = setup
         .fixture
@@ -1340,31 +1363,44 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
     let inside_facts = ResourceFacts {
         space: space.space,
         class: DocClass::UserDoc,
-        project: Some(nested.clone()),
+        project: Some(project.folder_id.clone()),
         ancestor_folders: vec![nested.clone(), project.folder_id.clone()],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
-    let inside = ClassifiedDocument::from_canonical(
-        setup.document.reference().clone(),
-        setup.document.revision().clone(),
-        inside_facts.clone(),
-        Lifecycle::Active,
-        setup
-            .document
-            .explicit_read(setup.ctx.auth())
-            .unwrap()
-            .to_owned(),
-        setup.document.digest(),
-    )
-    .unwrap();
+    let placed = |facts| {
+        ClassifiedDocument::from_canonical(
+            setup.document.reference().clone(),
+            setup.document.revision().clone(),
+            facts,
+            Lifecycle::Active,
+            setup
+                .document
+                .explicit_read(setup.ctx.auth())
+                .unwrap()
+                .to_owned(),
+            setup.document.digest(),
+        )
+        .unwrap()
+    };
+    let inside = placed(inside_facts.clone());
     let scoped = |id| {
         let mut request = setup.embedding(id, &inside);
         request.project = Some(project.clone());
         request
     };
     let before = requests.lock().unwrap().len();
-    // A change to the nearest project invalidates the original disclosure witness.
+    // Marking an existing child changes the disclosure witness without
+    // changing the note revision or its folder chain.
+    let marked = placed(ResourceFacts {
+        project: Some(nested),
+        ..inside_facts.clone()
+    });
+    assert_ne!(inside.origin(), marked.origin());
+    assert!(inside.in_project(&project));
+    assert!(!marked.in_project(&project));
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(marked.metadata())];
     let stale = setup.provider.embed(indexing.clone(), scoped(109)).await;
     assert!(
         matches!(&stale,
@@ -1374,22 +1410,15 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         "{stale:?}"
     );
 
-    // Moving the whole nested project preserves its identity while its notes
-    // cease to belong to the selected outer project.
-    let mut moved = inside.metadata();
-    moved
-        .bind_current(
-            ResourceFacts {
-                ancestor_folders: vec![nested],
-                ..inside_facts
-            },
-            Lifecycle::Active,
-        )
+    // A historical revision from the nested project remains outside the
+    // selected project even if the current placement matches the request.
+    let mut historical = marked.metadata();
+    historical
+        .bind_current(inside_facts, Lifecycle::Active)
         .unwrap();
-    assert_eq!(inside.origin(), moved.origin());
-    assert!(inside.in_project(&project));
-    assert!(!moved.in_project(&project));
-    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(moved)];
+    assert_eq!(inside.origin(), historical.origin());
+    assert!(!historical.in_project(&project));
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(historical)];
     let outside = setup.provider.embed(indexing.clone(), scoped(130)).await;
     assert!(
         matches!(outside, Err(PortError::Domain(DomainError::AccessDenied))),
@@ -1579,6 +1608,7 @@ async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
             current: Vec::new(),
             project: None,
             verified_spaces: Vec::new(),
+            verified_disclosed_notes: BTreeMap::new(),
             active: Arc::new(AtomicUsize::new(1)),
             admitted: Arc::new(AtomicUsize::new(0)),
             dispatched: false,
@@ -2122,6 +2152,231 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         ),
         "pg={pg}: project_root=Some with project=None must fail ResourceNotFound before existing_read/snapshot, got {err_project_none:?}"
     );
+
+    // 2b. Consented secondary-Space `InAppProvider` `embed` (both full multi-Space
+    //     auth AND `restrict_to_space` secondary-only auth): attach `unconsented`
+    //     as a consented secondary Shared Space and verify `validate_dispatch`
+    //     preserves the secondary Space grant instead of dropping it to PrimaryOnly.
+    let reviewed_res = setup
+        .provider
+        .list_resources(
+            setup.ctx.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|r| r.id == setup.selection.provider)
+        .expect("provider resource");
+    let refreshed_ctx = AccountContext::new(refreshed_auth.clone(), budget());
+    setup.revision = setup
+        .provider
+        .control
+        .whoami(refreshed_ctx.clone())
+        .await
+        .unwrap()
+        .account_revision;
+    let space_att = setup
+        .provider
+        .request_attachment(
+            refreshed_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 92, setup.revision),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([0xE7; 16]),
+                    expected: None,
+                    resource: setup.selection.provider.clone(),
+                    resource_consent_epoch: reviewed_res.consent_epoch,
+                    credential_consent_epoch: Some(setup.credential.consent_epoch),
+                    target: ProviderAttachmentTarget::Space(unconsented.history.space_id.clone()),
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    setup.revision = space_att.revision;
+    let space_att = setup
+        .provider
+        .approve_attachment(
+            refreshed_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 94, setup.revision),
+                input: ApproveProviderAttachment {
+                    id: space_att.value.id.clone(),
+                    expected: space_att.value.revision,
+                    resource_consent_epoch: space_att.value.resource_consent_epoch,
+                    credential_consent_epoch: space_att.value.credential_consent_epoch,
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    setup.revision = space_att.revision;
+    let personal_sec_att = setup
+        .provider
+        .request_attachment(
+            refreshed_ctx,
+            AccountMutation {
+                identity: command(&owner, &owner, 93, setup.revision),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([0xE8; 16]),
+                    expected: None,
+                    resource: setup.selection.provider.clone(),
+                    resource_consent_epoch: reviewed_res.consent_epoch,
+                    credential_consent_epoch: Some(setup.credential.consent_epoch),
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner.clone(),
+                        space: unconsented.history.space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    setup.revision = personal_sec_att.revision;
+    let sec_doc = Arc::new(
+        ClassifiedDocument::from_canonical(
+            NoteRef {
+                space_id: unconsented.history.space_id.clone(),
+                note_id: NoteId::from_bytes([0xEA; 16]),
+            },
+            RevisionId::from_bytes([0xEA; 16]),
+            ResourceFacts {
+                space: unconsented_catalog.space.clone(),
+                class: DocClass::UserDoc,
+                project: None,
+                ancestor_folders: vec![],
+                space_ability: false,
+                folder_write_locked: false,
+                note: None,
+            },
+            Lifecycle::Active,
+            "private source".into(),
+            ContentDigest::from_bytes(*blake3::hash(b"private source").as_bytes()),
+        )
+        .unwrap(),
+    );
+    let sec_part = ContentPart::from_chunk(
+        sec_doc.clone(),
+        ChunkDescriptor {
+            source: sec_doc.digest(),
+            model: ModelProfileId::from_bytes([4; 16]),
+            context: vec![],
+            spans: vec![ByteSpan::new(0, 14).unwrap()],
+            text: "private source".into(),
+            tokens: 3,
+            key: ContentDigest::from_bytes([0xEA; 32]),
+        },
+    )
+    .unwrap();
+    let sec_selection = setup
+        .provider
+        .select_provider(
+            unconsented_space.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Embedding,
+                resource: Some(setup.selection.provider.clone()),
+                model: Some(ModelProfileId::from_bytes([4; 16])),
+                project: None,
+            },
+        )
+        .await
+        .expect("select_provider on newly attached secondary Shared Space must succeed");
+    let sec_provider_part =
+        ClassEgressFence::provider_part(sec_part, &refreshed_auth, &sec_selection.policy).unwrap();
+    let prev_current = setup.egress.current.lock().unwrap().clone();
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(sec_doc.metadata())];
+    *setup.egress.verified_spaces.lock().unwrap() = vec![unconsented_catalog.space.clone()];
+    let iap_multi_sec_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE9; 16]),
+            setup.space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: setup.space.scope().space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([
+                (
+                    setup.space.scope().space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    unconsented.history.space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+    let sec_embed_full = setup
+        .provider
+        .embed(
+            SpaceContext::new(
+                iap_multi_sec_auth.clone(),
+                unconsented.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            EmbeddingRequest::parts(
+                CommandKey::from_bytes([0xEA; 16]),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                None,
+                vec![sec_provider_part.clone()],
+                3,
+            ),
+        )
+        .await
+        .expect(
+            "pg/sqlite: InAppProvider multi-Space embed targeting consented secondary Space must succeed",
+        );
+    assert_eq!(sec_embed_full.vectors.len(), 1);
+    let sec_only_embed_auth = iap_multi_sec_auth
+        .restrict_to_space(&unconsented.history.space_id)
+        .expect("restrict_to_space on consented secondary Space");
+    let sec_embed_narrowed = setup
+        .provider
+        .embed(
+            SpaceContext::new(sec_only_embed_auth, unconsented.history.clone(), budget()).unwrap(),
+            EmbeddingRequest::parts(
+                CommandKey::from_bytes([0xEB; 16]),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                None,
+                vec![sec_provider_part],
+                3,
+            ),
+        )
+        .await
+        .expect("pg/sqlite: InAppProvider secondary-only narrowed embed must succeed");
+    assert_eq!(sec_embed_narrowed.vectors.len(), 1);
+    *setup.egress.current.lock().unwrap() = prev_current;
+    *setup.egress.verified_spaces.lock().unwrap() = vec![setup_space_catalog.space.clone()];
 
     //    (a) Stale auth whose membership on the SAME Space (`setup.space`, where
     //        `settled_intent` was proven live above) is removed -> AccessDenied before

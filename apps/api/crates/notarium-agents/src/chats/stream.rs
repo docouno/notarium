@@ -412,7 +412,7 @@ impl RunStream {
     }
 
     pub fn tool_call(&self, step: u32, call: &ProviderToolCall) -> DomainResult<()> {
-        let call_id = CommandKey::parse_v1(call.id.as_str())?;
+        let call_id = CommandKey::parse(call.id.as_str())?;
         let args_len = serde_json::to_string(&call.arguments)
             .map_err(|_| invalid_state())?
             .len();

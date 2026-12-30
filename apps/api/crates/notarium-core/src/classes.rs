@@ -9,9 +9,7 @@ use crate::{
         RevisionId, SpaceId, ThreadEntrySeq,
     },
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
-    ports::{
-        BranchEgressScope, FolderEgressWitness, NoteEgressWitness, ServiceAuthority, ServicePurpose,
-    },
+    ports::{BranchEgressScope, ServiceAuthority, ServicePurpose},
     span::ByteSpan,
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +25,13 @@ pub enum DocClass {
     Profile,
 }
 impl DocClass {
+    /// User memory and unbound root memory stay in the Space when the root
+    /// becomes a project. Only a bound project slot shares the root project's
+    /// scope. The folder walk separately excludes the Space ability tree.
+    pub fn is_space_service(self, in_root: bool, project_memory: bool) -> bool {
+        self == Self::Profile || (self == Self::AgentMemory && in_root && !project_memory)
+    }
+
     pub fn all() -> BTreeSet<Self> {
         [
             Self::UserDoc,
@@ -46,19 +51,60 @@ pub enum AbilityKind {
 
 #[derive(Clone, Eq, PartialEq)]
 struct DocumentFacts {
+    // Selected placement (at the requested cut), the write-time placement
+    // of an older revision, and the current placement can all differ.
     recorded: ResourceFacts,
+    original: Option<Box<(ResourceFacts, Lifecycle)>>,
     current: Option<Box<(ResourceFacts, Lifecycle)>>,
 }
+/// Whether a Space-relative path inside `project` exposes non-root ancestor
+/// folder segments above `project` under `auth`.
+///
+/// A root project (`[root]`) and top-level projects (`[..., P, root]`) have no
+/// non-root parent segments in a Space-relative path, whereas nested projects
+/// (`[..., P, Team, root]`) do.
+pub fn project_path_requires_space_wide(
+    space_id: &SpaceId,
+    project: Option<&FolderId>,
+    ancestor_folders: &[FolderId],
+    auth: &EngineAuthContext,
+) -> bool {
+    auth.can_access_space_wide(space_id)
+        && project.is_some_and(|project| {
+            !ancestor_folders
+                .iter()
+                .rev()
+                .take(2)
+                .any(|id| id == project)
+        })
+}
+
 impl DocumentFacts {
     fn new(recorded: ResourceFacts) -> Self {
         Self {
             recorded,
+            original: None,
             current: None,
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = &ResourceFacts> {
-        std::iter::once(&self.recorded).chain(self.current.as_deref().map(|(facts, _)| facts))
+        std::iter::once(&self.recorded).chain(self.additional().map(|(facts, _)| facts))
+    }
+
+    fn placements(
+        &self,
+        lifecycle: Lifecycle,
+    ) -> impl Iterator<Item = (&ResourceFacts, Lifecycle)> {
+        std::iter::once((&self.recorded, lifecycle))
+            .chain(self.additional().map(|(facts, state)| (facts, *state)))
+    }
+
+    fn additional(&self) -> impl Iterator<Item = &(ResourceFacts, Lifecycle)> {
+        self.original
+            .as_deref()
+            .into_iter()
+            .chain(self.current.as_deref())
     }
 
     fn current(&self) -> &ResourceFacts {
@@ -78,11 +124,35 @@ impl DocumentFacts {
             reference: reference.clone(),
             revision: revision.clone(),
             digest,
-            placement: Some(NoteDisclosurePlacement {
+            placement: NoteDisclosurePlacement {
                 class: current.class,
                 project: current.project.clone(),
-            }),
+            },
         }
+    }
+
+    fn bind_original(
+        &mut self,
+        recorded_lifecycle: Lifecycle,
+        mut facts: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<()> {
+        if self.original.is_some() || self.recorded.space.id != facts.space.id {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if let Some(expected) = &self.recorded.note {
+            if let Some(actual) = &facts.note {
+                if actual != expected {
+                    return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+                }
+            } else {
+                facts.note = Some(expected.clone());
+            }
+        }
+        if self.recorded != facts || recorded_lifecycle != lifecycle {
+            self.original = Some(Box::new((facts, lifecycle)));
+        }
+        Ok(())
     }
 
     fn bind_current(
@@ -114,32 +184,38 @@ impl DocumentFacts {
             if facts.class == DocClass::Skill && facts.space.kind == SpaceKind::Instance {
                 return true;
             }
-            facts.space.id == project.space_id
-                && facts.ancestor_folders.contains(&project.folder_id)
+            facts.space.id == project.space_id && facts.project.as_ref() == Some(&project.folder_id)
         })
+    }
+
+    fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
+        let facts = &self.recorded;
+        project_path_requires_space_wide(
+            &facts.space.id,
+            facts.project.as_ref(),
+            &facts.ancestor_folders,
+            auth,
+        )
     }
 
     fn check_taint(&self, auth: &EngineAuthContext) -> DomainResult<crate::auth::PendingTaint> {
         let mut taint = auth.check_read(&self.recorded)?;
-        if let Some((current, _)) = self.current.as_deref() {
-            taint.merge(auth.check_read(current)?);
+        for (facts, _) in self.additional() {
+            taint.merge(auth.check_read(facts)?);
         }
         Ok(taint)
     }
 
     fn can_view(&self, auth: &EngineAuthContext) -> DomainResult<()> {
-        if let Some((current, _)) = self.current.as_deref() {
-            auth.can_view_resource(current)?;
-        }
-        auth.can_view_resource(&self.recorded)
+        self.iter()
+            .try_for_each(|facts| auth.can_view_resource(facts))
     }
 
     fn is_purged(&self, lifecycle: Lifecycle) -> bool {
         lifecycle == Lifecycle::Purged
             || self
-                .current
-                .as_deref()
-                .is_some_and(|(_, now)| *now == Lifecycle::Purged)
+                .additional()
+                .any(|(_, state)| *state == Lifecycle::Purged)
     }
 
     fn check_egress(&self, lifecycle: Lifecycle) -> DomainResult<()> {
@@ -153,9 +229,8 @@ impl DocumentFacts {
         }
         if lifecycle != Lifecycle::Active
             || self
-                .current
-                .as_deref()
-                .is_some_and(|(_, now)| *now != Lifecycle::Active)
+                .additional()
+                .any(|(_, state)| *state != Lifecycle::Active)
         {
             return Err(DomainError::ResourceNotFound);
         }
@@ -242,6 +317,14 @@ impl ClassifiedMetadata {
             digest,
         })
     }
+    /// Retain the additional write-time boundary of a historical snapshot.
+    pub fn bind_original(
+        &mut self,
+        facts: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<()> {
+        self.facts.bind_original(self.lifecycle, facts, lifecycle)
+    }
     pub fn bind_current(&mut self, facts: ResourceFacts, lifecycle: Lifecycle) -> DomainResult<()> {
         self.facts.bind_current(self.lifecycle, facts, lifecycle)
     }
@@ -264,6 +347,25 @@ impl ClassifiedMetadata {
         self.facts
             .note_origin(&self.reference, &self.revision, self.digest)
     }
+    /// Reusing a prepared search result requires the same current placement
+    /// and all the boundaries now attached to this exact revision. The
+    /// prepared result may additionally carry a placement at a projected cut.
+    pub fn covers_revision(&self, fresh: &Self) -> bool {
+        self.reference == fresh.reference
+            && self.revision == fresh.revision
+            && self.digest == fresh.digest
+            && self.facts.current() == fresh.facts.current()
+            && self.current_lifecycle() == fresh.current_lifecycle()
+            && fresh.facts.placements(fresh.lifecycle).all(|required| {
+                self.facts
+                    .placements(self.lifecycle)
+                    .any(|known| known == required)
+            })
+    }
+    /// The selected revision has a distinct current or write-time boundary.
+    pub fn has_multiple_placements(&self) -> bool {
+        self.facts.additional().next().is_some()
+    }
     pub fn current_class(&self) -> DocClass {
         self.facts.current().class
     }
@@ -272,6 +374,17 @@ impl ClassifiedMetadata {
             .current
             .as_deref()
             .map_or(self.lifecycle, |(_, lc)| *lc)
+    }
+    /// The nearest project recorded at this snapshot's revision.
+    pub fn project(&self) -> Option<FolderRef> {
+        self.facts
+            .recorded
+            .project
+            .clone()
+            .map(|folder_id| FolderRef {
+                space_id: self.reference.space_id.clone(),
+                folder_id,
+            })
     }
     /// The nearest project in the current facts bound by the canonical reader.
     pub fn current_project(&self) -> Option<FolderRef> {
@@ -287,6 +400,53 @@ impl ClassifiedMetadata {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
     }
+    fn current_visible_ancestors(&self, auth: &EngineAuthContext) -> Option<&[FolderId]> {
+        if self.facts.is_purged(self.lifecycle) {
+            return None;
+        }
+        self.can_view(auth).ok()?;
+        let current = self.facts.current();
+        auth.can_view_folder(&current.space, current.project.as_ref())
+            .ok()?;
+        let visible = auth
+            .visible_ancestor_count(&self.reference.space_id, &current.ancestor_folders)
+            .ok()?;
+        Some(&current.ancestor_folders[..visible])
+    }
+    /// Direct parent of the note's current placement within the caller's
+    /// visible ancestor prefix. The Space root is omitted as in note snapshots.
+    pub fn current_visible_parent(&self, auth: &EngineAuthContext) -> Option<FolderId> {
+        if self.facts.current().ancestor_folders.len() <= 1 {
+            return None;
+        }
+        self.current_visible_ancestors(auth)?.first().cloned()
+    }
+    /// True if `folder` lies within the caller's visible portion of the
+    /// note's current ancestor chain.
+    pub fn current_in_folder(&self, folder: &FolderRef, auth: &EngineAuthContext) -> bool {
+        if self.reference.space_id != folder.space_id {
+            return false;
+        }
+        self.current_visible_ancestors(auth)
+            .is_some_and(|ancestors| ancestors.contains(&folder.folder_id))
+    }
+    /// True if delivering this note's path discloses parents above its project.
+    pub fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
+        self.facts.path_requires_space_wide(auth)
+    }
+    /// Structural filter for an already authorized project query. Nested
+    /// projects participate, while Space-level documents do not.
+    pub fn in_project_subtree(&self, project: &FolderRef, auth: &EngineAuthContext) -> bool {
+        auth.can_access_project(&project.space_id, &project.folder_id)
+            && self.can_view(auth).is_ok()
+            // The original write location is an authorization condition,
+            // not part of the selected or current tree.
+            && [&self.facts.recorded, self.facts.current()].into_iter().all(|facts| {
+                facts.space.id == project.space_id
+                    && facts.project.is_some()
+                    && facts.ancestor_folders.contains(&project.folder_id)
+            })
+    }
     pub fn can_view(&self, auth: &EngineAuthContext) -> DomainResult<()> {
         self.facts.can_view(auth)
     }
@@ -300,6 +460,9 @@ impl ClassifiedMetadata {
     pub fn authorize_current_write(&self, auth: &EngineAuthContext) -> DomainResult<()> {
         let current = self.facts.current();
         auth.authorize_direct_write(current, current)
+    }
+    pub fn authorize_current_space_write(&self, auth: &EngineAuthContext) -> DomainResult<()> {
+        auth.authorize_space_write(&self.facts.current().space)
     }
 }
 
@@ -363,6 +526,14 @@ impl ClassifiedDocument {
             digest,
         })
     }
+    /// Retain the additional write-time boundary of a historical snapshot.
+    pub fn bind_original(
+        &mut self,
+        facts: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<()> {
+        self.facts.bind_original(self.lifecycle, facts, lifecycle)
+    }
     pub fn bind_current(&mut self, facts: ResourceFacts, lifecycle: Lifecycle) -> DomainResult<()> {
         self.facts.bind_current(self.lifecycle, facts, lifecycle)
     }
@@ -377,6 +548,31 @@ impl ClassifiedDocument {
     }
     pub fn lifecycle(&self) -> Lifecycle {
         self.lifecycle
+    }
+    /// Attach the placement of a projected revision to a canonical read.
+    /// Keep both the write-time and live checks on a historical document.
+    pub fn with_projected_placement(
+        mut self,
+        selected: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<Self> {
+        if selected.class != self.class() || selected.note.as_ref() != Some(&self.reference.note_id)
+        {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if self.facts.original.is_some() {
+            return Err(DomainError::validation(ValidationReason::CursorStale));
+        }
+        let mut facts = DocumentFacts::new(selected);
+        if let Some(current) = self.facts.current {
+            facts.bind_current(lifecycle, current.0, current.1)?;
+            facts.bind_original(lifecycle, self.facts.recorded, self.lifecycle)?;
+        } else {
+            facts.bind_current(lifecycle, self.facts.recorded, self.lifecycle)?;
+        }
+        self.facts = facts;
+        self.lifecycle = lifecycle;
+        Ok(self)
     }
     pub fn content_bytes(&self) -> usize {
         self.content.len()
@@ -402,6 +598,10 @@ impl ClassifiedDocument {
     }
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
+    }
+    /// True if delivering this note's path discloses parents above its project.
+    pub fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
+        self.facts.path_requires_space_wide(auth)
     }
     pub fn explicit_read<'a>(&'a self, auth: &EngineAuthContext) -> DomainResult<&'a str> {
         if self.facts.is_purged(self.lifecycle) {
@@ -469,8 +669,12 @@ content_wrapper!(SearchContent);
 impl SearchContent {
     /// Keep the placement needed to validate an off-owner search update,
     /// releasing the document body before publication.
-    pub fn into_recorded_ancestor_folders(self) -> Vec<FolderId> {
-        self.0.facts.recorded.ancestor_folders
+    pub fn into_recorded_ancestor_folders(
+        self,
+        authority: &ServiceAuthority,
+    ) -> DomainResult<Vec<FolderId>> {
+        authority.require(ServicePurpose::Search)?;
+        Ok(self.0.facts.recorded.ancestor_folders)
     }
 }
 
@@ -730,28 +934,29 @@ pub enum ProviderMessage {
 }
 /// The class and nearest project at the time a note was read for disclosure.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteDisclosurePlacement {
     pub class: DocClass,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderId>,
 }
 
 /// A metadata-only identity for acquiring current canonical egress authority.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderOrigin {
     Note {
         reference: NoteRef,
         revision: RevisionId,
         digest: ContentDigest,
-        /// Old stored origins can still be read, but cannot match a fresh
-        /// canonical disclosure witness without this placement.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        placement: Option<NoteDisclosurePlacement>,
+        placement: NoteDisclosurePlacement,
     },
     Chat {
         space: SpaceId,
         thread: ChatThreadId,
         entry: ThreadEntrySeq,
         digest: ContentDigest,
+        #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
         project: Option<crate::ids::FolderId>,
     },
     SystemAbility {
@@ -820,13 +1025,11 @@ pub enum ProviderCurrentContent {
         history: HistoryScope,
         digest: ContentDigest,
         space: Space,
-        root: FolderId,
     },
     SpaceProjects {
         history: HistoryScope,
         digest: ContentDigest,
         space: Space,
-        root: FolderId,
     },
 }
 impl ProviderCurrentContent {
@@ -903,19 +1106,25 @@ impl ProviderCurrentContent {
             } => space.id == project.space_id && current.as_ref() == Some(&project.folder_id),
             Self::Folder {
                 reference,
-                ancestor_folders,
+                project: current,
                 space,
                 ..
             } => {
                 space.kind == SpaceKind::Instance
                     || (reference.space_id == project.space_id
-                        && (reference == project || ancestor_folders.contains(&project.folder_id)))
+                        && current.as_ref() == Some(&project.folder_id))
             }
             Self::SystemAbility { .. } => true,
             Self::Space { space, .. } | Self::SpaceProjects { space, .. } => {
                 space.kind == SpaceKind::Instance
             }
         }
+    }
+    /// A folder proof includes parent IDs in addition to its path. Every
+    /// ancestor above the project therefore requires Space-wide authority.
+    fn exposes_project_parents(&self) -> bool {
+        matches!(self, Self::Folder { project: Some(project), ancestor_folders, .. }
+            if ancestor_folders.last() != Some(project))
     }
     pub fn egress_scope(&self) -> Option<&BranchEgressScope> {
         match self {
@@ -941,7 +1150,7 @@ impl ProviderMessage {
                     && value.entry.project.as_ref() == Some(&project.folder_id)
             }
             Self::SystemAbility(_) => true,
-            Self::Metadata(value) => value.content.current.in_project(project),
+            Self::Metadata(value) => value.content.in_project(project),
         }
     }
 
@@ -987,22 +1196,78 @@ impl ProviderMessage {
 }
 
 impl BranchEgressScope {
-    pub fn record_note_metadata(&mut self, meta: &ClassifiedMetadata) {
-        let current = meta.facts.current();
-        self.insert_note_witness(NoteEgressWitness {
-            reference: meta.reference().clone(),
-            class: current.class,
-            project: current.project.clone(),
+    pub fn record_space_metadata(&mut self, space_id: SpaceId) {
+        self.folder_scopes.insert(crate::ports::FolderEgressScope {
+            space_id,
+            project: None,
         });
     }
 
+    fn record_note_content(&mut self, reference: &NoteRef, facts: &DocumentFacts) {
+        let current = facts.current();
+        // A historical disclosure crossing a project boundary cannot be
+        // replayed under the current project's grant alone.
+        if facts
+            .iter()
+            .any(|placement| placement.project != current.project)
+        {
+            self.record_space_metadata(reference.space_id.clone());
+        }
+        self.disclosed_notes.insert(reference.clone());
+    }
+
+    pub fn record_note_metadata(&mut self, meta: &ClassifiedMetadata) {
+        let current = meta.facts.current();
+        if meta
+            .facts
+            .iter()
+            .any(|placement| placement.project != current.project)
+        {
+            self.record_space_metadata(meta.reference().space_id.clone());
+        }
+        if current.class == DocClass::Skill {
+            if meta.lifecycle() == Lifecycle::Active {
+                self.disclosed_notes.insert(meta.reference().clone());
+            }
+        } else {
+            self.class_scopes.insert(crate::ports::ClassEgressScope {
+                space_id: meta.reference().space_id.clone(),
+                project: current.project.clone(),
+                class: current.class,
+            });
+        }
+    }
+
+    pub fn record_note_metadata_for(
+        &mut self,
+        auth: &EngineAuthContext,
+        meta: &ClassifiedMetadata,
+    ) {
+        let current = meta.facts.current();
+        if meta
+            .facts
+            .iter()
+            .any(|placement| placement.project != current.project)
+        {
+            self.record_space_metadata(meta.reference().space_id.clone());
+        }
+        if current.class == DocClass::Skill
+            && matches!(auth.kind(), crate::auth::PrincipalKind::Keeper(_))
+        {
+            if meta.lifecycle() == Lifecycle::Active {
+                self.disclosed_notes.insert(meta.reference().clone());
+            }
+        } else {
+            self.class_scopes.insert(crate::ports::ClassEgressScope {
+                space_id: meta.reference().space_id.clone(),
+                project: current.project.clone(),
+                class: current.class,
+            });
+        }
+    }
+
     pub fn record_note_document(&mut self, doc: &ClassifiedDocument) {
-        let current = doc.facts.current();
-        self.insert_note_witness(NoteEgressWitness {
-            reference: doc.reference().clone(),
-            class: current.class,
-            project: current.project.clone(),
-        });
+        self.record_note_content(doc.reference(), &doc.facts);
     }
 
     pub fn record_current(&mut self, current: &ProviderCurrentContent) {
@@ -1011,16 +1276,17 @@ impl BranchEgressScope {
             ProviderCurrentContent::Folder {
                 reference, project, ..
             } => {
-                self.insert_folder_witness(FolderEgressWitness {
-                    reference: reference.clone(),
+                if current.exposes_project_parents() {
+                    self.record_space_metadata(reference.space_id.clone());
+                }
+                self.folder_scopes.insert(crate::ports::FolderEgressScope {
+                    space_id: reference.space_id.clone(),
                     project: project.clone(),
                 });
             }
-            ProviderCurrentContent::Space { history, .. } => {
-                self.space_metadata.insert(history.space_id.clone());
-            }
-            ProviderCurrentContent::SpaceProjects { history, .. } => {
-                self.space_projects.insert(history.space_id.clone());
+            ProviderCurrentContent::Space { history, .. }
+            | ProviderCurrentContent::SpaceProjects { history, .. } => {
+                self.record_space_metadata(history.space_id.clone());
             }
             ProviderCurrentContent::SystemAbility { .. } => {
                 self.system_ability = true;
@@ -1035,7 +1301,7 @@ impl BranchEgressScope {
                 self.record_note_document(doc.provenance());
             }
             ProviderMessage::Part(part) => {
-                self.record_note_metadata(part.provenance());
+                self.record_note_content(part.provenance().reference(), &part.provenance().facts);
             }
             ProviderMessage::Metadata(meta) => {
                 self.record_current(meta.content.current());
@@ -1139,6 +1405,12 @@ impl CanonicalMetadataContent {
 
     pub fn into_current(self) -> ProviderCurrentContent {
         self.current
+    }
+
+    /// Whether this metadata payload is confined to `project` without
+    /// disclosing parent folders above `project`.
+    pub fn in_project(&self, project: &crate::model::FolderRef) -> bool {
+        self.current.in_project(project) && !self.current.exposes_project_parents()
     }
 }
 
@@ -1262,26 +1534,23 @@ impl ClassEgressFence {
                 reference,
                 space,
                 lifecycle,
-                ancestor_folders,
+                project,
                 ..
             } if history.space_id == reference.space_id
                 && reference.space_id == space.id
                 && *lifecycle == Lifecycle::Active =>
             {
-                auth.check_folder_read(space, &reference.folder_id, ancestor_folders)
+                if current.exposes_project_parents() && !auth.can_access_space_wide(&space.id) {
+                    return Err(DomainError::ResourceNotFound);
+                }
+                auth.check_folder_read(space, project.as_ref())
             }
-            ProviderCurrentContent::Space {
-                history,
-                space,
-                root,
-                ..
+            ProviderCurrentContent::Space { history, space, .. }
+            | ProviderCurrentContent::SpaceProjects { history, space, .. }
+                if history.space_id == space.id =>
+            {
+                auth.check_space_wide_read(space)
             }
-            | ProviderCurrentContent::SpaceProjects {
-                history,
-                space,
-                root,
-                ..
-            } if history.space_id == space.id => auth.check_folder_read(space, root, &[]),
             _ => Err(DomainError::ResourceNotFound),
         }
     }
@@ -1403,13 +1672,22 @@ impl ClassEgressFence {
                     policy,
                 )
             }
-            (ProviderMessage::SystemAbility(_), ProviderCurrentContent::SystemAbility { .. })
-            | (
-                ProviderMessage::Metadata(_),
+            (ProviderMessage::SystemAbility(_), ProviderCurrentContent::SystemAbility { .. }) => {
+                Self::revalidate_origin(auth, policy, current)
+            }
+            (
+                ProviderMessage::Metadata(original),
                 ProviderCurrentContent::Folder { .. }
                 | ProviderCurrentContent::Space { .. }
                 | ProviderCurrentContent::SpaceProjects { .. },
-            ) => Self::revalidate_origin(auth, policy, current),
+            ) => {
+                // The digest binds the canonical path. Recheck the previously
+                // rendered metadata as well as today's recipient-specific proof.
+                let taint = Self::check_metadata_taint(original.content.current(), auth)?;
+                Self::revalidate_origin(auth, policy, current)?;
+                taint.commit(auth);
+                Ok(())
+            }
             _ => Err(DomainError::validation(ValidationReason::SourceMismatch)),
         }
     }
@@ -1618,93 +1896,68 @@ impl ClassEgressFence {
         }
     }
 
-    pub fn validate_note_witness(
+    pub fn validate_class_scope(
         auth: &EngineAuthContext,
         space: &Space,
-        witness: &crate::ports::NoteEgressWitness,
+        scope: &crate::ports::ClassEgressScope,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        if witness.reference.space_id != space.id {
+        if scope.space_id != space.id {
             return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
-        if witness.class == DocClass::EncryptedNote {
+        if scope.class == DocClass::EncryptedNote {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
         }
-        auth.can_view_class_in_space(
-            space,
-            witness.class,
-            Some(&witness.reference),
-            witness.project.as_ref(),
-        )?;
-        Self::provider_policy(space, witness.class, policy)
+        if scope.class == DocClass::Skill
+            && matches!(auth.kind(), crate::auth::PrincipalKind::Keeper(_))
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        auth.can_view_class_in_space(space, scope.class, None, scope.project.as_ref())?;
+        Self::provider_policy(space, scope.class, policy)
     }
 
-    pub fn validate_note_bucket_witness(
+    pub fn validate_folder_scope(
         auth: &EngineAuthContext,
         space: &Space,
-        bucket: &crate::ports::NoteBucketEgressWitness,
+        scope: &crate::ports::FolderEgressScope,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        if bucket.space_id != space.id {
+        if scope.space_id != space.id {
             return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
-        if bucket.class == DocClass::EncryptedNote {
+        auth.can_view_folder(space, scope.project.as_ref())?;
+        Self::metadata_policy(space, policy)
+    }
+
+    pub fn validate_disclosed_note(
+        auth: &EngineAuthContext,
+        space: &Space,
+        note_ref: &NoteRef,
+        resolved: &crate::ports::ResolvedDisclosedNote,
+        policy: &ProviderPolicy,
+    ) -> DomainResult<()> {
+        if note_ref.space_id != space.id {
+            return Err(DomainError::validation(ValidationReason::SourceMismatch));
+        }
+        if resolved.class == DocClass::EncryptedNote {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
         }
-        auth.can_view_class_in_space(space, bucket.class, None, bucket.project.as_ref())?;
-        Self::provider_policy(space, bucket.class, policy)
-    }
-
-    pub fn validate_folder_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        witness: &crate::ports::FolderEgressWitness,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        if witness.reference.space_id != space.id {
-            return Err(DomainError::validation(ValidationReason::SourceMismatch));
-        }
-        auth.can_view_folder_in_space(
-            space,
-            Some(&witness.reference.folder_id),
-            witness.project.as_ref(),
-        )?;
-        Self::metadata_policy(space, policy)
-    }
-
-    pub fn validate_folder_bucket_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        bucket: &crate::ports::FolderBucketEgressWitness,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        if bucket.space_id != space.id {
-            return Err(DomainError::validation(ValidationReason::SourceMismatch));
-        }
-        auth.can_view_folder_in_space(space, None, bucket.project.as_ref())?;
-        Self::metadata_policy(space, policy)
-    }
-
-    pub fn validate_space_wide_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        auth.can_view_folder_in_space(space, None, None)?;
-        Self::metadata_policy(space, policy)
-    }
-
-    pub fn validate_skill_space_witness(
-        auth: &EngineAuthContext,
-        space: &Space,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        auth.can_view_class_in_space(space, DocClass::Skill, None, None)?;
-        Self::provider_policy(space, DocClass::Skill, policy)
+        let facts = ResourceFacts {
+            space: space.clone(),
+            note: Some(note_ref.note_id.clone()),
+            class: resolved.class,
+            project: resolved.project.clone(),
+            ancestor_folders: Vec::new(),
+            space_ability: resolved.space_ability,
+            folder_write_locked: false,
+        };
+        auth.can_view_resource(&facts)?;
+        Self::provider_policy(space, resolved.class, policy)
     }
 
     fn provider_policy(
@@ -1801,6 +2054,7 @@ fn content_part_releases_full_document_arc_immediately() {
                 class: DocClass::UserDoc,
                 project: None,
                 ancestor_folders: vec![FolderId::from_bytes([4; 16])],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
@@ -1848,6 +2102,7 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         class: DocClass::UserDoc,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([4; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -1923,4 +2178,326 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         Err(DomainError::ValidationFailed { diagnostic })
             if diagnostic.reason == ValidationReason::SourceMismatch
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn covers_revision_checks_placement_lifecycles() {
+    let space_id = SpaceId::from_bytes([0x62; 16]);
+    let note_id = crate::ids::NoteId::from_bytes([0x63; 16]);
+    let reference = NoteRef {
+        space_id: space_id.clone(),
+        note_id: note_id.clone(),
+    };
+    let revision = RevisionId::from_bytes([0x64; 16]);
+    let digest = ContentDigest::from_bytes([0x65; 32]);
+    let facts = ResourceFacts {
+        space: Space {
+            id: space_id,
+            kind: SpaceKind::Personal,
+            lifecycle: crate::auth::SpaceLifecycle::Active,
+        },
+        class: DocClass::UserDoc,
+        project: None,
+        ancestor_folders: Vec::new(),
+        space_ability: false,
+        folder_write_locked: false,
+        note: Some(note_id),
+    };
+    let cached = ClassifiedMetadata::from_canonical(
+        reference.clone(),
+        revision.clone(),
+        facts.clone(),
+        Lifecycle::Active,
+        digest,
+    )
+    .unwrap();
+    let mut fresh_trashed_origin = cached.clone();
+    fresh_trashed_origin
+        .bind_original(facts.clone(), Lifecycle::Trashed)
+        .unwrap();
+    assert!(
+        !cached.covers_revision(&fresh_trashed_origin),
+        "Active metadata must not cover fresh metadata with Trashed original placement"
+    );
+
+    let mut fresh_trashed_current = cached.clone();
+    fresh_trashed_current
+        .bind_current(facts.clone(), Lifecycle::Trashed)
+        .unwrap();
+    assert!(
+        !cached.covers_revision(&fresh_trashed_current),
+        "Active metadata must not cover fresh metadata with Trashed current lifecycle"
+    );
+
+    // bind_original normalizes `facts.note: None` identically to bind_current.
+    let mut facts_without_note = facts;
+    facts_without_note.note = None;
+    let mut normalized = cached.clone();
+    normalized
+        .bind_original(facts_without_note, Lifecycle::Trashed)
+        .unwrap();
+    assert!(fresh_trashed_origin.covers_revision(&normalized));
+}
+
+#[cfg(test)]
+#[test]
+fn current_in_folder_hides_ancestors_above_pinned_project_root() {
+    use crate::auth::{EngineAuthContext, SpaceGrant, SpaceLifecycle, SpaceRole, VerifiedHuman};
+    use crate::ids::{GrantId, NoteId, PrincipalId};
+
+    let space_id = SpaceId::from_bytes([0x41; 16]);
+    let root_id = FolderId::from_bytes([0x42; 16]);
+    let parent_id = FolderId::from_bytes([0x43; 16]);
+    let project_id = FolderId::from_bytes([0x44; 16]);
+    let child_id = FolderId::from_bytes([0x45; 16]);
+    let note_id = NoteId::from_bytes([0x46; 16]);
+    let revision = RevisionId::from_bytes([0x47; 16]);
+
+    let space = Space {
+        id: space_id.clone(),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let facts = ResourceFacts {
+        space,
+        class: DocClass::UserDoc,
+        project: Some(project_id.clone()),
+        ancestor_folders: vec![
+            child_id.clone(),
+            project_id.clone(),
+            parent_id.clone(),
+            root_id.clone(),
+        ],
+        space_ability: false,
+        folder_write_locked: false,
+        note: Some(note_id.clone()),
+    };
+    let meta = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: space_id.clone(),
+            note_id,
+        },
+        revision,
+        facts,
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x49; 32]),
+    )
+    .unwrap();
+
+    let mut grants = std::collections::BTreeMap::new();
+    grants.insert(
+        space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            write_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            project_root: Some(project_id.clone()),
+        },
+    );
+    let pinned_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x4a; 16]),
+        GrantId::from_bytes([0x4b; 16]),
+        grants,
+        false,
+    ));
+
+    let fref = |folder_id: FolderId| FolderRef {
+        space_id: space_id.clone(),
+        folder_id,
+    };
+    assert_eq!(
+        meta.current_visible_parent(&pinned_auth),
+        Some(child_id.clone())
+    );
+    assert!(meta.current_in_folder(&fref(child_id), &pinned_auth));
+    assert!(meta.current_in_folder(&fref(project_id.clone()), &pinned_auth));
+    assert!(
+        !meta.current_in_folder(&fref(parent_id), &pinned_auth),
+        "ancestor above pinned project_root must not be disclosed"
+    );
+    assert!(
+        !meta.current_in_folder(&fref(root_id), &pinned_auth),
+        "space root above pinned project_root must not be disclosed"
+    );
+
+    // Moving directly into the pinned project leaves just one visible ancestor.
+    let mut current = meta.facts.current().clone();
+    current.ancestor_folders.remove(0);
+    let mut moved = meta;
+    moved.bind_current(current, Lifecycle::Active).unwrap();
+    assert_eq!(moved.current_visible_parent(&pinned_auth), Some(project_id));
+}
+
+#[cfg(test)]
+#[test]
+fn current_visible_parent_and_in_folder_require_current_authorization() {
+    use crate::auth::{EngineAuthContext, SpaceGrant, SpaceLifecycle, SpaceRole, VerifiedHuman};
+    use crate::ids::{GrantId, NoteId, PrincipalId};
+
+    let space_id = SpaceId::from_bytes([0x51; 16]);
+    let root_id = FolderId::from_bytes([0x52; 16]);
+    let team_id = FolderId::from_bytes([0x53; 16]);
+    let docs_id = FolderId::from_bytes([0x54; 16]);
+    let sub_id = FolderId::from_bytes([0x55; 16]);
+    let abilities_id = FolderId::from_bytes([0x56; 16]);
+    let note_id = NoteId::from_bytes([0x57; 16]);
+    let revision = RevisionId::from_bytes([0x58; 16]);
+
+    let fref = |folder_id: FolderId| FolderRef {
+        space_id: space_id.clone(),
+        folder_id,
+    };
+    let make_auth = |read_classes: &[DocClass], project_root: Option<FolderId>| {
+        let mut grants = std::collections::BTreeMap::new();
+        grants.insert(
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: read_classes.iter().copied().collect(),
+                write_classes: read_classes.iter().copied().collect(),
+                project_root,
+            },
+        );
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x5a; 16]),
+            GrantId::from_bytes([0x5b; 16]),
+            grants,
+            false,
+        ))
+    };
+
+    // 1. Nested project `Root/Team/Docs/sub` must stay hidden from a `Team`-pinned caller.
+    let nested_meta = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: space_id.clone(),
+            note_id: note_id.clone(),
+        },
+        revision.clone(),
+        ResourceFacts {
+            space: Space {
+                id: space_id.clone(),
+                kind: SpaceKind::Shared,
+                lifecycle: SpaceLifecycle::Active,
+            },
+            class: DocClass::UserDoc,
+            project: Some(docs_id.clone()),
+            ancestor_folders: vec![
+                sub_id.clone(),
+                docs_id.clone(),
+                team_id.clone(),
+                root_id.clone(),
+            ],
+            space_ability: false,
+            folder_write_locked: false,
+            note: Some(note_id.clone()),
+        },
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x5c; 32]),
+    )
+    .unwrap();
+    let team_pin = make_auth(&[DocClass::UserDoc], Some(team_id.clone()));
+    assert_eq!(nested_meta.current_visible_parent(&team_pin), None);
+    assert!(!nested_meta.current_in_folder(&fref(sub_id.clone()), &team_pin));
+    assert!(!nested_meta.current_in_folder(&fref(docs_id.clone()), &team_pin));
+    assert!(!nested_meta.current_in_folder(&fref(team_id.clone()), &team_pin));
+
+    // 2. Revoked read class and inactive Space hide both parent and folder membership.
+    let revoked_class = make_auth(&[DocClass::AgentMemory], Some(docs_id.clone()));
+    assert_eq!(nested_meta.current_visible_parent(&revoked_class), None);
+    assert!(!nested_meta.current_in_folder(&fref(sub_id.clone()), &revoked_class));
+    assert!(!nested_meta.current_in_folder(&fref(docs_id.clone()), &revoked_class));
+
+    let mut archived_current = nested_meta.facts.current().clone();
+    archived_current.space.lifecycle = SpaceLifecycle::Archived;
+    let mut archived_meta = nested_meta.clone();
+    archived_meta
+        .bind_current(archived_current, Lifecycle::Active)
+        .unwrap();
+    let docs_pin = make_auth(&[DocClass::UserDoc], Some(docs_id.clone()));
+    assert_eq!(archived_meta.current_visible_parent(&docs_pin), None);
+    assert!(!archived_meta.current_in_folder(&fref(sub_id), &docs_pin));
+
+    // 3. Space-level skill under `Root/.abilities` stays hidden from a `Root`-pinned caller.
+    let space_skill = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: space_id.clone(),
+            note_id: note_id.clone(),
+        },
+        revision,
+        ResourceFacts {
+            space: Space {
+                id: space_id.clone(),
+                kind: SpaceKind::Shared,
+                lifecycle: SpaceLifecycle::Active,
+            },
+            class: DocClass::Skill,
+            project: None,
+            ancestor_folders: vec![abilities_id.clone(), root_id.clone()],
+            space_ability: true,
+            folder_write_locked: false,
+            note: Some(note_id),
+        },
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x5d; 32]),
+    )
+    .unwrap();
+    let root_pin = make_auth(&[DocClass::Skill], Some(root_id.clone()));
+    assert_eq!(space_skill.current_visible_parent(&root_pin), None);
+    assert!(!space_skill.current_in_folder(&fref(abilities_id.clone()), &root_pin));
+    assert!(!space_skill.current_in_folder(&fref(root_id.clone()), &root_pin));
+
+    // 4. Project-pinned Keeper with a pinned Space-level skill passes `can_view`,
+    //    but `can_view_folder` still hides the Space-root `.abilities` folder chain.
+    let space_wide = make_auth(&[DocClass::Skill], None);
+    let keeper_pin = space_wide
+        .for_keeper(
+            crate::ids::AgentRunId::from_bytes([0x5e; 16]),
+            space_id.clone(),
+            Some(root_id.clone()),
+            std::collections::BTreeSet::from([NoteRef {
+                space_id: space_id.clone(),
+                note_id: space_skill.reference().note_id.clone(),
+            }]),
+        )
+        .unwrap();
+    assert!(space_skill.can_view(&keeper_pin).is_ok());
+    assert_eq!(space_skill.current_visible_parent(&keeper_pin), None);
+    assert!(!space_skill.current_in_folder(&fref(abilities_id), &keeper_pin));
+    assert!(!space_skill.current_in_folder(&fref(root_id.clone()), &keeper_pin));
+
+    // 5. Purged current lifecycle or inaccessible recorded placement hides the current folder chain.
+    let mut purged_meta = nested_meta.clone();
+    purged_meta
+        .bind_current(nested_meta.facts.current().clone(), Lifecycle::Purged)
+        .unwrap();
+    assert_eq!(purged_meta.current_visible_parent(&docs_pin), None);
+    assert!(!purged_meta.current_in_folder(&fref(docs_id.clone()), &docs_pin));
+
+    let mut moved_meta = ClassifiedMetadata::from_canonical(
+        nested_meta.reference().clone(),
+        nested_meta.revision().clone(),
+        ResourceFacts {
+            space: Space {
+                id: space_id.clone(),
+                kind: SpaceKind::Shared,
+                lifecycle: SpaceLifecycle::Active,
+            },
+            class: DocClass::UserDoc,
+            project: Some(team_id.clone()),
+            ancestor_folders: vec![team_id, root_id],
+            space_ability: false,
+            folder_write_locked: false,
+            note: Some(nested_meta.reference().note_id.clone()),
+        },
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x5f; 32]),
+    )
+    .unwrap();
+    moved_meta
+        .bind_current(nested_meta.facts.current().clone(), Lifecycle::Active)
+        .unwrap();
+    assert!(moved_meta.can_view(&docs_pin).is_err());
+    assert_eq!(moved_meta.current_visible_parent(&docs_pin), None);
+    assert!(!moved_meta.current_in_folder(&fref(docs_id), &docs_pin));
 }
