@@ -25,8 +25,8 @@ use notarium_core::{
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::service) struct RevokedAttachmentReplay {
-    target: ProviderAttachmentTarget,
-    resource_owner: PrincipalId,
+    pub(in crate::service) target: ProviderAttachmentTarget,
+    pub(in crate::service) resource_owner: PrincipalId,
 }
 
 pub(super) fn disclosure(value: &ProviderDisclosure, kind: SpaceKind) -> Result<(), PortError> {

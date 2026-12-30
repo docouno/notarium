@@ -2570,6 +2570,98 @@ async fn exercise(pg: bool) {
         seq_after_real_rename,
         "pg={pg}: replaying no-op receipts must allocate 0 new SpaceSeq"
     );
+    // Also verify directly at the Canonical port that a receipt-only no-op
+    // `move_folder` on a folder containing a nested project preserves
+    // `contains_project == true` when replayed after a subsequent real rename.
+    let direct_noop_move = change(
+        &fixture.canonical,
+        &personal,
+        &wrap_ref,
+        MoveFolder {
+            folder: proj_parent_id.clone(),
+            new_parent: Some(personal_root.clone()),
+        },
+    )
+    .await;
+    let first_direct_noop = fixture
+        .canonical
+        .move_folder(personal.clone(), direct_noop_move.clone())
+        .await
+        .expect("direct canonical no-op move_folder must succeed");
+    assert!(
+        matches!(
+            first_direct_noop,
+            notarium_core::ports::FolderWriteOutcome::Unchanged {
+                replayed: false,
+                ..
+            }
+        ),
+        "pg={pg}: initial direct no-op move_folder must be Unchanged(replayed=false)"
+    );
+    assert!(
+        first_direct_noop.value().contains_project,
+        "pg={pg}: initial direct no-op move_folder must report contains_project=true"
+    );
+    assert_eq!(
+        fixture
+            .canonical
+            .read_space(&personal.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_after_real_rename,
+        "pg={pg}: direct canonical no-op move_folder must allocate 0 SpaceSeq"
+    );
+    fixture
+        .canonical
+        .rename_folder(
+            personal.clone(),
+            change(
+                &fixture.canonical,
+                &personal,
+                &wrap_ref,
+                RenameFolder {
+                    folder: proj_parent_id.clone(),
+                    name: "fx-wrap-direct-later".into(),
+                },
+            )
+            .await,
+        )
+        .await
+        .unwrap();
+    let seq_after_second_rename = fixture
+        .canonical
+        .read_space(&personal.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    assert!(seq_after_second_rename > seq_after_real_rename);
+    let replayed_direct_noop = fixture
+        .canonical
+        .move_folder(personal.clone(), direct_noop_move)
+        .await
+        .expect("replaying direct canonical no-op move_folder after later rename must succeed");
+    assert!(
+        matches!(
+            replayed_direct_noop,
+            notarium_core::ports::FolderWriteOutcome::Unchanged { replayed: true, .. }
+        ),
+        "pg={pg}: replayed direct no-op move_folder must return Unchanged(replayed=true)"
+    );
+    assert!(
+        replayed_direct_noop.value().contains_project,
+        "pg={pg}: replayed direct no-op move_folder must preserve contains_project=true"
+    );
+    assert_eq!(
+        fixture
+            .canonical
+            .read_space(&personal.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_after_second_rename,
+        "pg={pg}: replaying direct canonical no-op move_folder must allocate 0 SpaceSeq"
+    );
 
     // =========================================================================
     // Scenario 12: Header-first display, optional `space` on `get_note` for

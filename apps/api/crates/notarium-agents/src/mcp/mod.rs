@@ -242,7 +242,11 @@ pub struct McpToolResult {
     #[serde(skip)]
     tool: ToolName,
     #[serde(skip)]
-    display_value: Value,
+    display_value: Option<Value>,
+    #[serde(skip)]
+    sanitize_deferred: bool,
+    #[serde(skip)]
+    rendered_full: bool,
 }
 
 /// The internal chat writer stores these exact bytes in the typed Tool entry.
@@ -300,10 +304,259 @@ struct RenderedDisplayParts {
     full: String,
 }
 
-fn render_header_block(tool: ToolName, header: &Map<String, Value>) -> Result<String, PortError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SanitizeMode {
+    None,
+    Display,
+    Activation,
+    ActivationSkills,
+    StartSession,
+}
+
+fn tool_sanitize_mode(tool: ToolName) -> SanitizeMode {
+    match tool {
+        ToolName::UseRole | ToolName::UseSkill => SanitizeMode::Activation,
+        ToolName::StartSession => SanitizeMode::StartSession,
+        _ => SanitizeMode::Display,
+    }
+}
+
+fn needs_sanitize_for_tool(tool: ToolName, display: &Value) -> bool {
+    match tool {
+        ToolName::UseRole | ToolName::UseSkill => corpus::needs_sanitize_activation(display),
+        ToolName::StartSession => display.as_object().map_or_else(
+            || corpus::needs_sanitize_display(display),
+            |fields| {
+                fields.iter().any(|(key, value)| {
+                    if key == "activeRole" {
+                        corpus::needs_sanitize_activation(value)
+                    } else {
+                        corpus::has_control_tag(key) || corpus::needs_sanitize_display(value)
+                    }
+                })
+            },
+        ),
+        _ => corpus::needs_sanitize_display(display),
+    }
+}
+
+fn sanitize_value_for_tool(tool: ToolName, display: &mut Value) {
+    match tool {
+        ToolName::UseRole | ToolName::UseSkill => corpus::sanitize_activation(display),
+        ToolName::StartSession => {
+            let active_role = display
+                .as_object_mut()
+                .and_then(|fields| fields.remove("activeRole"));
+            corpus::sanitize_display(display);
+            if let Some(mut role) = active_role {
+                corpus::sanitize_activation(&mut role);
+                display["activeRole"] = role;
+            }
+        }
+        _ => corpus::sanitize_display(display),
+    }
+}
+
+struct SanitizedValue<'a>(&'a Value, SanitizeMode);
+
+impl serde::Serialize for SanitizedValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match (self.1, self.0) {
+            (SanitizeMode::None, value) => value.serialize(serializer),
+            (SanitizeMode::Display, Value::String(text)) => {
+                if let Some(safe) = corpus::sanitize_text(text) {
+                    serializer.serialize_str(&safe)
+                } else {
+                    serializer.serialize_str(text)
+                }
+            }
+            (SanitizeMode::Display, Value::Array(items)) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&SanitizedValue(item, SanitizeMode::Display))?;
+                }
+                seq.end()
+            }
+            (SanitizeMode::Display, Value::Object(fields)) => {
+                if fields.keys().any(|k| corpus::has_control_tag(k)) {
+                    let mut deduped: std::collections::BTreeMap<std::borrow::Cow<'_, str>, &Value> =
+                        std::collections::BTreeMap::new();
+                    for (key, value) in fields {
+                        let safe_key = corpus::sanitize_text(key).map_or(
+                            std::borrow::Cow::Borrowed(key.as_str()),
+                            std::borrow::Cow::Owned,
+                        );
+                        deduped.insert(safe_key, value);
+                    }
+                    let mut map = serializer.serialize_map(Some(deduped.len()))?;
+                    for (key, value) in deduped {
+                        map.serialize_entry(&*key, &SanitizedValue(value, SanitizeMode::Display))?;
+                    }
+                    map.end()
+                } else {
+                    let mut map = serializer.serialize_map(Some(fields.len()))?;
+                    for (key, value) in fields {
+                        map.serialize_entry(key, &SanitizedValue(value, SanitizeMode::Display))?;
+                    }
+                    map.end()
+                }
+            }
+            (SanitizeMode::ActivationSkills, Value::Array(items)) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&SanitizedValue(item, SanitizeMode::Activation))?;
+                }
+                seq.end()
+            }
+            (SanitizeMode::ActivationSkills, other) => {
+                SanitizedValue(other, SanitizeMode::Display).serialize(serializer)
+            }
+            (SanitizeMode::Activation, Value::Object(fields)) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    match (key.as_str(), value) {
+                        ("instructions", Value::String(_)) => {
+                            map.serialize_entry(key, value)?;
+                        }
+                        ("skills", Value::Array(_)) => {
+                            map.serialize_entry(
+                                key,
+                                &SanitizedValue(value, SanitizeMode::ActivationSkills),
+                            )?;
+                        }
+                        (_, value) => {
+                            map.serialize_entry(
+                                key,
+                                &SanitizedValue(value, SanitizeMode::Display),
+                            )?;
+                        }
+                    }
+                }
+                map.end()
+            }
+            (SanitizeMode::Activation, other) => {
+                SanitizedValue(other, SanitizeMode::Display).serialize(serializer)
+            }
+            (SanitizeMode::StartSession, Value::Object(fields)) => {
+                if fields.keys().any(|k| corpus::has_control_tag(k)) {
+                    let mut deduped: std::collections::BTreeMap<
+                        std::borrow::Cow<'_, str>,
+                        (&Value, SanitizeMode),
+                    > = std::collections::BTreeMap::new();
+                    for (key, value) in fields {
+                        if key == "activeRole" {
+                            continue;
+                        }
+                        let safe_key = corpus::sanitize_text(key).map_or(
+                            std::borrow::Cow::Borrowed(key.as_str()),
+                            std::borrow::Cow::Owned,
+                        );
+                        deduped.insert(safe_key, (value, SanitizeMode::Display));
+                    }
+                    if let Some(role) = fields.get("activeRole") {
+                        deduped.insert(
+                            std::borrow::Cow::Borrowed("activeRole"),
+                            (role, SanitizeMode::Activation),
+                        );
+                    }
+                    let mut map = serializer.serialize_map(Some(deduped.len()))?;
+                    for (key, (value, mode)) in deduped {
+                        map.serialize_entry(&*key, &SanitizedValue(value, mode))?;
+                    }
+                    map.end()
+                } else {
+                    let mut map = serializer.serialize_map(Some(fields.len()))?;
+                    for (key, value) in fields {
+                        let mode = if key == "activeRole" {
+                            SanitizeMode::Activation
+                        } else {
+                            SanitizeMode::Display
+                        };
+                        map.serialize_entry(key, &SanitizedValue(value, mode))?;
+                    }
+                    map.end()
+                }
+            }
+            (SanitizeMode::StartSession, other) => {
+                SanitizedValue(other, SanitizeMode::Display).serialize(serializer)
+            }
+            (_, other) => other.serialize(serializer),
+        }
+    }
+}
+
+enum BorrowedJson<'a> {
+    Val(&'a Value, SanitizeMode),
+    Obj(Vec<(std::borrow::Cow<'a, str>, &'a Value, SanitizeMode)>),
+}
+
+impl serde::Serialize for BorrowedJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Val(value, mode) => SanitizedValue(value, *mode).serialize(serializer),
+            Self::Obj(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value, mode) in entries {
+                    map.serialize_entry(&**key, &SanitizedValue(value, *mode))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+struct BorrowedObject<'a>(Vec<(std::borrow::Cow<'a, str>, BorrowedJson<'a>)>);
+
+impl serde::Serialize for BorrowedObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(&**key, value)?;
+        }
+        map.end()
+    }
+}
+
+fn render_header_block_borrowed(
+    tool: ToolName,
+    header: &BorrowedObject<'_>,
+) -> Result<String, PortError> {
+    let mut text = format!("## {}\n\n", tool.name());
+    if !header.0.is_empty() {
+        let encoded = serde_json::to_string_pretty(header)
+            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        text.push_str("```json\n");
+        text.push_str(&encoded);
+        text.push_str("\n```\n");
+    }
+    Ok(text)
+}
+
+fn render_header_block(
+    tool: ToolName,
+    header: &Map<String, Value>,
+    sanitize_mode: SanitizeMode,
+) -> Result<String, PortError> {
     let mut text = format!("## {}\n\n", tool.name());
     if !header.is_empty() {
-        let encoded = serde_json::to_string_pretty(&Value::Object(header.clone()))
+        let entries: Vec<(std::borrow::Cow<'_, str>, BorrowedJson<'_>)> = header
+            .iter()
+            .map(|(k, v)| {
+                let mode = if sanitize_mode == SanitizeMode::None {
+                    SanitizeMode::None
+                } else {
+                    SanitizeMode::Display
+                };
+                (
+                    std::borrow::Cow::Borrowed(k.as_str()),
+                    BorrowedJson::Val(v, mode),
+                )
+            })
+            .collect();
+        let encoded = serde_json::to_string_pretty(&BorrowedObject(entries))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         text.push_str("```json\n");
         text.push_str(&encoded);
@@ -316,6 +569,15 @@ fn render_header_block(tool: ToolName, header: &Map<String, Value>) -> Result<St
 thread_local! {
     static DISPLAY_RENDER_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DISPLAY_COPIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DISPLAY_FORMATTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn min_json_bytes_map(map: &Map<String, Value>) -> usize {
+    map.iter().fold(2usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(3)
+            .saturating_add(min_json_bytes(v))
+    })
 }
 
 fn min_json_bytes(value: &Value) -> usize {
@@ -328,11 +590,7 @@ fn min_json_bytes(value: &Value) -> usize {
         Value::Array(items) => items
             .iter()
             .fold(2usize, |acc, item| acc.saturating_add(min_json_bytes(item))),
-        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
-            acc.saturating_add(k.len())
-                .saturating_add(3)
-                .saturating_add(min_json_bytes(v))
-        }),
+        Value::Object(map) => min_json_bytes_map(map),
     }
 }
 
@@ -364,6 +622,7 @@ fn clone_map_without_key(
 fn extract_header_parts(
     tool: ToolName,
     fields: &Map<String, Value>,
+    sanitize_mode: SanitizeMode,
 ) -> Result<(Map<String, Value>, String), PortError> {
     let mut header = Map::new();
     for (key, value) in fields {
@@ -371,6 +630,7 @@ fn extract_header_parts(
             continue;
         }
         if HEADER_KEYS.contains(&key.as_str()) {
+            record_copied_value(value);
             header.insert(key.clone(), value.clone());
         } else if let Some((_, atomic_subkeys)) = NESTED_HEADER_OBJECTS
             .iter()
@@ -383,6 +643,7 @@ fn extract_header_parts(
                     && !sub_val.is_object()
                     && !sub_val.is_array()
                 {
+                    record_copied_value(sub_val);
                     sub_header.insert(sub_key.clone(), sub_val.clone());
                 }
             }
@@ -391,24 +652,29 @@ fn extract_header_parts(
             }
         }
     }
-    let header_prefix = render_header_block(tool, &header)?;
+    let header_prefix = render_header_block(tool, &header, sanitize_mode)?;
+    #[cfg(test)]
+    DISPLAY_FORMATTED_BYTES.with(|c| c.set(c.get().saturating_add(header_prefix.len())));
     Ok((header, header_prefix))
 }
 
-fn render_tool_display_parts(
+fn render_tool_display_parts_mode(
     tool: ToolName,
     display: &Value,
+    sanitize_mode: SanitizeMode,
 ) -> Result<RenderedDisplayParts, PortError> {
     #[cfg(test)]
     DISPLAY_RENDER_EVALS.with(|c| c.set(c.get().saturating_add(1)));
 
     let Some(fields) = display.as_object() else {
         let mut full = format!("## {}\n\n", tool.name());
-        let data = serde_json::to_string_pretty(display)
+        let data = serde_json::to_string_pretty(&SanitizedValue(display, sanitize_mode))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         full.push_str("```json\n");
         full.push_str(&data);
         full.push_str("\n```\n");
+        #[cfg(test)]
+        DISPLAY_FORMATTED_BYTES.with(|c| c.set(c.get().saturating_add(full.len())));
         return Ok(RenderedDisplayParts {
             #[cfg(test)]
             header_prefix: format!("## {}\n\n", tool.name()),
@@ -416,52 +682,148 @@ fn render_tool_display_parts(
         });
     };
 
-    let mut header = Map::new();
-    let mut meta_body = Map::new();
-    let mut tail_body = Map::new();
-    let mut top_instructions: Option<&str> = None;
+    let sanitize_keys = matches!(
+        sanitize_mode,
+        SanitizeMode::Display | SanitizeMode::StartSession
+    ) && fields.keys().any(|k| corpus::has_control_tag(k));
+    let mut header: Vec<(std::borrow::Cow<'_, str>, BorrowedJson<'_>)> = Vec::new();
+    let mut meta_body: Vec<(std::borrow::Cow<'_, str>, BorrowedJson<'_>)> = Vec::new();
+    let mut tail_body: Vec<(std::borrow::Cow<'_, str>, BorrowedJson<'_>)> = Vec::new();
+    let mut top_instructions: Option<std::borrow::Cow<'_, str>> = None;
 
     for (key, value) in fields {
         if key == "instructions"
             && let Some(instructions) = value.as_str()
         {
-            top_instructions = Some(instructions);
+            top_instructions = Some(match sanitize_mode {
+                SanitizeMode::None | SanitizeMode::Activation | SanitizeMode::ActivationSkills => {
+                    std::borrow::Cow::Borrowed(instructions)
+                }
+                SanitizeMode::Display | SanitizeMode::StartSession => {
+                    corpus::sanitize_text(instructions).map_or(
+                        std::borrow::Cow::Borrowed(instructions),
+                        std::borrow::Cow::Owned,
+                    )
+                }
+            });
             continue;
         }
+        let field_mode = match sanitize_mode {
+            SanitizeMode::None => SanitizeMode::None,
+            SanitizeMode::Activation => match (key.as_str(), value) {
+                ("skills", Value::Array(_)) => SanitizeMode::ActivationSkills,
+                _ => SanitizeMode::Display,
+            },
+            SanitizeMode::ActivationSkills => SanitizeMode::Activation,
+            SanitizeMode::StartSession => {
+                if key == "activeRole" {
+                    SanitizeMode::Activation
+                } else {
+                    SanitizeMode::Display
+                }
+            }
+            SanitizeMode::Display => SanitizeMode::Display,
+        };
         if HEADER_KEYS.contains(&key.as_str()) {
-            record_copied_value(value);
-            header.insert(key.clone(), value.clone());
+            header.push((
+                std::borrow::Cow::Borrowed(key.as_str()),
+                BorrowedJson::Val(value, field_mode),
+            ));
         } else if let Some((_, atomic_subkeys)) = NESTED_HEADER_OBJECTS
             .iter()
             .find(|(name, _)| *name == key.as_str())
             && let Some(sub) = value.as_object()
         {
-            let mut sub_header = Map::new();
-            let mut sub_body = Map::new();
+            let sub_sanitize_keys = field_mode == SanitizeMode::Display
+                && sub.keys().any(|k| corpus::has_control_tag(k));
+            let mut sub_header: Vec<(std::borrow::Cow<'_, str>, &Value, SanitizeMode)> = Vec::new();
+            let mut sub_body: Vec<(std::borrow::Cow<'_, str>, &Value, SanitizeMode)> = Vec::new();
             for (sub_key, sub_val) in sub {
-                record_copied_value(sub_val);
                 if atomic_subkeys.contains(&sub_key.as_str())
                     && !sub_val.is_object()
                     && !sub_val.is_array()
                 {
-                    sub_header.insert(sub_key.clone(), sub_val.clone());
+                    let val_mode = if field_mode == SanitizeMode::None {
+                        SanitizeMode::None
+                    } else {
+                        SanitizeMode::Display
+                    };
+                    sub_header.push((
+                        std::borrow::Cow::Borrowed(sub_key.as_str()),
+                        sub_val,
+                        val_mode,
+                    ));
                 } else {
-                    sub_body.insert(sub_key.clone(), sub_val.clone());
+                    let val_mode = match field_mode {
+                        SanitizeMode::None => SanitizeMode::None,
+                        SanitizeMode::Activation => match (sub_key.as_str(), sub_val) {
+                            ("instructions", Value::String(_)) => SanitizeMode::None,
+                            ("skills", Value::Array(_)) => SanitizeMode::ActivationSkills,
+                            _ => SanitizeMode::Display,
+                        },
+                        _ => SanitizeMode::Display,
+                    };
+                    let safe_sub_key = if sub_sanitize_keys {
+                        corpus::sanitize_text(sub_key).map_or(
+                            std::borrow::Cow::Borrowed(sub_key.as_str()),
+                            std::borrow::Cow::Owned,
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(sub_key.as_str())
+                    };
+                    sub_body.push((safe_sub_key, sub_val, val_mode));
                 }
             }
+            if sub_sanitize_keys && sub_body.len() > 1 {
+                let mut deduped: std::collections::BTreeMap<
+                    std::borrow::Cow<'_, str>,
+                    (&Value, SanitizeMode),
+                > = std::collections::BTreeMap::new();
+                for (sk, sv, sm) in sub_body {
+                    deduped.insert(sk, (sv, sm));
+                }
+                sub_body = deduped
+                    .into_iter()
+                    .map(|(sk, (sv, sm))| (sk, sv, sm))
+                    .collect();
+            }
             if !sub_header.is_empty() {
-                header.insert(key.clone(), Value::Object(sub_header));
+                header.push((
+                    std::borrow::Cow::Borrowed(key.as_str()),
+                    BorrowedJson::Obj(sub_header),
+                ));
             }
             if !sub_body.is_empty() {
-                meta_body.insert(key.clone(), Value::Object(sub_body));
+                meta_body.push((
+                    std::borrow::Cow::Borrowed(key.as_str()),
+                    BorrowedJson::Obj(sub_body),
+                ));
             }
         } else if TAIL_BODY_KEYS.contains(&key.as_str()) {
-            record_copied_value(value);
-            tail_body.insert(key.clone(), value.clone());
+            tail_body.push((
+                std::borrow::Cow::Borrowed(key.as_str()),
+                BorrowedJson::Val(value, field_mode),
+            ));
         } else {
-            record_copied_value(value);
-            meta_body.insert(key.clone(), value.clone());
+            let safe_key = if sanitize_keys {
+                corpus::sanitize_text(key).map_or(
+                    std::borrow::Cow::Borrowed(key.as_str()),
+                    std::borrow::Cow::Owned,
+                )
+            } else {
+                std::borrow::Cow::Borrowed(key.as_str())
+            };
+            meta_body.push((safe_key, BorrowedJson::Val(value, field_mode)));
         }
+    }
+
+    if sanitize_keys && meta_body.len() > 1 {
+        let mut deduped: std::collections::BTreeMap<std::borrow::Cow<'_, str>, BorrowedJson<'_>> =
+            std::collections::BTreeMap::new();
+        for (k, v) in meta_body {
+            deduped.insert(k, v);
+        }
+        meta_body = deduped.into_iter().collect();
     }
 
     // Fixed-size atomic metadata tokens always come first so truncation never
@@ -469,10 +831,11 @@ fn render_tool_display_parts(
     // `nextCursor`, or `abilitiesNextCursor`.
     let has_header = !header.is_empty();
     let has_meta_body = !meta_body.is_empty();
-    let header_prefix = render_header_block(tool, &header)?;
+    let header_obj = BorrowedObject(header);
+    let header_prefix = render_header_block_borrowed(tool, &header_obj)?;
     let mut body = String::new();
 
-    if let Some(instructions) = top_instructions {
+    if let Some(instructions) = top_instructions.as_deref() {
         if has_header {
             body.push('\n');
         }
@@ -487,7 +850,7 @@ fn render_tool_display_parts(
         if has_header || top_instructions.is_some() {
             body.push('\n');
         }
-        let encoded = serde_json::to_string_pretty(&Value::Object(meta_body))
+        let encoded = serde_json::to_string_pretty(&BorrowedObject(meta_body))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         body.push_str("```json\n");
         body.push_str(&encoded);
@@ -498,7 +861,7 @@ fn render_tool_display_parts(
         if has_header || top_instructions.is_some() || has_meta_body {
             body.push('\n');
         }
-        let encoded = serde_json::to_string_pretty(&Value::Object(tail_body))
+        let encoded = serde_json::to_string_pretty(&BorrowedObject(tail_body))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         body.push_str("```json\n");
         body.push_str(&encoded);
@@ -508,6 +871,8 @@ fn render_tool_display_parts(
     let mut full = String::with_capacity(header_prefix.len() + body.len());
     full.push_str(&header_prefix);
     full.push_str(&body);
+    #[cfg(test)]
+    DISPLAY_FORMATTED_BYTES.with(|c| c.set(c.get().saturating_add(full.len())));
 
     Ok(RenderedDisplayParts {
         #[cfg(test)]
@@ -516,8 +881,20 @@ fn render_tool_display_parts(
     })
 }
 
-fn render_tool_display(tool: ToolName, display: &Value) -> Result<String, PortError> {
-    Ok(render_tool_display_parts(tool, display)?.full)
+#[cfg(test)]
+fn render_tool_display_parts(
+    tool: ToolName,
+    display: &Value,
+) -> Result<RenderedDisplayParts, PortError> {
+    render_tool_display_parts_mode(tool, display, SanitizeMode::None)
+}
+
+fn render_tool_display_mode(
+    tool: ToolName,
+    display: &Value,
+    sanitize_mode: SanitizeMode,
+) -> Result<String, PortError> {
+    Ok(render_tool_display_parts_mode(tool, display, sanitize_mode)?.full)
 }
 
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {
@@ -570,59 +947,153 @@ fn truncate_free_text(text: &str, max_bytes: usize) -> String {
     out
 }
 
-fn max_all_strings_len(value: &Value) -> usize {
+fn truncate_free_text_mode(
+    text: &str,
+    max_bytes: usize,
+    raw_prefix: bool,
+    sanitize_string: bool,
+) -> String {
+    if sanitize_string && corpus::has_control_tag(text) {
+        let prefix = if text.len() > max_bytes.saturating_add(64) {
+            &text[..floor_char_boundary(text, max_bytes.saturating_add(64))]
+        } else {
+            text
+        };
+        let sanitized = corpus::sanitize_text(prefix);
+        let effective = sanitized.as_deref().unwrap_or(prefix);
+        if effective.len() > max_bytes || prefix.len() < text.len() {
+            return if raw_prefix {
+                effective[..floor_char_boundary(effective, max_bytes)].to_owned()
+            } else {
+                truncate_free_text(effective, max_bytes)
+            };
+        }
+        return effective.to_owned();
+    }
+    if text.len() > max_bytes {
+        if raw_prefix {
+            text[..floor_char_boundary(text, max_bytes)].to_owned()
+        } else {
+            truncate_free_text(text, max_bytes)
+        }
+    } else {
+        text.to_owned()
+    }
+}
+
+fn max_free_text_len_str(s: &str, sanitize: bool) -> usize {
+    if sanitize && corpus::has_control_tag(s) {
+        if s.len() > 64 * 1024 {
+            s.len().saturating_mul(3)
+        } else {
+            corpus::sanitize_text(s).map_or(s.len(), |safe| safe.len())
+        }
+    } else {
+        s.len()
+    }
+}
+
+fn max_all_strings_len(value: &Value, sanitize: bool) -> usize {
     match value {
-        Value::String(s) => s.len(),
-        Value::Array(arr) => arr.iter().map(max_all_strings_len).max().unwrap_or(0),
-        Value::Object(map) => map.values().map(max_all_strings_len).max().unwrap_or(0),
+        Value::String(s) => max_free_text_len_str(s, sanitize),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|item| max_all_strings_len(item, sanitize))
+            .max()
+            .unwrap_or(0),
+        Value::Object(map) => map
+            .values()
+            .map(|val| max_all_strings_len(val, sanitize))
+            .max()
+            .unwrap_or(0),
         _ => 0,
     }
 }
 
-fn max_free_text_len_map(map: &Map<String, Value>) -> usize {
+fn child_sanitize_mode(mode: SanitizeMode, key: &str, val: &Value) -> SanitizeMode {
+    match mode {
+        SanitizeMode::None => SanitizeMode::None,
+        SanitizeMode::Activation => match (key, val) {
+            ("instructions", Value::String(_)) => SanitizeMode::None,
+            ("skills", Value::Array(_)) => SanitizeMode::ActivationSkills,
+            _ => SanitizeMode::Display,
+        },
+        SanitizeMode::ActivationSkills => SanitizeMode::Activation,
+        SanitizeMode::StartSession => {
+            if key == "activeRole" {
+                SanitizeMode::Activation
+            } else {
+                SanitizeMode::Display
+            }
+        }
+        SanitizeMode::Display => SanitizeMode::Display,
+    }
+}
+
+fn max_free_text_len_field(k: &str, v: &Value, sanitize_mode: SanitizeMode) -> usize {
+    let field_mode = child_sanitize_mode(sanitize_mode, k, v);
+    let sanitize_str = field_mode != SanitizeMode::None;
+    if k == "frontmatter" {
+        max_all_strings_len(v, sanitize_str)
+    } else if FREE_TEXT_FIELDS.contains(&k)
+        && let Some(s) = v.as_str()
+    {
+        max_free_text_len_str(s, sanitize_str)
+    } else if FREE_TEXT_ARRAY_FIELDS.contains(&k)
+        && let Some(arr) = v.as_array()
+    {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(|s| max_free_text_len_str(s, sanitize_str))
+            .max()
+            .unwrap_or(0)
+    } else {
+        max_free_text_len_mode(v, field_mode)
+    }
+}
+
+fn max_free_text_len_map(map: &Map<String, Value>, sanitize_mode: SanitizeMode) -> usize {
     let mut max_len = 0usize;
     for (k, v) in map {
-        if k == "frontmatter" {
-            max_len = max_len.max(max_all_strings_len(v));
-        } else if FREE_TEXT_FIELDS.contains(&k.as_str())
-            && let Some(s) = v.as_str()
-        {
-            max_len = max_len.max(s.len());
-        } else if FREE_TEXT_ARRAY_FIELDS.contains(&k.as_str())
-            && let Some(arr) = v.as_array()
-        {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    max_len = max_len.max(s.len());
-                }
-            }
-        } else {
-            max_len = max_len.max(max_free_text_len(v));
-        }
+        max_len = max_len.max(max_free_text_len_field(k, v, sanitize_mode));
     }
     max_len
 }
 
-fn max_free_text_len(value: &Value) -> usize {
+fn max_free_text_len_mode(value: &Value, sanitize_mode: SanitizeMode) -> usize {
     match value {
-        Value::Object(map) => max_free_text_len_map(map),
-        Value::Array(arr) => arr.iter().map(max_free_text_len).max().unwrap_or(0),
+        Value::Object(map) => max_free_text_len_map(map, sanitize_mode),
+        Value::Array(arr) => {
+            let elem_mode = if sanitize_mode == SanitizeMode::ActivationSkills {
+                SanitizeMode::Activation
+            } else {
+                sanitize_mode
+            };
+            arr.iter()
+                .map(|item| max_free_text_len_mode(item, elem_mode))
+                .max()
+                .unwrap_or(0)
+        }
         _ => 0,
     }
 }
 
-fn clone_all_strings_capped(value: &Value, max_str_bytes: usize, raw_prefix: bool) -> Value {
+fn clone_all_strings_capped(
+    value: &Value,
+    max_str_bytes: usize,
+    raw_prefix: bool,
+    sanitize: bool,
+) -> Value {
     match value {
-        Value::String(s) if s.len() > max_str_bytes => {
-            if raw_prefix {
-                Value::String(s[..floor_char_boundary(s, max_str_bytes)].to_owned())
-            } else {
-                Value::String(truncate_free_text(s, max_str_bytes))
-            }
-        }
+        Value::String(s) => Value::String(truncate_free_text_mode(
+            s,
+            max_str_bytes,
+            raw_prefix,
+            sanitize,
+        )),
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|item| clone_all_strings_capped(item, max_str_bytes, raw_prefix))
+                .map(|item| clone_all_strings_capped(item, max_str_bytes, raw_prefix, sanitize))
                 .collect(),
         ),
         Value::Object(map) => Value::Object(
@@ -630,7 +1101,7 @@ fn clone_all_strings_capped(value: &Value, max_str_bytes: usize, raw_prefix: boo
                 .map(|(k, v)| {
                     (
                         k.clone(),
-                        clone_all_strings_capped(v, max_str_bytes, raw_prefix),
+                        clone_all_strings_capped(v, max_str_bytes, raw_prefix, sanitize),
                     )
                 })
                 .collect(),
@@ -643,6 +1114,7 @@ fn clone_value_with_capped_free_text(
     value: &Value,
     max_str_bytes: usize,
     raw_prefix: bool,
+    sanitize_mode: SanitizeMode,
 ) -> Value {
     match value {
         Value::Object(map) => Value::Object(clone_map_with_capped_free_text(
@@ -651,12 +1123,27 @@ fn clone_value_with_capped_free_text(
             None,
             false,
             raw_prefix,
+            sanitize_mode,
         )),
-        Value::Array(arr) => Value::Array(
-            arr.iter()
-                .map(|item| clone_value_with_capped_free_text(item, max_str_bytes, raw_prefix))
-                .collect(),
-        ),
+        Value::Array(arr) => {
+            let elem_mode = if sanitize_mode == SanitizeMode::ActivationSkills {
+                SanitizeMode::Activation
+            } else {
+                sanitize_mode
+            };
+            Value::Array(
+                arr.iter()
+                    .map(|item| {
+                        clone_value_with_capped_free_text(
+                            item,
+                            max_str_bytes,
+                            raw_prefix,
+                            elem_mode,
+                        )
+                    })
+                    .collect(),
+            )
+        }
         other => other.clone(),
     }
 }
@@ -666,35 +1153,34 @@ fn clone_field_with_capped_free_text(
     v: &Value,
     max_str_bytes: usize,
     raw_prefix: bool,
+    sanitize_mode: SanitizeMode,
 ) -> Value {
+    let field_mode = child_sanitize_mode(sanitize_mode, k, v);
+    let sanitize_str = field_mode != SanitizeMode::None;
     if k == "frontmatter" {
-        clone_all_strings_capped(v, max_str_bytes, raw_prefix)
+        clone_all_strings_capped(v, max_str_bytes, raw_prefix, sanitize_str)
     } else if FREE_TEXT_FIELDS.contains(&k)
         && let Value::String(s) = v
     {
-        if s.len() > max_str_bytes {
-            if raw_prefix {
-                Value::String(s[..floor_char_boundary(s, max_str_bytes)].to_owned())
-            } else {
-                Value::String(truncate_free_text(s, max_str_bytes))
-            }
-        } else {
-            Value::String(s.clone())
-        }
+        Value::String(truncate_free_text_mode(
+            s,
+            max_str_bytes,
+            raw_prefix,
+            sanitize_str,
+        ))
     } else if FREE_TEXT_ARRAY_FIELDS.contains(&k)
         && let Value::Array(arr) = v
     {
         Value::Array(
             arr.iter()
                 .map(|item| {
-                    if let Value::String(s) = item
-                        && s.len() > max_str_bytes
-                    {
-                        if raw_prefix {
-                            Value::String(s[..floor_char_boundary(s, max_str_bytes)].to_owned())
-                        } else {
-                            Value::String(truncate_free_text(s, max_str_bytes))
-                        }
+                    if let Value::String(s) = item {
+                        Value::String(truncate_free_text_mode(
+                            s,
+                            max_str_bytes,
+                            raw_prefix,
+                            sanitize_str,
+                        ))
                     } else {
                         item.clone()
                     }
@@ -702,7 +1188,7 @@ fn clone_field_with_capped_free_text(
                 .collect(),
         )
     } else {
-        clone_value_with_capped_free_text(v, max_str_bytes, raw_prefix)
+        clone_value_with_capped_free_text(v, max_str_bytes, raw_prefix, field_mode)
     }
 }
 
@@ -712,6 +1198,7 @@ fn clone_map_with_capped_free_text(
     omit_key: Option<&str>,
     mark_truncated: bool,
     raw_prefix: bool,
+    sanitize_mode: SanitizeMode,
 ) -> Map<String, Value> {
     clone_map_with_capped_free_text_and_overrides(
         fields,
@@ -721,9 +1208,11 @@ fn clone_map_with_capped_free_text(
         omit_key,
         mark_truncated,
         raw_prefix,
+        sanitize_mode,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clone_map_with_capped_free_text_and_overrides(
     fields: &Map<String, Value>,
     skip_keys: &[&str],
@@ -732,6 +1221,7 @@ fn clone_map_with_capped_free_text_and_overrides(
     omit_key: Option<&str>,
     mark_truncated: bool,
     raw_prefix: bool,
+    sanitize_mode: SanitizeMode,
 ) -> Map<String, Value> {
     let mut out = Map::with_capacity(fields.len() + overrides.len() + usize::from(mark_truncated));
     for (k, v) in fields {
@@ -741,7 +1231,8 @@ fn clone_map_with_capped_free_text_and_overrides(
         {
             continue;
         }
-        let cloned = clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix);
+        let cloned =
+            clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix, sanitize_mode);
         record_copied_value(&cloned);
         out.insert(k.clone(), cloned);
     }
@@ -749,13 +1240,247 @@ fn clone_map_with_capped_free_text_and_overrides(
         if omit_key == Some(*k) || skip_keys.contains(k) {
             continue;
         }
-        let cloned = clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix);
+        let cloned =
+            clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix, sanitize_mode);
         record_copied_value(&cloned);
         out.insert((*k).to_owned(), cloned);
     }
     if mark_truncated {
         out.insert("displayTruncated".into(), Value::Bool(true));
     }
+    out
+}
+
+fn max_feasible_str_cap(value: &Value, all_strings: bool, byte_cap: usize) -> usize {
+    let limit = byte_cap.saturating_add(16);
+    let fits_lower = |cap: usize| -> bool {
+        let min = if all_strings {
+            capped_all_strings_min_bytes(value, cap)
+        } else {
+            capped_free_text_min_bytes_value(value, cap)
+        };
+        min <= limit
+    };
+    if !fits_lower(0) {
+        return 0;
+    }
+    if fits_lower(byte_cap) {
+        return byte_cap;
+    }
+    let mut lo = 0usize;
+    let mut hi = byte_cap;
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits_lower(mid) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    best
+}
+
+fn clone_work_nested_value(
+    key: &str,
+    value: &Value,
+    all_strings: bool,
+    byte_cap: usize,
+    sanitize_mode: SanitizeMode,
+    cleared_any: &mut bool,
+) -> Value {
+    let field_mode = child_sanitize_mode(sanitize_mode, key, value);
+    match value {
+        Value::Array(arr) if !arr.is_empty() => {
+            let min_zero = if all_strings {
+                capped_all_strings_min_bytes(value, 0)
+            } else {
+                capped_free_text_min_bytes_value(value, 0)
+            };
+            if min_zero.saturating_sub(16) > byte_cap {
+                *cleared_any = true;
+                return Value::Array(Vec::new());
+            }
+            if min_json_bytes(value) > byte_cap {
+                let cap = max_feasible_str_cap(value, all_strings, byte_cap);
+                *cleared_any = true;
+                return if all_strings {
+                    clone_all_strings_capped(value, cap, false, field_mode != SanitizeMode::None)
+                } else {
+                    clone_field_with_capped_free_text(key, value, cap, false, sanitize_mode)
+                };
+            }
+            if all_strings {
+                clone_all_strings_capped(
+                    value,
+                    byte_cap.saturating_add(64),
+                    true,
+                    field_mode != SanitizeMode::None,
+                )
+            } else {
+                clone_field_with_capped_free_text(
+                    key,
+                    value,
+                    byte_cap.saturating_add(64),
+                    true,
+                    sanitize_mode,
+                )
+            }
+        }
+        Value::Object(sub) => {
+            let mut out = Map::with_capacity(sub.len());
+            for (nk, nv) in sub {
+                let cloned =
+                    clone_work_nested_value(nk, nv, all_strings, byte_cap, field_mode, cleared_any);
+                out.insert(nk.clone(), cloned);
+            }
+            Value::Object(out)
+        }
+        _ => {
+            if all_strings {
+                clone_all_strings_capped(
+                    value,
+                    byte_cap.saturating_add(64),
+                    true,
+                    field_mode != SanitizeMode::None,
+                )
+            } else {
+                clone_field_with_capped_free_text(
+                    key,
+                    value,
+                    byte_cap.saturating_add(64),
+                    true,
+                    sanitize_mode,
+                )
+            }
+        }
+    }
+}
+
+fn cleared_nested_value_min_bytes(value: &Value, all_strings: bool) -> usize {
+    match value {
+        Value::Array(_) => 2,
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(3)
+                .saturating_add(cleared_nested_value_min_bytes(v, all_strings))
+        }),
+        Value::String(_) if all_strings => 2,
+        other => min_json_bytes(other),
+    }
+}
+
+fn all_collections_cleared_min_bytes(
+    fields: &Map<String, Value>,
+    omit_cursor: Option<&str>,
+    primary_list_key: Option<&str>,
+) -> usize {
+    fields.iter().fold(2usize, |acc, (k, v)| {
+        if omit_cursor == Some(k.as_str()) {
+            return acc;
+        }
+        if k == "instructions" && v.is_string() {
+            return acc;
+        }
+        let val_bytes = if (Some(k.as_str()) == primary_list_key
+            || SECONDARY_ARRAY_KEYS.contains(&k.as_str()))
+            && v.is_array()
+        {
+            2
+        } else if !HEADER_KEYS.contains(&k.as_str()) && v.is_object() {
+            cleared_nested_value_min_bytes(v, k == "frontmatter")
+        } else {
+            let field = capped_free_text_min_bytes_field(k, v, 0);
+            return acc.saturating_add(field);
+        };
+        acc.saturating_add(k.len())
+            .saturating_add(3)
+            .saturating_add(val_bytes)
+    })
+}
+
+fn nested_prefix_min_bytes(
+    fields: &Map<String, Value>,
+    nested_arrays: &[(String, String)],
+    cleared_count: usize,
+) -> usize {
+    let cleared = &nested_arrays[..cleared_count];
+    fields.iter().fold(2usize, |acc, (k, v)| {
+        if k == "instructions" && v.is_string() {
+            return acc;
+        }
+        if !HEADER_KEYS.contains(&k.as_str())
+            && let Some(sub) = v.as_object()
+        {
+            let all_strings = k == "frontmatter";
+            let sub_bytes = sub.iter().fold(2usize, |sacc, (nk, nv)| {
+                let is_cleared = cleared.iter().any(|(ok, nak)| ok == k && nak == nk);
+                let nb = if is_cleared {
+                    2
+                } else if all_strings {
+                    capped_all_strings_min_bytes(nv, 0)
+                } else {
+                    capped_free_text_min_bytes_field(nk, nv, 0)
+                        .saturating_sub(nk.len().saturating_add(3))
+                };
+                sacc.saturating_add(nk.len())
+                    .saturating_add(3)
+                    .saturating_add(nb)
+            });
+            return acc
+                .saturating_add(k.len())
+                .saturating_add(3)
+                .saturating_add(sub_bytes);
+        }
+        acc.saturating_add(capped_free_text_min_bytes_field(k, v, 0))
+    })
+}
+
+fn clear_nested_prefix_capped(
+    fields: &Map<String, Value>,
+    nested_arrays: &[(String, String)],
+    cleared_count: usize,
+    max_str_bytes: Option<usize>,
+    sanitize_mode: SanitizeMode,
+) -> Map<String, Value> {
+    let cleared = &nested_arrays[..cleared_count];
+    let mut out = Map::with_capacity(fields.len() + 1);
+    for (k, v) in fields {
+        if !HEADER_KEYS.contains(&k.as_str())
+            && let Some(sub) = v.as_object()
+        {
+            let all_strings = k == "frontmatter";
+            let field_mode = child_sanitize_mode(sanitize_mode, k, v);
+            let mut sub_out = Map::with_capacity(sub.len());
+            for (nk, nv) in sub {
+                let is_cleared = cleared.iter().any(|(ok, nak)| ok == k && nak == nk);
+                let cloned = if is_cleared {
+                    Value::Array(Vec::new())
+                } else if let Some(cap) = max_str_bytes {
+                    if all_strings {
+                        clone_all_strings_capped(nv, cap, false, field_mode != SanitizeMode::None)
+                    } else {
+                        clone_field_with_capped_free_text(nk, nv, cap, false, field_mode)
+                    }
+                } else {
+                    nv.clone()
+                };
+                record_copied_value(&cloned);
+                sub_out.insert(nk.clone(), cloned);
+            }
+            out.insert(k.clone(), Value::Object(sub_out));
+        } else {
+            let cloned = if let Some(cap) = max_str_bytes {
+                clone_field_with_capped_free_text(k, v, cap, false, sanitize_mode)
+            } else {
+                v.clone()
+            };
+            record_copied_value(&cloned);
+            out.insert(k.clone(), cloned);
+        }
+    }
+    out.insert("displayTruncated".into(), Value::Bool(true));
     out
 }
 
@@ -785,6 +1510,11 @@ fn capped_free_text_min_bytes_value(value: &Value, max_str_bytes: usize) -> usiz
 }
 
 fn capped_free_text_min_bytes_field(k: &str, v: &Value, max_str_bytes: usize) -> usize {
+    if k == "instructions"
+        && let Value::String(s) = v
+    {
+        return s.len().min(max_str_bytes);
+    }
     let val_bytes = if k == "frontmatter" {
         capped_all_strings_min_bytes(v, max_str_bytes)
     } else if FREE_TEXT_FIELDS.contains(&k)
@@ -842,8 +1572,17 @@ fn budget_free_text_fields(
     omit_cursor: Option<&str>,
     byte_cap: usize,
     max_tokens: u64,
+    sanitize_mode: SanitizeMode,
 ) -> Option<String> {
-    budget_free_text_fields_with_overrides(tool, fields, &[], omit_cursor, byte_cap, max_tokens)
+    budget_free_text_fields_with_overrides(
+        tool,
+        fields,
+        &[],
+        omit_cursor,
+        byte_cap,
+        max_tokens,
+        sanitize_mode,
+    )
 }
 
 fn budget_free_text_fields_with_overrides(
@@ -853,11 +1592,12 @@ fn budget_free_text_fields_with_overrides(
     omit_cursor: Option<&str>,
     byte_cap: usize,
     max_tokens: u64,
+    sanitize_mode: SanitizeMode,
 ) -> Option<String> {
     let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
-    let mut max_len = max_free_text_len_map(fields);
-    for (_, v) in overrides {
-        max_len = max_len.max(max_free_text_len(v));
+    let mut max_len = max_free_text_len_map(fields, sanitize_mode);
+    for (k, v) in overrides {
+        max_len = max_len.max(max_free_text_len_field(k, v, sanitize_mode));
     }
     if max_len == 0 {
         return None;
@@ -877,8 +1617,9 @@ fn budget_free_text_fields_with_overrides(
         omit_cursor,
         true,
         false,
+        sanitize_mode,
     ));
-    let zero_rendered = render_tool_display(tool, &zero_candidate).ok()?;
+    let zero_rendered = render_tool_display_mode(tool, &zero_candidate, sanitize_mode).ok()?;
     if !fits(&zero_rendered) {
         return None;
     }
@@ -902,8 +1643,9 @@ fn budget_free_text_fields_with_overrides(
             omit_cursor,
             mid < max_len || omit_cursor.is_some(),
             false,
+            sanitize_mode,
         ));
-        if let Ok(rendered) = render_tool_display(tool, &candidate)
+        if let Ok(rendered) = render_tool_display_mode(tool, &candidate, sanitize_mode)
             && fits(&rendered)
         {
             best = rendered;
@@ -927,6 +1669,7 @@ fn shrink_array_prefix(
     free_text_cap: Option<usize>,
     byte_cap: usize,
     max_tokens: u64,
+    sanitize_mode: SanitizeMode,
 ) -> Option<String> {
     let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
     let items =
@@ -975,17 +1718,23 @@ fn shrink_array_prefix(
             omit_cursor,
             true,
             false,
+            sanitize_mode,
         )
     } else {
         let mut base = clone_map_without_key(fields, key, omit_cursor);
         base.insert("displayTruncated".into(), Value::Bool(true));
         base
     };
+    let elem_mode = match (sanitize_mode, key) {
+        (SanitizeMode::None, _) => SanitizeMode::None,
+        (SanitizeMode::Activation, "skills") => SanitizeMode::Activation,
+        _ => SanitizeMode::Display,
+    };
     let capped_pool: Option<Vec<Value>> = free_text_cap.map(|cap| {
         items[..max_keep]
             .iter()
             .map(|item| {
-                let cloned = clone_value_with_capped_free_text(item, cap, false);
+                let cloned = clone_value_with_capped_free_text(item, cap, false, elem_mode);
                 record_copied_value(&cloned);
                 cloned
             })
@@ -1010,7 +1759,8 @@ fn shrink_array_prefix(
         candidate.insert(key.into(), Value::Array(prefix));
         Value::Object(candidate)
     };
-    let min_rendered = render_tool_display(tool, &build(&mut base, min_keep)).ok()?;
+    let min_rendered =
+        render_tool_display_mode(tool, &build(&mut base, min_keep), sanitize_mode).ok()?;
     if !fits(&min_rendered) {
         return None;
     }
@@ -1019,7 +1769,7 @@ fn shrink_array_prefix(
     let mut hi = max_keep;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        if let Ok(rendered) = render_tool_display(tool, &build(&mut base, mid))
+        if let Ok(rendered) = render_tool_display_mode(tool, &build(&mut base, mid), sanitize_mode)
             && fits(&rendered)
         {
             best = rendered;
@@ -1037,6 +1787,7 @@ fn bounded_header_only(
     header_prefix: String,
     byte_cap: usize,
     max_tokens: u64,
+    sanitize_mode: SanitizeMode,
 ) -> String {
     // Highest-priority atomic tokens are kept last if an extreme micro-budget
     // cannot even fit the entire header block.
@@ -1088,10 +1839,12 @@ fn bounded_header_only(
         if subset.is_empty() {
             break;
         }
-        if let Ok(rendered) = render_header_block(tool, &subset)
-            && fits(&rendered)
-        {
-            return rendered;
+        if let Ok(rendered) = render_header_block(tool, &subset, sanitize_mode) {
+            #[cfg(test)]
+            DISPLAY_FORMATTED_BYTES.with(|c| c.set(c.get().saturating_add(rendered.len())));
+            if fits(&rendered) {
+                return rendered;
+            }
         }
     }
     crate::completion::bounded_tool_text_within(
@@ -1108,7 +1861,14 @@ fn bounded_rendered_value(
     byte_cap: usize,
     max_tokens: u64,
 ) -> String {
-    bounded_rendered_value_inner(tool, display, byte_cap, max_tokens, false)
+    bounded_rendered_value_inner(
+        tool,
+        display,
+        byte_cap,
+        max_tokens,
+        false,
+        SanitizeMode::None,
+    )
 }
 
 fn bounded_rendered_value_inner(
@@ -1117,16 +1877,17 @@ fn bounded_rendered_value_inner(
     byte_cap: usize,
     max_tokens: u64,
     already_checked_full: bool,
+    sanitize_mode: SanitizeMode,
 ) -> String {
     if max_tokens == 0 || byte_cap == 0 {
         return String::new();
     }
     let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
     if !already_checked_full
-        && max_free_text_len(display) <= byte_cap
+        && max_free_text_len_mode(display, sanitize_mode) <= byte_cap
         && min_json_bytes(display).saturating_sub(16) <= byte_cap
     {
-        let Ok(parts) = render_tool_display_parts(tool, display) else {
+        let Ok(parts) = render_tool_display_parts_mode(tool, display, sanitize_mode) else {
             return String::new();
         };
         if fits(&parts.full) {
@@ -1136,7 +1897,8 @@ fn bounded_rendered_value_inner(
     let Some(fields) = display.as_object() else {
         match display {
             Value::Array(items) => {
-                if let Ok(zero_rendered) = render_tool_display(tool, &Value::Array(Vec::new()))
+                if let Ok(zero_rendered) =
+                    render_tool_display_mode(tool, &Value::Array(Vec::new()), sanitize_mode)
                     && fits(&zero_rendered)
                 {
                     let mut best = zero_rendered;
@@ -1144,9 +1906,11 @@ fn bounded_rendered_value_inner(
                     let mut hi = items.len();
                     while lo <= hi {
                         let mid = lo + (hi - lo) / 2;
-                        if let Ok(rendered) =
-                            render_tool_display(tool, &Value::Array(items[..mid].to_vec()))
-                            && fits(&rendered)
+                        if let Ok(rendered) = render_tool_display_mode(
+                            tool,
+                            &Value::Array(items[..mid].to_vec()),
+                            sanitize_mode,
+                        ) && fits(&rendered)
                         {
                             best = rendered;
                             lo = mid + 1;
@@ -1158,7 +1922,8 @@ fn bounded_rendered_value_inner(
                 }
             }
             Value::String(s) => {
-                if let Ok(zero_rendered) = render_tool_display(tool, &Value::String(String::new()))
+                if let Ok(zero_rendered) =
+                    render_tool_display_mode(tool, &Value::String(String::new()), sanitize_mode)
                     && fits(&zero_rendered)
                 {
                     let mut best = zero_rendered;
@@ -1166,8 +1931,14 @@ fn bounded_rendered_value_inner(
                     let mut hi = s.len().min(byte_cap);
                     while lo <= hi {
                         let mid = lo + (hi - lo) / 2;
-                        let candidate = Value::String(truncate_free_text(s, mid));
-                        if let Ok(rendered) = render_tool_display(tool, &candidate)
+                        let candidate = Value::String(truncate_free_text_mode(
+                            s,
+                            mid,
+                            false,
+                            sanitize_mode != SanitizeMode::None,
+                        ));
+                        if let Ok(rendered) =
+                            render_tool_display_mode(tool, &candidate, sanitize_mode)
                             && fits(&rendered)
                         {
                             best = rendered;
@@ -1199,10 +1970,50 @@ fn bounded_rendered_value_inner(
 
     // 1. Try truncating ONLY free-text string fields inside the structured JSON
     //    so all atomic identifiers/tokens and array items stay intact.
-    if let Some(rendered) =
-        budget_free_text_fields(tool, fields, strip_cursor, byte_cap, max_tokens)
-    {
+    if let Some(rendered) = budget_free_text_fields(
+        tool,
+        fields,
+        strip_cursor,
+        byte_cap,
+        max_tokens,
+        sanitize_mode,
+    ) {
         return rendered;
+    }
+
+    // Zero-allocation skeleton check: if even clearing every top-level and
+    // nested collection plus all free-text fields still exceeds `byte_cap`,
+    // jump directly to header-only fallback without cloning `work`.
+    if all_collections_cleared_min_bytes(fields, cursor_key, primary_list_key).saturating_sub(16)
+        > byte_cap
+    {
+        let mut header_fields = Map::new();
+        for (k, v) in fields {
+            if cursor_key == Some(k.as_str()) {
+                continue;
+            }
+            if HEADER_KEYS.contains(&k.as_str())
+                || NESTED_HEADER_OBJECTS
+                    .iter()
+                    .any(|(name, _)| *name == k.as_str())
+            {
+                header_fields.insert(k.clone(), v.clone());
+            }
+        }
+        header_fields.insert("displayTruncated".into(), Value::Bool(true));
+        let (header_fields, header_prefix) =
+            match extract_header_parts(tool, &header_fields, sanitize_mode) {
+                Ok(parts) => parts,
+                Err(_) => return String::new(),
+            };
+        return bounded_header_only(
+            tool,
+            header_fields,
+            header_prefix,
+            byte_cap,
+            max_tokens,
+            sanitize_mode,
+        );
     }
 
     // 2. Shrink secondary and primary collections whole-element (never raw-slicing
@@ -1210,7 +2021,8 @@ fn bounded_rendered_value_inner(
     //    Defer any oversized secondary/primary array (> byte_cap) rather than
     //    pre-cloning multi-megabyte item lists into `work`; each prefix shrink
     //    slices directly from `&fields[key]` with a zero-copy byte bound so copied
-    //    bytes stay O(byte_cap * log N).
+    //    bytes stay O(byte_cap * log N). Also pre-clear oversized or excess-prefix
+    //    nested arrays (e.g. `links.edges`, `frontmatter.*`) before cloning `work`.
     let mut deferred_keys: Vec<&str> = Vec::new();
     for &sec_key in SECONDARY_ARRAY_KEYS {
         if Some(sec_key) == primary_list_key {
@@ -1231,15 +2043,94 @@ fn bounded_rendered_value_inner(
         deferred_keys.push(list_key);
     }
 
-    let mut work = clone_map_with_capped_free_text_and_overrides(
-        fields,
-        &deferred_keys,
-        &[],
-        byte_cap.saturating_add(64),
-        cursor_key,
-        false,
-        true,
-    );
+    let mut depth1_nested: Vec<(&str, &str, usize)> = Vec::new();
+    let mut pre_clear_nested: std::collections::BTreeSet<(&str, &str)> =
+        std::collections::BTreeSet::new();
+    for (ok, v) in fields {
+        if cursor_key == Some(ok.as_str())
+            || deferred_keys.contains(&ok.as_str())
+            || HEADER_KEYS.contains(&ok.as_str())
+        {
+            continue;
+        }
+        if let Some(sub) = v.as_object() {
+            let all_strings = ok == "frontmatter";
+            for (nak, nv) in sub {
+                if nv.as_array().is_some_and(|a| !a.is_empty()) {
+                    let min_zero = if all_strings {
+                        capped_all_strings_min_bytes(nv, 0)
+                    } else {
+                        capped_free_text_min_bytes_value(nv, 0)
+                    };
+                    if min_zero.saturating_sub(16) > byte_cap {
+                        pre_clear_nested.insert((ok.as_str(), nak.as_str()));
+                    } else {
+                        depth1_nested.push((ok.as_str(), nak.as_str(), min_zero));
+                    }
+                }
+            }
+        }
+    }
+    let mut suffix_min = 0usize;
+    let mut clear_before: Option<usize> = None;
+    for (idx, &(_, _, min_zero)) in depth1_nested.iter().enumerate().rev() {
+        suffix_min = suffix_min.saturating_add(min_zero);
+        if suffix_min.saturating_sub(16) > byte_cap {
+            clear_before = Some(idx);
+            break;
+        }
+    }
+    if let Some(cut) = clear_before {
+        for &(ok, nak, _) in &depth1_nested[..=cut] {
+            pre_clear_nested.insert((ok, nak));
+        }
+    }
+
+    let mut cleared_oversized_nested = false;
+    let mut work = Map::with_capacity(fields.len() + 1);
+    for (k, v) in fields {
+        if cursor_key == Some(k.as_str()) || deferred_keys.contains(&k.as_str()) {
+            continue;
+        }
+        if !HEADER_KEYS.contains(&k.as_str())
+            && let Some(sub) = v.as_object()
+        {
+            let all_strings = k == "frontmatter";
+            let field_mode = child_sanitize_mode(sanitize_mode, k, v);
+            let mut sub_out = Map::with_capacity(sub.len());
+            for (sub_k, sub_v) in sub {
+                let cloned = if pre_clear_nested.contains(&(k.as_str(), sub_k.as_str())) {
+                    cleared_oversized_nested = true;
+                    Value::Array(Vec::new())
+                } else {
+                    clone_work_nested_value(
+                        sub_k,
+                        sub_v,
+                        all_strings,
+                        byte_cap,
+                        field_mode,
+                        &mut cleared_oversized_nested,
+                    )
+                };
+                record_copied_value(&cloned);
+                sub_out.insert(sub_k.clone(), cloned);
+            }
+            work.insert(k.clone(), Value::Object(sub_out));
+        } else {
+            let cloned = clone_field_with_capped_free_text(
+                k,
+                v,
+                byte_cap.saturating_add(64),
+                true,
+                sanitize_mode,
+            );
+            record_copied_value(&cloned);
+            work.insert(k.clone(), cloned);
+        }
+    }
+    if cleared_oversized_nested {
+        work.insert("displayTruncated".into(), Value::Bool(true));
+    }
 
     // First shrink secondary arrays (e.g. `folders`, `links`, `views`, `skills`)
     // before dropping primary items.
@@ -1267,6 +2158,7 @@ fn bounded_rendered_value_inner(
                     None,
                     byte_cap,
                     max_tokens,
+                    sanitize_mode,
                 )
             {
                 return rendered;
@@ -1279,7 +2171,13 @@ fn bounded_rendered_value_inner(
                 .filter_map(|&dk| fields.get(dk).map(|v| (dk, v)))
                 .collect();
             if let Some(rendered) = budget_free_text_fields_with_overrides(
-                tool, &work, &overrides, None, byte_cap, max_tokens,
+                tool,
+                &work,
+                &overrides,
+                None,
+                byte_cap,
+                max_tokens,
+                sanitize_mode,
             ) {
                 return rendered;
             }
@@ -1307,8 +2205,15 @@ fn bounded_rendered_value_inner(
             && (!items.is_empty() || cursor_key.is_some())
         {
             let total = items.len();
-            let has_long_text = max_free_text_len_map(&work) > 256
-                || items.iter().any(|item| max_free_text_len(item) > 256);
+            let list_elem_mode = match (sanitize_mode, list_key) {
+                (SanitizeMode::None, _) => SanitizeMode::None,
+                (SanitizeMode::Activation, "skills") => SanitizeMode::Activation,
+                _ => SanitizeMode::Display,
+            };
+            let has_long_text = max_free_text_len_map(&work, sanitize_mode) > 256
+                || items
+                    .iter()
+                    .any(|item| max_free_text_len_mode(item, list_elem_mode) > 256);
             if has_long_text
                 && let Some(rendered) = shrink_array_prefix(
                     tool,
@@ -1321,6 +2226,7 @@ fn bounded_rendered_value_inner(
                     Some(256),
                     byte_cap,
                     max_tokens,
+                    sanitize_mode,
                 )
             {
                 return rendered;
@@ -1336,13 +2242,15 @@ fn bounded_rendered_value_inner(
                 None,
                 byte_cap,
                 max_tokens,
+                sanitize_mode,
             ) {
                 return rendered;
             }
             work.insert("displayTruncated".into(), Value::Bool(true));
             work.insert("omittedItems".into(), Value::from(total));
             work.insert(list_key.into(), Value::Array(Vec::new()));
-            if let Some(rendered) = budget_free_text_fields(tool, &work, None, byte_cap, max_tokens)
+            if let Some(rendered) =
+                budget_free_text_fields(tool, &work, None, byte_cap, max_tokens, sanitize_mode)
             {
                 return rendered;
             }
@@ -1351,9 +2259,8 @@ fn bounded_rendered_value_inner(
 
     // Also shrink any remaining nested arrays inside object fields (e.g.
     // `activeRole.skills`, `profile.alwaysLoad`, frontmatter arrays) whole-element.
-    // Check the all-cleared zero-free-text lower bound first so payloads with
-    // thousands of keys that cannot fit even after clearing all arrays skip
-    // straight to `bounded_header_only` in O(N) instead of quadratic cloning.
+    // Check the zero-allocation lower bound before cloning so infeasible prefixes
+    // and oversized skeletons stay O(byte_cap * log K).
     let mut nested_arrays: Vec<(String, String)> = Vec::new();
     for (ok, v) in &work {
         if HEADER_KEYS.contains(&ok.as_str()) {
@@ -1367,21 +2274,19 @@ fn bounded_rendered_value_inner(
             }
         }
     }
-    if !nested_arrays.is_empty() {
-        let skeleton_base = clone_map_with_capped_free_text(&work, 0, None, true, false);
-        let clear_prefix = |base: &Map<String, Value>, count: usize| -> Map<String, Value> {
-            let mut map = base.clone();
-            for (ok, nak) in &nested_arrays[..count] {
-                if let Some(sub) = map.get_mut(ok).and_then(Value::as_object_mut) {
-                    sub.insert(nak.clone(), Value::Array(Vec::new()));
-                }
-            }
-            map.insert("displayTruncated".into(), Value::Bool(true));
-            map
-        };
-        let all_cleared_skeleton = clear_prefix(&skeleton_base, nested_arrays.len());
+    if !nested_arrays.is_empty()
+        && nested_prefix_min_bytes(&work, &nested_arrays, nested_arrays.len()).saturating_sub(16)
+            <= byte_cap
+    {
+        let all_cleared_skeleton = clear_nested_prefix_capped(
+            &work,
+            &nested_arrays,
+            nested_arrays.len(),
+            Some(0),
+            sanitize_mode,
+        );
         if let Ok(all_cleared_rendered) =
-            render_tool_display(tool, &Value::Object(all_cleared_skeleton))
+            render_tool_display_mode(tool, &Value::Object(all_cleared_skeleton), sanitize_mode)
             && fits(&all_cleared_rendered)
         {
             let mut lo = 1usize;
@@ -1389,8 +2294,15 @@ fn bounded_rendered_value_inner(
             let mut min_cleared = hi;
             while lo <= hi {
                 let mid = lo + (hi - lo) / 2;
-                let candidate = clear_prefix(&skeleton_base, mid);
-                if let Ok(cand_rendered) = render_tool_display(tool, &Value::Object(candidate))
+                if nested_prefix_min_bytes(&work, &nested_arrays, mid).saturating_sub(16) > byte_cap
+                {
+                    lo = mid + 1;
+                    continue;
+                }
+                let candidate =
+                    clear_nested_prefix_capped(&work, &nested_arrays, mid, Some(0), sanitize_mode);
+                if let Ok(cand_rendered) =
+                    render_tool_display_mode(tool, &Value::Object(candidate), sanitize_mode)
                     && fits(&cand_rendered)
                 {
                     min_cleared = mid;
@@ -1399,29 +2311,54 @@ fn bounded_rendered_value_inner(
                     lo = mid + 1;
                 }
             }
-            work = clear_prefix(&work, min_cleared);
-            if max_free_text_len_map(&work) <= byte_cap
-                && let Ok(uncut) = render_tool_display(tool, &Value::Object(work.clone()))
+            work =
+                clear_nested_prefix_capped(&work, &nested_arrays, min_cleared, None, sanitize_mode);
+            if max_free_text_len_map(&work, sanitize_mode) <= byte_cap
+                && min_json_bytes_map(&work).saturating_sub(16) <= byte_cap
+                && let Ok(uncut) =
+                    render_tool_display_mode(tool, &Value::Object(work.clone()), sanitize_mode)
                 && fits(&uncut)
             {
                 return uncut;
             }
-            if let Some(budgeted) = budget_free_text_fields(tool, &work, None, byte_cap, max_tokens)
+            if let Some(budgeted) =
+                budget_free_text_fields(tool, &work, None, byte_cap, max_tokens, sanitize_mode)
             {
                 return budgeted;
             }
             return all_cleared_rendered;
+        }
+    } else if cleared_oversized_nested {
+        if max_free_text_len_map(&work, sanitize_mode) <= byte_cap
+            && min_json_bytes_map(&work).saturating_sub(16) <= byte_cap
+            && let Ok(uncut) =
+                render_tool_display_mode(tool, &Value::Object(work.clone()), sanitize_mode)
+            && fits(&uncut)
+        {
+            return uncut;
+        }
+        if let Some(budgeted) =
+            budget_free_text_fields(tool, &work, None, byte_cap, max_tokens, sanitize_mode)
+        {
+            return budgeted;
         }
     }
 
     // 3. Budget is too tight for any non-header body: fall back to the atomic
     //    header block (dropping whole lower-priority header keys only if < H).
     work.insert("displayTruncated".into(), Value::Bool(true));
-    let (header_fields, header_prefix) = match extract_header_parts(tool, &work) {
+    let (header_fields, header_prefix) = match extract_header_parts(tool, &work, sanitize_mode) {
         Ok(parts) => parts,
         Err(_) => return String::new(),
     };
-    bounded_header_only(tool, header_fields, header_prefix, byte_cap, max_tokens)
+    bounded_header_only(
+        tool,
+        header_fields,
+        header_prefix,
+        byte_cap,
+        max_tokens,
+        sanitize_mode,
+    )
 }
 
 impl McpToolResult {
@@ -1435,36 +2372,86 @@ impl McpToolResult {
         self.proposal.as_ref()
     }
 
-    fn new(
+    fn display_value(&self) -> &Value {
+        self.display_value
+            .as_ref()
+            .unwrap_or(&self.structured_content)
+    }
+
+    fn display_sanitize_mode(&self) -> SanitizeMode {
+        if self.sanitize_deferred {
+            tool_sanitize_mode(self.tool)
+        } else {
+            SanitizeMode::None
+        }
+    }
+
+    fn telemetry_output_bytes(&self) -> u64 {
+        if self.rendered_full {
+            self.content[0].text.len() as u64
+        } else {
+            min_json_bytes(self.display_value()) as u64
+        }
+    }
+
+    fn new_with_mode(
         tool: ToolName,
         payload: Value,
         display: Option<Value>,
         egress: BranchEgressScope,
+        eager_full_render: bool,
     ) -> Result<Self, PortError> {
-        let mut display = display.unwrap_or_else(|| payload.clone());
-        match tool {
-            ToolName::UseRole | ToolName::UseSkill => corpus::sanitize_activation(&mut display),
-            ToolName::StartSession => {
-                let active_role = display
-                    .as_object_mut()
-                    .and_then(|fields| fields.remove("activeRole"));
-                corpus::sanitize_display(&mut display);
-                if let Some(mut role) = active_role {
-                    corpus::sanitize_activation(&mut role);
-                    display["activeRole"] = role;
-                }
+        let (display_value, sanitize_deferred) = match display {
+            Some(mut custom) => {
+                sanitize_value_for_tool(tool, &mut custom);
+                (Some(custom), false)
             }
-            _ => corpus::sanitize_display(&mut display),
-        }
-        let text = render_tool_display(tool, &display)?;
+            None => (None, needs_sanitize_for_tool(tool, &payload)),
+        };
+        let sanitize_mode = if sanitize_deferred {
+            tool_sanitize_mode(tool)
+        } else {
+            SanitizeMode::None
+        };
+        let display_ref = display_value.as_ref().unwrap_or(&payload);
+        let (text, rendered_full) =
+            if eager_full_render || min_json_bytes(display_ref).saturating_sub(16) <= 32 * 1024 {
+                (
+                    render_tool_display_mode(tool, display_ref, sanitize_mode)?,
+                    true,
+                )
+            } else {
+                (String::new(), false)
+            };
         Ok(Self {
             content: [ToolText { kind: "text", text }],
             structured_content: payload,
             egress,
             proposal: None,
             tool,
-            display_value: display,
+            display_value,
+            sanitize_deferred,
+            rendered_full,
         })
+    }
+
+    fn new(
+        tool: ToolName,
+        payload: Value,
+        display: Option<Value>,
+        egress: BranchEgressScope,
+    ) -> Result<Self, PortError> {
+        Self::new_with_mode(tool, payload, display, egress, true)
+    }
+
+    #[cfg(test)]
+    fn new_in_app(
+        tool: ToolName,
+        payload: Value,
+        display: Option<Value>,
+        egress: BranchEgressScope,
+    ) -> Result<Self, PortError> {
+        Self::new_with_mode(tool, payload, display, egress, false)
     }
 
     fn proposed(
@@ -1509,10 +2496,12 @@ impl McpToolResult {
         let byte_cap = max_bytes.min(32 * 1024);
         let fits =
             |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
-        if fits(&self.content[0].text) {
+        if self.rendered_full && fits(&self.content[0].text) {
             return self.content[0].text.clone();
         }
-        if let Some(fields) = self.display_value.as_object() {
+        let display_value = self.display_value();
+        let sanitize_mode = self.display_sanitize_mode();
+        if let Some(fields) = display_value.as_object() {
             let cursor_key = ["nextCursor", "abilitiesNextCursor"]
                 .into_iter()
                 .find(|key| fields.get(*key).is_some_and(|value| !value.is_null()));
@@ -1526,14 +2515,30 @@ impl McpToolResult {
             // straight to structured budgeting without cloning the full page.
             if let Some(list_key) = list_key
                 && let Some(rendered) = shrink_array_prefix(
-                    self.tool, fields, list_key, None, cursor_key, true, 1, None, byte_cap,
+                    self.tool,
+                    fields,
+                    list_key,
+                    None,
+                    cursor_key,
+                    true,
+                    1,
+                    None,
+                    byte_cap,
                     max_tokens,
+                    sanitize_mode,
                 )
             {
                 return rendered;
             }
         }
-        bounded_rendered_value_inner(self.tool, &self.display_value, byte_cap, max_tokens, true)
+        bounded_rendered_value_inner(
+            self.tool,
+            display_value,
+            byte_cap,
+            max_tokens,
+            true,
+            sanitize_mode,
+        )
     }
 }
 
@@ -2136,7 +3141,8 @@ impl ToolRegistry {
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
             }
-            let output = McpToolResult::new(tool, payload, display, egress)?;
+            let output =
+                McpToolResult::new_with_mode(tool, payload, display, egress, !call.is_in_app())?;
             Ok(output)
         }
         .await;
@@ -2184,7 +3190,7 @@ impl ToolRegistry {
                 };
                 let output_bytes = result
                     .as_ref()
-                    .map_or(0, |result| result.content[0].text.len() as u64);
+                    .map_or(0, McpToolResult::telemetry_output_bytes);
                 let retrieval = if result.is_ok() {
                     call.take_pending_retrieval()
                 } else {
@@ -2275,7 +3281,7 @@ impl ToolRegistry {
             };
             let output_bytes = result
                 .as_ref()
-                .map_or(0, |result| result.content[0].text.len() as u64);
+                .map_or(0, McpToolResult::telemetry_output_bytes);
             let telemetry = box_future(|| {
                 self.telemetry.finish_agent_call(
                     MaintenanceContext {
@@ -4736,19 +5742,32 @@ mod tests {
 
     #[test]
     fn bounded_display_avoids_large_clones_on_realistic_32k_and_64k_list_notes() {
-        for title_bytes in [32 * 1024usize, 64 * 1024usize] {
+        for (title_bytes, with_control_tag) in [
+            (32 * 1024usize, false),
+            (64 * 1024usize, false),
+            (32 * 1024usize, true),
+        ] {
             let items: Vec<Value> = (0..100)
                 .map(|i| {
                     let tags: Vec<String> = (0..8)
-                        .map(|t| format!("tag-{i:03}-{t:02}-{}", "x".repeat(28)))
+                        .map(|t| format!("tag-{i:03}-{t:02}-{}", "x".repeat(29)))
                         .collect();
+                    debug_assert_eq!(tags[0].len(), 40);
+                    let title = if with_control_tag && i == 0 {
+                        format!(
+                            "H1-{i:03}-<system>{}",
+                            "A".repeat(title_bytes - 7 - "<system>".len())
+                        )
+                    } else {
+                        format!("H1-{i:03}-{}", "A".repeat(title_bytes - 7))
+                    };
                     json!({
                         "noteId": format!("nt_{i:032x}"),
                         "versionToken": format!("rev_{i:032x}"),
                         "path": format!("docs/section-{i:02}/note-{i:03}.md"),
                         "viewType": "note",
                         "tags": tags,
-                        "title": format!("H1-{i:03}-{}", "A".repeat(title_bytes - 7)),
+                        "title": title,
                     })
                 })
                 .collect();
@@ -4761,42 +5780,173 @@ mod tests {
                 "items": items,
                 "folders": [],
             });
-            let result = McpToolResult::new(
+
+            // 1. InAppProvider path (Chat/Keeper): measure from BEFORE constructor.
+            DISPLAY_RENDER_EVALS.with(|c| c.set(0));
+            DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+            DISPLAY_FORMATTED_BYTES.with(|c| c.set(0));
+            let in_app = McpToolResult::new_in_app(
                 ToolName::ListNotes,
                 payload.clone(),
                 None,
                 BranchEgressScope::default(),
             )
             .unwrap();
+            assert!(
+                in_app.content[0].text.is_empty(),
+                "oversized InAppProvider result must defer eager multi-MB string materialization"
+            );
+            assert_eq!(DISPLAY_RENDER_EVALS.with(|c| c.get()), 0);
+            assert_eq!(DISPLAY_COPIED_BYTES.with(|c| c.get()), 0);
+            assert_eq!(DISPLAY_FORMATTED_BYTES.with(|c| c.get()), 0);
+            let bounded_in_app = in_app.bounded_display(32 * 1024, 16_384);
+            let in_app_evals = DISPLAY_RENDER_EVALS.with(|c| c.get());
+            let in_app_copied = DISPLAY_COPIED_BYTES.with(|c| c.get());
+            let in_app_formatted = DISPLAY_FORMATTED_BYTES.with(|c| c.get());
+            assert!(bounded_in_app.len() <= 32 * 1024);
+            assert!(completion_text_estimate(&bounded_in_app) <= 16_384);
+            assert!(!bounded_in_app.contains("cur_realistic_oversized_next"));
+            assert!(!bounded_in_app.contains("<system>"));
+            assert!(bounded_in_app.contains("\"displayTruncated\": true"));
+            assert!(bounded_in_app.contains("\"omittedItems\":"));
+            assert!(bounded_in_app.contains("sp_0123456789abcdef0123456789abcdef"));
+            assert!(bounded_in_app.contains("fld_0123456789abcdef0123456789abcdef"));
+            assert!(
+                in_app_evals <= 32,
+                "in_app title={title_bytes} tag={with_control_tag}: renders={in_app_evals} > 32"
+            );
+            assert!(
+                in_app_copied <= 1024 * 1024,
+                "in_app title={title_bytes} tag={with_control_tag}: copied={in_app_copied} > 1 MiB"
+            );
+            assert!(
+                in_app_formatted <= 1024 * 1024,
+                "in_app title={title_bytes} tag={with_control_tag}: formatted={in_app_formatted} > 1 MiB"
+            );
 
-            for via_standalone in [false, true] {
+            // 2. ExternalMcp constructor: zero Value cloning during full render,
+            //    and bounded copies through bounded_display.
+            DISPLAY_RENDER_EVALS.with(|c| c.set(0));
+            DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+            let external = McpToolResult::new(
+                ToolName::ListNotes,
+                payload.clone(),
+                None,
+                BranchEgressScope::default(),
+            )
+            .unwrap();
+            assert!(!external.content[0].text.is_empty());
+            assert!(!external.content[0].text.contains("<system>"));
+            assert_eq!(
+                DISPLAY_COPIED_BYTES.with(|c| c.get()),
+                0,
+                "ExternalMcp constructor must render borrowed display without cloning payload"
+            );
+            let bounded_ext = external.bounded_display(32 * 1024, 16_384);
+            assert_eq!(bounded_ext, bounded_in_app);
+            assert!(DISPLAY_RENDER_EVALS.with(|c| c.get()) <= 33);
+            assert!(DISPLAY_COPIED_BYTES.with(|c| c.get()) <= 1024 * 1024);
+
+            // 3. Standalone bounded_rendered_value path.
+            if !with_control_tag {
                 DISPLAY_RENDER_EVALS.with(|c| c.set(0));
                 DISPLAY_COPIED_BYTES.with(|c| c.set(0));
-                let bounded = if via_standalone {
-                    bounded_rendered_value(ToolName::ListNotes, &payload, 32 * 1024, 16_384)
-                } else {
-                    result.bounded_display(32 * 1024, 16_384)
-                };
-                let evals = DISPLAY_RENDER_EVALS.with(|c| c.get());
-                let copied = DISPLAY_COPIED_BYTES.with(|c| c.get());
-
-                assert!(bounded.len() <= 32 * 1024);
-                assert!(completion_text_estimate(&bounded) <= 16_384);
-                assert!(!bounded.contains("cur_realistic_oversized_next"));
-                assert!(bounded.contains("\"displayTruncated\": true"));
-                assert!(bounded.contains("\"omittedItems\":"));
-                assert!(bounded.contains("sp_0123456789abcdef0123456789abcdef"));
-                assert!(bounded.contains("fld_0123456789abcdef0123456789abcdef"));
-                assert!(
-                    evals <= 32,
-                    "title={title_bytes} standalone={via_standalone}: renders={evals} > 32"
-                );
-                assert!(
-                    copied <= 1024 * 1024,
-                    "title={title_bytes} standalone={via_standalone}: copied={copied} > 1 MiB"
-                );
+                DISPLAY_FORMATTED_BYTES.with(|c| c.set(0));
+                let bounded_standalone =
+                    bounded_rendered_value(ToolName::ListNotes, &payload, 32 * 1024, 16_384);
+                assert_eq!(bounded_standalone, bounded_in_app);
+                assert!(DISPLAY_RENDER_EVALS.with(|c| c.get()) <= 32);
+                assert!(DISPLAY_COPIED_BYTES.with(|c| c.get()) <= 1024 * 1024);
+                assert!(DISPLAY_FORMATTED_BYTES.with(|c| c.get()) <= 1024 * 1024);
             }
         }
+    }
+
+    #[test]
+    fn bounded_display_avoids_large_clones_on_get_note_with_16k_link_edges() {
+        let edges: Vec<Value> = (0..16_000usize)
+            .map(|i| {
+                let from = i / 128;
+                let to = (i % 128) + 1;
+                json!({
+                    "from": format!("nt_{from:032x}"),
+                    "to": format!("nt_{to:032x}"),
+                    "relation": "links-to",
+                })
+            })
+            .collect();
+        let big_fm_strings: Vec<String> = (0..100)
+            .map(|i| format!("fm-{i:03}-{}", "F".repeat(64 * 1024)))
+            .collect();
+        let payload = json!({
+            "noteId": "nt_0123456789abcdef0123456789abcdef",
+            "spaceId": "sp_0123456789abcdef0123456789abcdef",
+            "versionToken": "rev_fedcba9876543210fedcba9876543210",
+            "path": "docs/dense-graph.md",
+            "title": "Dense Graph Note",
+            "frontmatter": {
+                "notes": big_fm_strings,
+                "owner": "team",
+            },
+            "links": {
+                "edges": edges,
+                "truncated": true,
+            },
+            "outline": [],
+            "views": [],
+            "content": format!("# Dense Graph\n\n{}", "Body paragraph text. ".repeat(2_500)),
+        });
+
+        // InAppProvider path measured from BEFORE constructor.
+        DISPLAY_RENDER_EVALS.with(|c| c.set(0));
+        DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+        DISPLAY_FORMATTED_BYTES.with(|c| c.set(0));
+        let in_app = McpToolResult::new_in_app(
+            ToolName::GetNote,
+            payload.clone(),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        assert!(in_app.content[0].text.is_empty());
+        assert_eq!(DISPLAY_COPIED_BYTES.with(|c| c.get()), 0);
+        let bounded = in_app.bounded_display(32 * 1024, 16_384);
+        let evals = DISPLAY_RENDER_EVALS.with(|c| c.get());
+        let copied = DISPLAY_COPIED_BYTES.with(|c| c.get());
+        let formatted = DISPLAY_FORMATTED_BYTES.with(|c| c.get());
+
+        assert!(bounded.len() <= 32 * 1024);
+        assert!(completion_text_estimate(&bounded) <= 16_384);
+        assert!(bounded.contains("\"displayTruncated\": true"));
+        assert!(bounded.contains("nt_0123456789abcdef0123456789abcdef"));
+        assert!(bounded.contains("sp_0123456789abcdef0123456789abcdef"));
+        assert!(bounded.contains("rev_fedcba9876543210fedcba9876543210"));
+        assert!(
+            bounded.contains("Body paragraph text."),
+            "clearing oversized links.edges must still retain budgeted note content: {bounded}"
+        );
+        assert!(
+            evals <= 32,
+            "16k links.edges get_note must stay logarithmic (got {evals} renders)"
+        );
+        assert!(
+            copied <= 1024 * 1024,
+            "16k links.edges get_note must not deep-clone edges or frontmatter arrays (copied {copied} bytes)"
+        );
+        assert!(
+            formatted <= 1024 * 1024,
+            "16k links.edges get_note must not format multi-MB intermediate strings (formatted {formatted} bytes)"
+        );
+
+        // Standalone path must agree and stay bounded.
+        DISPLAY_RENDER_EVALS.with(|c| c.set(0));
+        DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+        DISPLAY_FORMATTED_BYTES.with(|c| c.set(0));
+        let standalone = bounded_rendered_value(ToolName::GetNote, &payload, 32 * 1024, 16_384);
+        assert_eq!(standalone, bounded);
+        assert!(DISPLAY_RENDER_EVALS.with(|c| c.get()) <= 32);
+        assert!(DISPLAY_COPIED_BYTES.with(|c| c.get()) <= 1024 * 1024);
+        assert!(DISPLAY_FORMATTED_BYTES.with(|c| c.get()) <= 1024 * 1024);
     }
 
     #[test]

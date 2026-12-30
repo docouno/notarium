@@ -3099,6 +3099,462 @@ async fn state_import(pg: bool) {
             },
         ),
         (
+            "CreateProject project_prefix_digest depth 257 in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([211; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "create_note".into(),
+                safe_result: serde_json::to_string(
+                    &notarium_core::ports::McpJournalEntry::CreateProject(
+                        notarium_core::ports::ProjectRoutePlan {
+                            reference: project.clone(),
+                            scope: notarium_core::model::HistoryScope {
+                                space_id: space.clone(),
+                                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(
+                                    [3; 16],
+                                ),
+                            },
+                            project_prefix_digest: (
+                                notarium_core::model::MAX_FOLDER_DEPTH as u16 + 1,
+                                notarium_core::ids::ContentDigest::from_bytes([11; 32]),
+                            ),
+                            leaf_prefix_digest: notarium_core::ids::ContentDigest::from_bytes(
+                                [12; 32],
+                            ),
+                            space_metadata_probed: false,
+                        },
+                    ),
+                )
+                .unwrap(),
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "FolderRoute rename_folder 257 ancestors in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([212; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "rename_folder".into(),
+                safe_result: serde_json::to_string(
+                    &notarium_core::ports::McpJournalEntry::FolderRoute(
+                        notarium_core::ports::FolderRoutePlan {
+                            scope: notarium_core::model::HistoryScope {
+                                space_id: space.clone(),
+                                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(
+                                    [3; 16],
+                                ),
+                            },
+                            folder: FolderId::from_bytes([212; 16]),
+                            revision: notarium_core::ids::RevisionId::from_bytes([212; 16]),
+                            mutation_class: notarium_core::classes::DocClass::UserDoc,
+                            is_project: false,
+                            contains_project: false,
+                            addressed_project: None,
+                            planned_project: None,
+                            space_metadata_probed: false,
+                            operation: notarium_core::ports::FolderOperationPlan::Rename,
+                            ancestor_revisions: (0usize..=notarium_core::model::MAX_FOLDER_DEPTH)
+                                .map(|i| {
+                                    let mut b = [0u8; 16];
+                                    b[..8].copy_from_slice(&((i as u64) + 1000).to_le_bytes());
+                                    (
+                                        FolderId::from_bytes(b),
+                                        notarium_core::ids::RevisionId::from_bytes(b),
+                                    )
+                                })
+                                .collect(),
+                        },
+                    ),
+                )
+                .unwrap(),
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "FolderRoute rename_project 257 ancestors in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([213; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "rename_project".into(),
+                safe_result: serde_json::to_string(
+                    &notarium_core::ports::McpJournalEntry::FolderRoute(
+                        notarium_core::ports::FolderRoutePlan {
+                            scope: notarium_core::model::HistoryScope {
+                                space_id: space.clone(),
+                                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(
+                                    [3; 16],
+                                ),
+                            },
+                            folder: FolderId::from_bytes([213; 16]),
+                            revision: notarium_core::ids::RevisionId::from_bytes([213; 16]),
+                            mutation_class: notarium_core::classes::DocClass::UserDoc,
+                            is_project: true,
+                            contains_project: true,
+                            addressed_project: Some(FolderId::from_bytes([213; 16])),
+                            planned_project: Some(FolderId::from_bytes([213; 16])),
+                            space_metadata_probed: false,
+                            operation: notarium_core::ports::FolderOperationPlan::RenameProject,
+                            ancestor_revisions: (0usize..=notarium_core::model::MAX_FOLDER_DEPTH)
+                                .map(|i| {
+                                    let mut b = [0u8; 16];
+                                    b[..8].copy_from_slice(&((i as u64) + 2000).to_le_bytes());
+                                    (
+                                        FolderId::from_bytes(b),
+                                        notarium_core::ids::RevisionId::from_bytes(b),
+                                    )
+                                })
+                                .collect(),
+                        },
+                    ),
+                )
+                .unwrap(),
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "FolderRoute move_folder 258 ancestors in mcp_dedup",
+            {
+                let ancestors: Vec<(FolderId, notarium_core::ids::RevisionId)> = (0usize
+                    ..=(notarium_core::model::MAX_FOLDER_DEPTH + 1))
+                    .map(|i| {
+                        let mut b = [0u8; 16];
+                        b[..8].copy_from_slice(&((i as u64) + 3000).to_le_bytes());
+                        (
+                            FolderId::from_bytes(b),
+                            notarium_core::ids::RevisionId::from_bytes(b),
+                        )
+                    })
+                    .collect();
+                let parent = ancestors[0].0.clone();
+                TargetRecord::McpDedup {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    request_key: CommandKey::from_bytes([214; 16]).to_string(),
+                    request_hash: vec![1; 32],
+                    operation: "move_folder".into(),
+                    safe_result: serde_json::to_string(
+                        &notarium_core::ports::McpJournalEntry::FolderRoute(
+                            notarium_core::ports::FolderRoutePlan {
+                                scope: notarium_core::model::HistoryScope {
+                                    space_id: space.clone(),
+                                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(
+                                        [3; 16],
+                                    ),
+                                },
+                                folder: FolderId::from_bytes([214; 16]),
+                                revision: notarium_core::ids::RevisionId::from_bytes([214; 16]),
+                                mutation_class: notarium_core::classes::DocClass::UserDoc,
+                                is_project: false,
+                                contains_project: false,
+                                addressed_project: None,
+                                planned_project: None,
+                                space_metadata_probed: false,
+                                operation: notarium_core::ports::FolderOperationPlan::Move {
+                                    parent,
+                                },
+                                ancestor_revisions: ancestors,
+                            },
+                        ),
+                    )
+                    .unwrap(),
+                    effect: "write".into(),
+                    expires_at: 100,
+                    state: "committed".into(),
+                    owner_call: None,
+                }
+            },
+        ),
+        (
+            "ViewSchema mismatched operation in mcp_dedup",
+            TargetRecord::McpDedup {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                request_key: CommandKey::from_bytes([215; 16]).to_string(),
+                request_hash: vec![1; 32],
+                operation: "get_note".into(),
+                safe_result: serde_json::to_string(
+                    &notarium_core::ports::McpJournalEntry::ViewSchema(
+                        notarium_core::ports::ViewSchemaPlan {
+                            revision: Some(notarium_core::ids::RevisionId::from_bytes([215; 16])),
+                        },
+                    ),
+                )
+                .unwrap(),
+                effect: "write".into(),
+                expires_at: 100,
+                state: "committed".into(),
+                owner_call: None,
+            },
+        ),
+        (
+            "ControlCommands revoke-provider-attachment Personal unrelated owner",
+            {
+                let req_key = CommandKey::from_bytes([216; 16]).to_string();
+                let req_hash = vec![1; 32];
+                let ev0 = {
+                    let mut h = blake3::Hasher::new();
+                    h.update(b"notarium:command-revocation-event:v1:");
+                    let target = "revoke-provider-attachment";
+                    h.update(&(target.len() as u64).to_be_bytes());
+                    h.update(target.as_bytes());
+                    h.update(&(owner.len() as u64).to_be_bytes());
+                    h.update(owner.as_bytes());
+                    h.update(&(owner.len() as u64).to_be_bytes());
+                    h.update(owner.as_bytes());
+                    h.update(&(req_key.len() as u64).to_be_bytes());
+                    h.update(req_key.as_bytes());
+                    h.update(&(req_hash.len() as u64).to_be_bytes());
+                    h.update(&req_hash);
+                    h.update(&0u64.to_be_bytes());
+                    let mut ev = [0u8; 16];
+                    ev.copy_from_slice(&h.finalize().as_bytes()[..16]);
+                    RequestId::from_bytes(ev)
+                };
+                TargetRecord::ControlCommands {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    command_key: req_key,
+                    request_hash: req_hash,
+                    target: "revoke-provider-attachment".into(),
+                    expected: 1,
+                    result_revision: Some(2),
+                    state: "committed".into(),
+                    safe_result: Some(
+                        serde_json::json!({
+                            "value": {
+                                "target": notarium_core::ports::ProviderAttachmentTarget::Personal {
+                                    owner: PrincipalId::from_bytes([217; 16]),
+                                    space: space.clone(),
+                                },
+                                "resource_owner": PrincipalId::from_bytes([218; 16]),
+                            },
+                            "events": [ev0],
+                        })
+                        .to_string(),
+                    ),
+                    operation_id: None,
+                    expires_at: 100,
+                }
+            },
+        ),
+        (
+            "ControlCommands request-provider-attachment Project with 2 events",
+            {
+                let req_key = CommandKey::from_bytes([219; 16]).to_string();
+                let req_hash = vec![1; 32];
+                let make_ev = |idx: u64| {
+                    let mut h = blake3::Hasher::new();
+                    h.update(b"notarium:command-revocation-event:v1:");
+                    let target = "request-provider-attachment";
+                    h.update(&(target.len() as u64).to_be_bytes());
+                    h.update(target.as_bytes());
+                    h.update(&(owner.len() as u64).to_be_bytes());
+                    h.update(owner.as_bytes());
+                    h.update(&(owner.len() as u64).to_be_bytes());
+                    h.update(owner.as_bytes());
+                    h.update(&(req_key.len() as u64).to_be_bytes());
+                    h.update(req_key.as_bytes());
+                    h.update(&(req_hash.len() as u64).to_be_bytes());
+                    h.update(&req_hash);
+                    h.update(&idx.to_be_bytes());
+                    let mut ev = [0u8; 16];
+                    ev.copy_from_slice(&h.finalize().as_bytes()[..16]);
+                    RequestId::from_bytes(ev)
+                };
+                let evs = [make_ev(0), make_ev(1)];
+                TargetRecord::ControlCommands {
+                    owner: owner.clone(),
+                    actor: owner.clone(),
+                    command_key: req_key,
+                    request_hash: req_hash,
+                    target: "request-provider-attachment".into(),
+                    expected: 1,
+                    result_revision: Some(2),
+                    state: "committed".into(),
+                    safe_result: Some(
+                        serde_json::json!({
+                            "value": notarium_core::ports::ProviderAttachmentInfo {
+                                id: RequestId::from_bytes([219; 16]),
+                                resource: ProviderResourceId::parse(&res_id).unwrap(),
+                                target: notarium_core::ports::ProviderAttachmentTarget::Project(
+                                    project.clone(),
+                                ),
+                                disclosure: notarium_core::ports::ProviderDisclosure {
+                                    classes: std::collections::BTreeSet::from([
+                                        notarium_core::classes::DocClass::UserDoc,
+                                    ]),
+                                },
+                                state: notarium_core::ports::ProviderAttachmentState::Pending,
+                                resource_consent_epoch: 1,
+                                credential_consent_epoch: None,
+                                expires_at_ms: None,
+                                revision: notarium_core::ids::ControlRevision::ZERO,
+                            },
+                            "events": evs,
+                        })
+                        .to_string(),
+                    ),
+                    operation_id: None,
+                    expires_at: 100,
+                }
+            },
+        ),
+        (
+            "ControlCommands create-provider-credential consent_epoch 2",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([220; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "create-provider-credential".into(),
+                expected: 1,
+                result_revision: Some(2),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::ProviderCredentialInfo {
+                            id: CredentialId::from_bytes([220; 16]),
+                            name: "Cred2".into(),
+                            injection: notarium_core::ports::CredentialInjection {
+                                header: "Authorization".into(),
+                                prefix: "Bearer ".into(),
+                            },
+                            has_secret: true,
+                            disabled: false,
+                            limits: notarium_core::ports::ProviderLimits::default(),
+                            consent_epoch: 2,
+                            revision: notarium_core::ids::ControlRevision::ZERO,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands create-provider-resource consent_epoch 2",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([221; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "create-provider-resource".into(),
+                expected: 1,
+                result_revision: Some(2),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::ProviderResourceInfo {
+                            id: ProviderResourceId::from_bytes([221; 16]),
+                            owner: PrincipalId::parse(&owner).unwrap(),
+                            name: "Res2".into(),
+                            wire: notarium_core::ports::ProviderWireKind::OpenaiCompatible,
+                            base_url: "https://provider.example/v1".into(),
+                            secret_headers: Vec::new(),
+                            credential: None,
+                            consent_epoch: 2,
+                            default_model: None,
+                            timeout_ms: 30_000,
+                            limits: notarium_core::ports::ProviderLimits::default(),
+                            disabled: false,
+                            revision: notarium_core::ids::ControlRevision::ZERO,
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands update-provider-credential consent_epoch 0",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([222; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "update-provider-credential".into(),
+                expected: 1,
+                result_revision: Some(2),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::ProviderCredentialInfo {
+                            id: CredentialId::from_bytes([222; 16]),
+                            name: "CredUpd".into(),
+                            injection: notarium_core::ports::CredentialInjection {
+                                header: "Authorization".into(),
+                                prefix: "Bearer ".into(),
+                            },
+                            has_secret: true,
+                            disabled: false,
+                            limits: notarium_core::ports::ProviderLimits::default(),
+                            consent_epoch: 0,
+                            revision: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
+            "ControlCommands update-provider-resource consent_epoch 0",
+            TargetRecord::ControlCommands {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                command_key: CommandKey::from_bytes([223; 16]).to_string(),
+                request_hash: vec![1; 32],
+                target: "update-provider-resource".into(),
+                expected: 1,
+                result_revision: Some(2),
+                state: "committed".into(),
+                safe_result: Some(
+                    serde_json::json!({
+                        "value": notarium_core::ports::ProviderResourceInfo {
+                            id: ProviderResourceId::from_bytes([223; 16]),
+                            owner: PrincipalId::parse(&owner).unwrap(),
+                            name: "ResUpd".into(),
+                            wire: notarium_core::ports::ProviderWireKind::OpenaiCompatible,
+                            base_url: "https://provider.example/v1".into(),
+                            secret_headers: Vec::new(),
+                            credential: None,
+                            consent_epoch: 0,
+                            default_model: None,
+                            timeout_ms: 30_000,
+                            limits: notarium_core::ports::ProviderLimits::default(),
+                            disabled: false,
+                            revision: notarium_core::ids::ControlRevision::new(1).unwrap(),
+                        },
+                        "events": [],
+                    })
+                    .to_string(),
+                ),
+                operation_id: None,
+                expires_at: 100,
+            },
+        ),
+        (
             "legacy provider_preferences.model_id",
             TargetRecord::ProviderPreferences {
                 owner_id: owner.clone(),
@@ -3213,6 +3669,103 @@ async fn state_import(pg: bool) {
         *dispatch_owner = None;
         *created_at = 2_000;
     }
+    let make_revoke_personal = |key_byte: u8, target_owner: PrincipalId, res_owner: PrincipalId| {
+        let req_key = CommandKey::from_bytes([key_byte; 16]).to_string();
+        let req_hash = vec![key_byte; 32];
+        let ev0 = {
+            let mut h = blake3::Hasher::new();
+            h.update(b"notarium:command-revocation-event:v1:");
+            let target = "revoke-provider-attachment";
+            h.update(&(target.len() as u64).to_be_bytes());
+            h.update(target.as_bytes());
+            h.update(&(owner.len() as u64).to_be_bytes());
+            h.update(owner.as_bytes());
+            h.update(&(owner.len() as u64).to_be_bytes());
+            h.update(owner.as_bytes());
+            h.update(&(req_key.len() as u64).to_be_bytes());
+            h.update(req_key.as_bytes());
+            h.update(&(req_hash.len() as u64).to_be_bytes());
+            h.update(&req_hash);
+            h.update(&0u64.to_be_bytes());
+            let mut ev = [0u8; 16];
+            ev.copy_from_slice(&h.finalize().as_bytes()[..16]);
+            RequestId::from_bytes(ev)
+        };
+        TargetRecord::ControlCommands {
+            owner: owner.clone(),
+            actor: owner.clone(),
+            command_key: req_key,
+            request_hash: req_hash,
+            target: "revoke-provider-attachment".into(),
+            expected: 1,
+            result_revision: Some(2),
+            state: "committed".into(),
+            safe_result: Some(
+                serde_json::json!({
+                    "value": {
+                        "target": notarium_core::ports::ProviderAttachmentTarget::Personal {
+                            owner: target_owner,
+                            space: space.clone(),
+                        },
+                        "resource_owner": res_owner,
+                    },
+                    "events": [ev0],
+                })
+                .to_string(),
+            ),
+            operation_id: None,
+            expires_at: 100,
+        }
+    };
+    let owner_principal = PrincipalId::parse(&owner).unwrap();
+    let other_principal = PrincipalId::from_bytes([224; 16]);
+    let valid_revoke_by_resource_owner =
+        make_revoke_personal(225, other_principal.clone(), owner_principal.clone());
+    let valid_revoke_by_target_owner = make_revoke_personal(226, owner_principal, other_principal);
+    let valid_view_schema_dedup = TargetRecord::McpDedup {
+        owner: owner.clone(),
+        actor: owner.clone(),
+        request_key: CommandKey::from_bytes([227; 16]).to_string(),
+        request_hash: vec![1; 32],
+        operation: "edit_note".into(),
+        safe_result: serde_json::to_string(&notarium_core::ports::McpJournalEntry::ViewSchema(
+            notarium_core::ports::ViewSchemaPlan {
+                revision: Some(notarium_core::ids::RevisionId::from_bytes([227; 16])),
+            },
+        ))
+        .unwrap(),
+        effect: "write".into(),
+        expires_at: 100,
+        state: "committed".into(),
+        owner_call: None,
+    };
+    let valid_create_project_dedup = TargetRecord::McpDedup {
+        owner: owner.clone(),
+        actor: owner.clone(),
+        request_key: CommandKey::from_bytes([228; 16]).to_string(),
+        request_hash: vec![1; 32],
+        operation: "create_note".into(),
+        safe_result: serde_json::to_string(&notarium_core::ports::McpJournalEntry::CreateProject(
+            notarium_core::ports::ProjectRoutePlan {
+                reference: project.clone(),
+                scope: notarium_core::model::HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([3; 16]),
+                },
+                project_prefix_digest: (
+                    notarium_core::model::MAX_FOLDER_DEPTH as u16,
+                    notarium_core::ids::ContentDigest::from_bytes([11; 32]),
+                ),
+                leaf_prefix_digest: notarium_core::ids::ContentDigest::from_bytes([12; 32]),
+                space_metadata_probed: false,
+            },
+        ))
+        .unwrap(),
+        effect: "write".into(),
+        expires_at: 100,
+        state: "committed".into(),
+        owner_call: None,
+    };
     let mut revoked_plus_proj = f.store.begin_target_import(restore()).await.unwrap();
     revoked_plus_proj
         .append(&[
@@ -3221,6 +3774,10 @@ async fn state_import(pg: bool) {
             project_att(84, "approved"),
             recoverable_call_1,
             recoverable_call_2,
+            valid_revoke_by_resource_owner,
+            valid_revoke_by_target_owner,
+            valid_view_schema_dedup,
+            valid_create_project_dedup,
         ])
         .await
         .unwrap();

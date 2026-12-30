@@ -554,7 +554,16 @@ pub(crate) fn validate_command_operation_ref(
                 let saved = closed_json::<
                     SavedResult<super::provider::attachments::RevokedAttachmentReplay>,
                 >(result)?;
-                if saved.events.as_slice() != [expected_event(0)] {
+                let personal_owner_ok = match &saved.value.target {
+                    ProviderAttachmentTarget::Personal { owner, .. } => {
+                        row.owner == saved.value.resource_owner.as_str()
+                            || row.owner == owner.as_str()
+                    }
+                    ProviderAttachmentTarget::Space(_) | ProviderAttachmentTarget::Project(_) => {
+                        true
+                    }
+                };
+                if !personal_owner_ok || saved.events.as_slice() != [expected_event(0)] {
                     return Err(invalid_state());
                 }
             }

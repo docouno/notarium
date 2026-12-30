@@ -1234,12 +1234,12 @@ fn is_control_tag_start(text: &str, start: usize) -> bool {
         .any(|control| control.eq_ignore_ascii_case(name))
 }
 
-fn has_control_tag(text: &str) -> bool {
+pub(super) fn has_control_tag(text: &str) -> bool {
     text.match_indices('<')
         .any(|(start, _)| is_control_tag_start(text, start))
 }
 
-fn sanitize_text(text: &str) -> Option<String> {
+pub(super) fn sanitize_text(text: &str) -> Option<String> {
     let mut open_starts = Vec::new();
     let mut close_gts = Vec::new();
     let mut lts = text.match_indices('<').peekable();
@@ -1286,6 +1286,30 @@ fn sanitize_text(text: &str) -> Option<String> {
     escaped.push_str(&text[cursor..]);
     debug_assert!(!has_control_tag(&escaped));
     Some(escaped)
+}
+
+pub(super) fn needs_sanitize_display(display: &Value) -> bool {
+    match display {
+        Value::String(text) => has_control_tag(text),
+        Value::Array(items) => items.iter().any(needs_sanitize_display),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| has_control_tag(key) || needs_sanitize_display(value)),
+        _ => false,
+    }
+}
+
+pub(super) fn needs_sanitize_activation(display: &Value) -> bool {
+    let Some(fields) = display.as_object() else {
+        return needs_sanitize_display(display);
+    };
+    fields
+        .iter()
+        .any(|(key, value)| match (key.as_str(), value) {
+            ("instructions", Value::String(_)) => false,
+            ("skills", Value::Array(skills)) => skills.iter().any(needs_sanitize_activation),
+            (_, value) => needs_sanitize_display(value),
+        })
 }
 
 pub(super) fn sanitize_display(display: &mut Value) {

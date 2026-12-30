@@ -623,6 +623,7 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
         McpJournalEntry::CreateProject(plan) => {
             matches!(operation, "create_note" | "create_notes")
                 && plan.reference.space_id == plan.scope.space_id
+                && plan.project_prefix_digest.0 <= MAX_FOLDER_DEPTH as u16
         }
         McpJournalEntry::CreatePathSuffix(plan) => {
             matches!(operation, "create_note" | "create_notes")
@@ -654,6 +655,15 @@ pub fn validate_mcp_journal_json(operation: &str, raw: &str) -> Result<McpJourna
                 && (parent == &plan.folder
                     || plan.ancestor_revisions.first().map(|(id, _)| id) != Some(parent))
             {
+                return Err(invalid_state());
+            }
+            let max_ancestors = match &plan.operation {
+                FolderOperationPlan::Move { .. } => MAX_FOLDER_DEPTH + 1,
+                FolderOperationPlan::Rename | FolderOperationPlan::RenameProject => {
+                    MAX_FOLDER_DEPTH
+                }
+            };
+            if plan.ancestor_revisions.len() > max_ancestors {
                 return Err(invalid_state());
             }
             let mut seen_ancestors = std::collections::BTreeSet::new();
@@ -2032,6 +2042,132 @@ mod tests {
         // Null byte inside operation must fail closed even on Invocation.
         assert!(
             validate_mcp_journal_json("get\0note", r#"{"kind":"invocation","plan":true}"#).is_err()
+        );
+
+        // Depth bounds on CreateProject and FolderRoute must match live producers.
+        let create_project_json = |prefix_depth: u16| {
+            serde_json::to_string(&McpJournalEntry::CreateProject(ProjectRoutePlan {
+                reference: proj_a1.clone(),
+                scope: scope(1),
+                project_prefix_digest: (prefix_depth, ContentDigest::from_bytes([11; 32])),
+                leaf_prefix_digest: ContentDigest::from_bytes([12; 32]),
+                space_metadata_probed: false,
+            }))
+            .unwrap()
+        };
+        assert!(
+            validate_mcp_journal_json("create_note", &create_project_json(MAX_FOLDER_DEPTH as u16))
+                .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "create_note",
+                &create_project_json(MAX_FOLDER_DEPTH as u16 + 1),
+            )
+            .is_err()
+        );
+
+        let make_ancestors = |count: usize| -> Vec<(FolderId, RevisionId)> {
+            (0..count)
+                .map(|idx| {
+                    let mut bytes = [0u8; 16];
+                    bytes[..8].copy_from_slice(&((idx as u64) + 100).to_le_bytes());
+                    (FolderId::from_bytes(bytes), RevisionId::from_bytes(bytes))
+                })
+                .collect()
+        };
+        let folder_route_json =
+            |operation: FolderOperationPlan,
+             is_project: bool,
+             ancestors: Vec<(FolderId, RevisionId)>| {
+                serde_json::to_string(&McpJournalEntry::FolderRoute(FolderRoutePlan {
+                    scope: scope(1),
+                    folder: fld(1),
+                    revision: rev(1),
+                    mutation_class: DocClass::UserDoc,
+                    is_project,
+                    contains_project: is_project,
+                    addressed_project: is_project.then(|| fld(1)),
+                    planned_project: is_project.then(|| fld(1)),
+                    space_metadata_probed: false,
+                    operation,
+                    ancestor_revisions: ancestors,
+                }))
+                .unwrap()
+            };
+        assert!(
+            validate_mcp_journal_json(
+                "rename_folder",
+                &folder_route_json(
+                    FolderOperationPlan::Rename,
+                    false,
+                    make_ancestors(MAX_FOLDER_DEPTH),
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "rename_folder",
+                &folder_route_json(
+                    FolderOperationPlan::Rename,
+                    false,
+                    make_ancestors(MAX_FOLDER_DEPTH + 1),
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "rename_project",
+                &folder_route_json(
+                    FolderOperationPlan::RenameProject,
+                    true,
+                    make_ancestors(MAX_FOLDER_DEPTH),
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mcp_journal_json(
+                "rename_project",
+                &folder_route_json(
+                    FolderOperationPlan::RenameProject,
+                    true,
+                    make_ancestors(MAX_FOLDER_DEPTH + 1),
+                ),
+            )
+            .is_err()
+        );
+        let move_ok_ancestors = make_ancestors(MAX_FOLDER_DEPTH + 1);
+        let move_parent_ok = move_ok_ancestors[0].0.clone();
+        assert!(
+            validate_mcp_journal_json(
+                "move_folder",
+                &folder_route_json(
+                    FolderOperationPlan::Move {
+                        parent: move_parent_ok,
+                    },
+                    false,
+                    move_ok_ancestors,
+                ),
+            )
+            .is_ok()
+        );
+        let move_bad_ancestors = make_ancestors(MAX_FOLDER_DEPTH + 2);
+        let move_parent_bad = move_bad_ancestors[0].0.clone();
+        assert!(
+            validate_mcp_journal_json(
+                "move_folder",
+                &folder_route_json(
+                    FolderOperationPlan::Move {
+                        parent: move_parent_bad,
+                    },
+                    false,
+                    move_bad_ancestors,
+                ),
+            )
+            .is_err()
         );
     }
 }
