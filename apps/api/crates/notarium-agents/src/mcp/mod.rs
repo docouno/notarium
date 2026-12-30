@@ -305,6 +305,43 @@ struct RenderedDisplayParts {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActivationScope {
+    None,
+    Activation,
+    ActivationSkills,
+    StartSession,
+}
+
+fn tool_activation_scope(tool: ToolName) -> ActivationScope {
+    match tool {
+        ToolName::UseRole | ToolName::UseSkill => ActivationScope::Activation,
+        ToolName::StartSession => ActivationScope::StartSession,
+        _ => ActivationScope::None,
+    }
+}
+
+fn child_activation_scope(scope: ActivationScope, key: &str, val: &Value) -> ActivationScope {
+    match scope {
+        ActivationScope::StartSession if key == "activeRole" => ActivationScope::Activation,
+        ActivationScope::Activation if key == "skills" && val.is_array() => {
+            ActivationScope::ActivationSkills
+        }
+        _ => ActivationScope::None,
+    }
+}
+
+fn field_preserves_control_tags(scope: ActivationScope, key: &str, val: &Value) -> bool {
+    matches!(
+        (scope, key, val),
+        (
+            ActivationScope::Activation,
+            "instructions",
+            Value::String(_)
+        )
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SanitizeMode {
     None,
     Display,
@@ -624,8 +661,21 @@ fn extract_header_parts(
     fields: &Map<String, Value>,
     sanitize_mode: SanitizeMode,
 ) -> Result<(Map<String, Value>, String), PortError> {
+    extract_header_parts_with_options(tool, fields, None, false, sanitize_mode)
+}
+
+fn extract_header_parts_with_options(
+    tool: ToolName,
+    fields: &Map<String, Value>,
+    omit_key: Option<&str>,
+    mark_truncated: bool,
+    sanitize_mode: SanitizeMode,
+) -> Result<(Map<String, Value>, String), PortError> {
     let mut header = Map::new();
     for (key, value) in fields {
+        if omit_key == Some(key.as_str()) {
+            continue;
+        }
         if key == "instructions" && value.is_string() {
             continue;
         }
@@ -652,6 +702,9 @@ fn extract_header_parts(
             }
         }
     }
+    if mark_truncated {
+        header.insert("displayTruncated".into(), Value::Bool(true));
+    }
     let header_prefix = render_header_block(tool, &header, sanitize_mode)?;
     #[cfg(test)]
     DISPLAY_FORMATTED_BYTES.with(|c| c.set(c.get().saturating_add(header_prefix.len())));
@@ -663,10 +716,10 @@ fn render_tool_display_parts_mode(
     display: &Value,
     sanitize_mode: SanitizeMode,
 ) -> Result<RenderedDisplayParts, PortError> {
-    #[cfg(test)]
-    DISPLAY_RENDER_EVALS.with(|c| c.set(c.get().saturating_add(1)));
-
     let Some(fields) = display.as_object() else {
+        #[cfg(test)]
+        DISPLAY_RENDER_EVALS.with(|c| c.set(c.get().saturating_add(1)));
+
         let mut full = format!("## {}\n\n", tool.name());
         let data = serde_json::to_string_pretty(&SanitizedValue(display, sanitize_mode))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
@@ -681,6 +734,16 @@ fn render_tool_display_parts_mode(
             full,
         });
     };
+    render_tool_display_fields_mode(tool, fields, sanitize_mode)
+}
+
+fn render_tool_display_fields_mode(
+    tool: ToolName,
+    fields: &Map<String, Value>,
+    sanitize_mode: SanitizeMode,
+) -> Result<RenderedDisplayParts, PortError> {
+    #[cfg(test)]
+    DISPLAY_RENDER_EVALS.with(|c| c.set(c.get().saturating_add(1)));
 
     let sanitize_keys = matches!(
         sanitize_mode,
@@ -918,7 +981,41 @@ fn is_atomic_generated_line(rest_of_line: &str) -> bool {
     false
 }
 
+fn trim_synthesized_control_tag(text: &str, mut cut: usize, suffix: &str) -> usize {
+    // Only a `<` before `cut` whose tag name runs right up to `cut` (for
+    // example slicing `<system_doc>` right after `<system` before appending
+    // `…[truncated]` or ending the prefix) can synthesize a new control tag.
+    // Loop backward so stacked prefixes like `<system<system_doc>` also roll
+    // back before the outer `<`.
+    let mut scan_end = cut;
+    while let Some(lt) = text[..scan_end].rfind('<') {
+        let between = &text[lt + 1..cut];
+        let trimmed = between.trim_start_matches(char::is_whitespace);
+        let tag = trimmed
+            .strip_prefix('/')
+            .map_or(trimmed, |rest| rest.trim_start_matches(char::is_whitespace));
+        if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            let mut probe = String::with_capacity(cut - lt + suffix.len());
+            probe.push_str(&text[lt..cut]);
+            probe.push_str(suffix);
+            if corpus::is_control_tag_start(&probe, 0) {
+                cut = lt;
+                scan_end = lt;
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    cut
+}
+
+#[cfg(test)]
 fn truncate_free_text(text: &str, max_bytes: usize) -> String {
+    truncate_free_text_checked(text, max_bytes, false)
+}
+
+fn truncate_free_text_checked(text: &str, max_bytes: usize, preserve_control_tags: bool) -> String {
     const ELLIPSIS: &str = "…[truncated]";
     if text.len() <= max_bytes {
         return text.to_owned();
@@ -941,9 +1038,22 @@ fn truncate_free_text(text: &str, max_bytes: usize) -> String {
             cut = line_start;
         }
     }
+    if !preserve_control_tags {
+        cut = trim_synthesized_control_tag(text, cut, ELLIPSIS);
+    }
     let mut out = String::with_capacity(cut + ELLIPSIS.len());
     out.push_str(&text[..cut]);
     out.push_str(ELLIPSIS);
+    if !preserve_control_tags
+        && corpus::has_control_tag(&out)
+        && let Some(safe) = corpus::sanitize_text(&out)
+    {
+        if safe.len() <= max_bytes {
+            return safe;
+        }
+        return truncate_free_text_checked(&safe, max_bytes, false);
+    }
+    debug_assert!(preserve_control_tags || !corpus::has_control_tag(&out));
     out
 }
 
@@ -952,8 +1062,26 @@ fn truncate_free_text_mode(
     max_bytes: usize,
     raw_prefix: bool,
     sanitize_string: bool,
+    preserve_control_tags: bool,
 ) -> String {
-    if sanitize_string && corpus::has_control_tag(text) {
+    let raw_slice = |src: &str| -> String {
+        let mut cut = floor_char_boundary(src, max_bytes);
+        if !preserve_control_tags {
+            cut = trim_synthesized_control_tag(src, cut, "");
+        }
+        let mut out = src[..cut].to_owned();
+        if !preserve_control_tags
+            && corpus::has_control_tag(&out)
+            && let Some(safe) = corpus::sanitize_text(&out)
+        {
+            let safe_cut =
+                trim_synthesized_control_tag(&safe, floor_char_boundary(&safe, max_bytes), "");
+            out = safe[..safe_cut].to_owned();
+        }
+        debug_assert!(preserve_control_tags || !corpus::has_control_tag(&out));
+        out
+    };
+    if sanitize_string && !preserve_control_tags && corpus::has_control_tag(text) {
         let prefix = if text.len() > max_bytes.saturating_add(64) {
             &text[..floor_char_boundary(text, max_bytes.saturating_add(64))]
         } else {
@@ -963,18 +1091,18 @@ fn truncate_free_text_mode(
         let effective = sanitized.as_deref().unwrap_or(prefix);
         if effective.len() > max_bytes || prefix.len() < text.len() {
             return if raw_prefix {
-                effective[..floor_char_boundary(effective, max_bytes)].to_owned()
+                raw_slice(effective)
             } else {
-                truncate_free_text(effective, max_bytes)
+                truncate_free_text_checked(effective, max_bytes, false)
             };
         }
         return effective.to_owned();
     }
     if text.len() > max_bytes {
         if raw_prefix {
-            text[..floor_char_boundary(text, max_bytes)].to_owned()
+            raw_slice(text)
         } else {
-            truncate_free_text(text, max_bytes)
+            truncate_free_text_checked(text, max_bytes, preserve_control_tags)
         }
     } else {
         text.to_owned()
@@ -982,12 +1110,8 @@ fn truncate_free_text_mode(
 }
 
 fn max_free_text_len_str(s: &str, sanitize: bool) -> usize {
-    if sanitize && corpus::has_control_tag(s) {
-        if s.len() > 64 * 1024 {
-            s.len().saturating_mul(3)
-        } else {
-            corpus::sanitize_text(s).map_or(s.len(), |safe| safe.len())
-        }
+    if sanitize {
+        corpus::sanitized_len(s)
     } else {
         s.len()
     }
@@ -1090,6 +1214,7 @@ fn clone_all_strings_capped(
             max_str_bytes,
             raw_prefix,
             sanitize,
+            false,
         )),
         Value::Array(arr) => Value::Array(
             arr.iter()
@@ -1115,6 +1240,7 @@ fn clone_value_with_capped_free_text(
     max_str_bytes: usize,
     raw_prefix: bool,
     sanitize_mode: SanitizeMode,
+    activation: ActivationScope,
 ) -> Value {
     match value {
         Value::Object(map) => Value::Object(clone_map_with_capped_free_text(
@@ -1124,12 +1250,18 @@ fn clone_value_with_capped_free_text(
             false,
             raw_prefix,
             sanitize_mode,
+            activation,
         )),
         Value::Array(arr) => {
             let elem_mode = if sanitize_mode == SanitizeMode::ActivationSkills {
                 SanitizeMode::Activation
             } else {
                 sanitize_mode
+            };
+            let elem_activation = if activation == ActivationScope::ActivationSkills {
+                ActivationScope::Activation
+            } else {
+                ActivationScope::None
             };
             Value::Array(
                 arr.iter()
@@ -1139,6 +1271,7 @@ fn clone_value_with_capped_free_text(
                             max_str_bytes,
                             raw_prefix,
                             elem_mode,
+                            elem_activation,
                         )
                     })
                     .collect(),
@@ -1154,9 +1287,12 @@ fn clone_field_with_capped_free_text(
     max_str_bytes: usize,
     raw_prefix: bool,
     sanitize_mode: SanitizeMode,
+    activation: ActivationScope,
 ) -> Value {
     let field_mode = child_sanitize_mode(sanitize_mode, k, v);
+    let field_activation = child_activation_scope(activation, k, v);
     let sanitize_str = field_mode != SanitizeMode::None;
+    let preserve_tags = field_preserves_control_tags(activation, k, v);
     if k == "frontmatter" {
         clone_all_strings_capped(v, max_str_bytes, raw_prefix, sanitize_str)
     } else if FREE_TEXT_FIELDS.contains(&k)
@@ -1167,6 +1303,7 @@ fn clone_field_with_capped_free_text(
             max_str_bytes,
             raw_prefix,
             sanitize_str,
+            preserve_tags,
         ))
     } else if FREE_TEXT_ARRAY_FIELDS.contains(&k)
         && let Value::Array(arr) = v
@@ -1180,6 +1317,7 @@ fn clone_field_with_capped_free_text(
                             max_str_bytes,
                             raw_prefix,
                             sanitize_str,
+                            false,
                         ))
                     } else {
                         item.clone()
@@ -1188,7 +1326,13 @@ fn clone_field_with_capped_free_text(
                 .collect(),
         )
     } else {
-        clone_value_with_capped_free_text(v, max_str_bytes, raw_prefix, field_mode)
+        clone_value_with_capped_free_text(
+            v,
+            max_str_bytes,
+            raw_prefix,
+            field_mode,
+            field_activation,
+        )
     }
 }
 
@@ -1199,6 +1343,7 @@ fn clone_map_with_capped_free_text(
     mark_truncated: bool,
     raw_prefix: bool,
     sanitize_mode: SanitizeMode,
+    activation: ActivationScope,
 ) -> Map<String, Value> {
     clone_map_with_capped_free_text_and_overrides(
         fields,
@@ -1209,6 +1354,7 @@ fn clone_map_with_capped_free_text(
         mark_truncated,
         raw_prefix,
         sanitize_mode,
+        activation,
     )
 }
 
@@ -1222,6 +1368,7 @@ fn clone_map_with_capped_free_text_and_overrides(
     mark_truncated: bool,
     raw_prefix: bool,
     sanitize_mode: SanitizeMode,
+    activation: ActivationScope,
 ) -> Map<String, Value> {
     let mut out = Map::with_capacity(fields.len() + overrides.len() + usize::from(mark_truncated));
     for (k, v) in fields {
@@ -1231,8 +1378,14 @@ fn clone_map_with_capped_free_text_and_overrides(
         {
             continue;
         }
-        let cloned =
-            clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix, sanitize_mode);
+        let cloned = clone_field_with_capped_free_text(
+            k,
+            v,
+            max_str_bytes,
+            raw_prefix,
+            sanitize_mode,
+            activation,
+        );
         record_copied_value(&cloned);
         out.insert(k.clone(), cloned);
     }
@@ -1240,8 +1393,14 @@ fn clone_map_with_capped_free_text_and_overrides(
         if omit_key == Some(*k) || skip_keys.contains(k) {
             continue;
         }
-        let cloned =
-            clone_field_with_capped_free_text(k, v, max_str_bytes, raw_prefix, sanitize_mode);
+        let cloned = clone_field_with_capped_free_text(
+            k,
+            v,
+            max_str_bytes,
+            raw_prefix,
+            sanitize_mode,
+            activation,
+        );
         record_copied_value(&cloned);
         out.insert((*k).to_owned(), cloned);
     }
@@ -1288,9 +1447,11 @@ fn clone_work_nested_value(
     all_strings: bool,
     byte_cap: usize,
     sanitize_mode: SanitizeMode,
+    activation: ActivationScope,
     cleared_any: &mut bool,
 ) -> Value {
     let field_mode = child_sanitize_mode(sanitize_mode, key, value);
+    let field_activation = child_activation_scope(activation, key, value);
     match value {
         Value::Array(arr) if !arr.is_empty() => {
             let min_zero = if all_strings {
@@ -1308,7 +1469,14 @@ fn clone_work_nested_value(
                 return if all_strings {
                     clone_all_strings_capped(value, cap, false, field_mode != SanitizeMode::None)
                 } else {
-                    clone_field_with_capped_free_text(key, value, cap, false, sanitize_mode)
+                    clone_field_with_capped_free_text(
+                        key,
+                        value,
+                        cap,
+                        false,
+                        sanitize_mode,
+                        activation,
+                    )
                 };
             }
             if all_strings {
@@ -1325,14 +1493,22 @@ fn clone_work_nested_value(
                     byte_cap.saturating_add(64),
                     true,
                     sanitize_mode,
+                    activation,
                 )
             }
         }
         Value::Object(sub) => {
             let mut out = Map::with_capacity(sub.len());
             for (nk, nv) in sub {
-                let cloned =
-                    clone_work_nested_value(nk, nv, all_strings, byte_cap, field_mode, cleared_any);
+                let cloned = clone_work_nested_value(
+                    nk,
+                    nv,
+                    all_strings || nk == "frontmatter",
+                    byte_cap,
+                    field_mode,
+                    field_activation,
+                    cleared_any,
+                );
                 out.insert(nk.clone(), cloned);
             }
             Value::Object(out)
@@ -1352,6 +1528,7 @@ fn clone_work_nested_value(
                     byte_cap.saturating_add(64),
                     true,
                     sanitize_mode,
+                    activation,
                 )
             }
         }
@@ -1362,9 +1539,16 @@ fn cleared_nested_value_min_bytes(value: &Value, all_strings: bool) -> usize {
     match value {
         Value::Array(_) => 2,
         Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            let child_all = all_strings || k == "frontmatter";
+            let val_bytes =
+                if (child_all || FREE_TEXT_FIELDS.contains(&k.as_str())) && v.is_string() {
+                    2
+                } else {
+                    cleared_nested_value_min_bytes(v, child_all)
+                };
             acc.saturating_add(k.len())
                 .saturating_add(3)
-                .saturating_add(cleared_nested_value_min_bytes(v, all_strings))
+                .saturating_add(val_bytes)
         }),
         Value::String(_) if all_strings => 2,
         other => min_json_bytes(other),
@@ -1443,6 +1627,7 @@ fn clear_nested_prefix_capped(
     cleared_count: usize,
     max_str_bytes: Option<usize>,
     sanitize_mode: SanitizeMode,
+    activation: ActivationScope,
 ) -> Map<String, Value> {
     let cleared = &nested_arrays[..cleared_count];
     let mut out = Map::with_capacity(fields.len() + 1);
@@ -1452,6 +1637,7 @@ fn clear_nested_prefix_capped(
         {
             let all_strings = k == "frontmatter";
             let field_mode = child_sanitize_mode(sanitize_mode, k, v);
+            let field_activation = child_activation_scope(activation, k, v);
             let mut sub_out = Map::with_capacity(sub.len());
             for (nk, nv) in sub {
                 let is_cleared = cleared.iter().any(|(ok, nak)| ok == k && nak == nk);
@@ -1461,7 +1647,14 @@ fn clear_nested_prefix_capped(
                     if all_strings {
                         clone_all_strings_capped(nv, cap, false, field_mode != SanitizeMode::None)
                     } else {
-                        clone_field_with_capped_free_text(nk, nv, cap, false, field_mode)
+                        clone_field_with_capped_free_text(
+                            nk,
+                            nv,
+                            cap,
+                            false,
+                            field_mode,
+                            field_activation,
+                        )
                     }
                 } else {
                     nv.clone()
@@ -1472,7 +1665,7 @@ fn clear_nested_prefix_capped(
             out.insert(k.clone(), Value::Object(sub_out));
         } else {
             let cloned = if let Some(cap) = max_str_bytes {
-                clone_field_with_capped_free_text(k, v, cap, false, sanitize_mode)
+                clone_field_with_capped_free_text(k, v, cap, false, sanitize_mode, activation)
             } else {
                 v.clone()
             };
@@ -1609,6 +1802,7 @@ fn budget_free_text_fields_with_overrides(
     {
         return None;
     }
+    let activation = tool_activation_scope(tool);
     let zero_candidate = Value::Object(clone_map_with_capped_free_text_and_overrides(
         fields,
         &[],
@@ -1618,6 +1812,7 @@ fn budget_free_text_fields_with_overrides(
         true,
         false,
         sanitize_mode,
+        activation,
     ));
     let zero_rendered = render_tool_display_mode(tool, &zero_candidate, sanitize_mode).ok()?;
     if !fits(&zero_rendered) {
@@ -1644,6 +1839,7 @@ fn budget_free_text_fields_with_overrides(
             mid < max_len || omit_cursor.is_some(),
             false,
             sanitize_mode,
+            activation,
         ));
         if let Ok(rendered) = render_tool_display_mode(tool, &candidate, sanitize_mode)
             && fits(&rendered)
@@ -1709,6 +1905,7 @@ fn shrink_array_prefix(
     if max_keep < min_keep {
         return None;
     }
+    let activation = tool_activation_scope(tool);
     let mut base = if let Some(cap) = free_text_cap {
         clone_map_with_capped_free_text_and_overrides(
             fields,
@@ -1719,6 +1916,7 @@ fn shrink_array_prefix(
             true,
             false,
             sanitize_mode,
+            activation,
         )
     } else {
         let mut base = clone_map_without_key(fields, key, omit_cursor);
@@ -1730,11 +1928,16 @@ fn shrink_array_prefix(
         (SanitizeMode::Activation, "skills") => SanitizeMode::Activation,
         _ => SanitizeMode::Display,
     };
+    let elem_activation = match (activation, key) {
+        (ActivationScope::Activation, "skills") => ActivationScope::Activation,
+        _ => ActivationScope::None,
+    };
     let capped_pool: Option<Vec<Value>> = free_text_cap.map(|cap| {
         items[..max_keep]
             .iter()
             .map(|item| {
-                let cloned = clone_value_with_capped_free_text(item, cap, false, elem_mode);
+                let cloned =
+                    clone_value_with_capped_free_text(item, cap, false, elem_mode, elem_activation);
                 record_copied_value(&cloned);
                 cloned
             })
@@ -1936,6 +2139,7 @@ fn bounded_rendered_value_inner(
                             mid,
                             false,
                             sanitize_mode != SanitizeMode::None,
+                            false,
                         ));
                         if let Ok(rendered) =
                             render_tool_display_mode(tool, &candidate, sanitize_mode)
@@ -1983,29 +2187,21 @@ fn bounded_rendered_value_inner(
 
     // Zero-allocation skeleton check: if even clearing every top-level and
     // nested collection plus all free-text fields still exceeds `byte_cap`,
-    // jump directly to header-only fallback without cloning `work`.
+    // jump directly to header-only fallback without cloning `work` or full
+    // `NESTED_HEADER_OBJECTS`.
     if all_collections_cleared_min_bytes(fields, cursor_key, primary_list_key).saturating_sub(16)
         > byte_cap
     {
-        let mut header_fields = Map::new();
-        for (k, v) in fields {
-            if cursor_key == Some(k.as_str()) {
-                continue;
-            }
-            if HEADER_KEYS.contains(&k.as_str())
-                || NESTED_HEADER_OBJECTS
-                    .iter()
-                    .any(|(name, _)| *name == k.as_str())
-            {
-                header_fields.insert(k.clone(), v.clone());
-            }
-        }
-        header_fields.insert("displayTruncated".into(), Value::Bool(true));
-        let (header_fields, header_prefix) =
-            match extract_header_parts(tool, &header_fields, sanitize_mode) {
-                Ok(parts) => parts,
-                Err(_) => return String::new(),
-            };
+        let (header_fields, header_prefix) = match extract_header_parts_with_options(
+            tool,
+            fields,
+            cursor_key,
+            true,
+            sanitize_mode,
+        ) {
+            Ok(parts) => parts,
+            Err(_) => return String::new(),
+        };
         return bounded_header_only(
             tool,
             header_fields,
@@ -2086,6 +2282,7 @@ fn bounded_rendered_value_inner(
         }
     }
 
+    let activation = tool_activation_scope(tool);
     let mut cleared_oversized_nested = false;
     let mut work = Map::with_capacity(fields.len() + 1);
     for (k, v) in fields {
@@ -2097,6 +2294,7 @@ fn bounded_rendered_value_inner(
         {
             let all_strings = k == "frontmatter";
             let field_mode = child_sanitize_mode(sanitize_mode, k, v);
+            let field_activation = child_activation_scope(activation, k, v);
             let mut sub_out = Map::with_capacity(sub.len());
             for (sub_k, sub_v) in sub {
                 let cloned = if pre_clear_nested.contains(&(k.as_str(), sub_k.as_str())) {
@@ -2109,6 +2307,7 @@ fn bounded_rendered_value_inner(
                         all_strings,
                         byte_cap,
                         field_mode,
+                        field_activation,
                         &mut cleared_oversized_nested,
                     )
                 };
@@ -2123,6 +2322,7 @@ fn bounded_rendered_value_inner(
                 byte_cap.saturating_add(64),
                 true,
                 sanitize_mode,
+                activation,
             );
             record_copied_value(&cloned);
             work.insert(k.clone(), cloned);
@@ -2257,6 +2457,25 @@ fn bounded_rendered_value_inner(
         }
     }
 
+    // If Step 2 already pre-cleared oversized nested arrays (e.g. `links.edges`),
+    // check whether `work` already fits uncut or with free-text budgeting BEFORE
+    // clearing any remaining small nested arrays (e.g. `frontmatter.tags`,
+    // `activeRole.skills`).
+    if cleared_oversized_nested && deferred_keys.is_empty() {
+        if max_free_text_len_map(&work, sanitize_mode) <= byte_cap
+            && min_json_bytes_map(&work).saturating_sub(16) <= byte_cap
+            && let Ok(uncut) = render_tool_display_fields_mode(tool, &work, sanitize_mode)
+            && fits(&uncut.full)
+        {
+            return uncut.full;
+        }
+        if let Some(budgeted) =
+            budget_free_text_fields(tool, &work, None, byte_cap, max_tokens, sanitize_mode)
+        {
+            return budgeted;
+        }
+    }
+
     // Also shrink any remaining nested arrays inside object fields (e.g.
     // `activeRole.skills`, `profile.alwaysLoad`, frontmatter arrays) whole-element.
     // Check the zero-allocation lower bound before cloning so infeasible prefixes
@@ -2284,10 +2503,11 @@ fn bounded_rendered_value_inner(
             nested_arrays.len(),
             Some(0),
             sanitize_mode,
+            activation,
         );
         if let Ok(all_cleared_rendered) =
-            render_tool_display_mode(tool, &Value::Object(all_cleared_skeleton), sanitize_mode)
-            && fits(&all_cleared_rendered)
+            render_tool_display_fields_mode(tool, &all_cleared_skeleton, sanitize_mode)
+            && fits(&all_cleared_rendered.full)
         {
             let mut lo = 1usize;
             let mut hi = nested_arrays.len();
@@ -2299,11 +2519,17 @@ fn bounded_rendered_value_inner(
                     lo = mid + 1;
                     continue;
                 }
-                let candidate =
-                    clear_nested_prefix_capped(&work, &nested_arrays, mid, Some(0), sanitize_mode);
+                let candidate = clear_nested_prefix_capped(
+                    &work,
+                    &nested_arrays,
+                    mid,
+                    Some(0),
+                    sanitize_mode,
+                    activation,
+                );
                 if let Ok(cand_rendered) =
-                    render_tool_display_mode(tool, &Value::Object(candidate), sanitize_mode)
-                    && fits(&cand_rendered)
+                    render_tool_display_fields_mode(tool, &candidate, sanitize_mode)
+                    && fits(&cand_rendered.full)
                 {
                     min_cleared = mid;
                     hi = mid - 1;
@@ -2311,36 +2537,27 @@ fn bounded_rendered_value_inner(
                     lo = mid + 1;
                 }
             }
-            work =
-                clear_nested_prefix_capped(&work, &nested_arrays, min_cleared, None, sanitize_mode);
+            work = clear_nested_prefix_capped(
+                &work,
+                &nested_arrays,
+                min_cleared,
+                None,
+                sanitize_mode,
+                activation,
+            );
             if max_free_text_len_map(&work, sanitize_mode) <= byte_cap
                 && min_json_bytes_map(&work).saturating_sub(16) <= byte_cap
-                && let Ok(uncut) =
-                    render_tool_display_mode(tool, &Value::Object(work.clone()), sanitize_mode)
-                && fits(&uncut)
+                && let Ok(uncut) = render_tool_display_fields_mode(tool, &work, sanitize_mode)
+                && fits(&uncut.full)
             {
-                return uncut;
+                return uncut.full;
             }
             if let Some(budgeted) =
                 budget_free_text_fields(tool, &work, None, byte_cap, max_tokens, sanitize_mode)
             {
                 return budgeted;
             }
-            return all_cleared_rendered;
-        }
-    } else if cleared_oversized_nested {
-        if max_free_text_len_map(&work, sanitize_mode) <= byte_cap
-            && min_json_bytes_map(&work).saturating_sub(16) <= byte_cap
-            && let Ok(uncut) =
-                render_tool_display_mode(tool, &Value::Object(work.clone()), sanitize_mode)
-            && fits(&uncut)
-        {
-            return uncut;
-        }
-        if let Some(budgeted) =
-            budget_free_text_fields(tool, &work, None, byte_cap, max_tokens, sanitize_mode)
-        {
-            return budgeted;
+            return all_cleared_rendered.full;
         }
     }
 
@@ -2536,7 +2753,7 @@ impl McpToolResult {
             display_value,
             byte_cap,
             max_tokens,
-            true,
+            self.rendered_full,
             sanitize_mode,
         )
     }
@@ -5828,6 +6045,7 @@ mod tests {
             //    and bounded copies through bounded_display.
             DISPLAY_RENDER_EVALS.with(|c| c.set(0));
             DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+            DISPLAY_FORMATTED_BYTES.with(|c| c.set(0));
             let external = McpToolResult::new(
                 ToolName::ListNotes,
                 payload.clone(),
@@ -5885,6 +6103,7 @@ mod tests {
             "path": "docs/dense-graph.md",
             "title": "Dense Graph Note",
             "frontmatter": {
+                "tags": ["rust", "security"],
                 "notes": big_fm_strings,
                 "owner": "team",
             },
@@ -5924,6 +6143,10 @@ mod tests {
         assert!(
             bounded.contains("Body paragraph text."),
             "clearing oversized links.edges must still retain budgeted note content: {bounded}"
+        );
+        assert!(
+            bounded.contains("\"rust\"") && bounded.contains("\"security\""),
+            "clearing oversized links.edges must not wipe small retained frontmatter arrays: {bounded}"
         );
         assert!(
             evals <= 32,
@@ -6017,5 +6240,274 @@ mod tests {
         assert!(bounded_num.len() <= 12);
         assert!(completion_text_estimate(&bounded_num) <= 10);
         assert!(bounded_num.starts_with("## "));
+    }
+
+    #[test]
+    fn bounded_display_preserves_list_notes_and_start_session_with_large_nested_free_text() {
+        // 1. `list_notes` with a legal 36 KiB cover-note `folderPage.title` and
+        //    100 realistic items whose non-free-text fields exceed 32 KiB must
+        //    retain whole items via Step 2 rather than short-circuiting to
+        //    header-only.
+        let items: Vec<Value> = (0..100)
+            .map(|i| {
+                let tags: Vec<String> = (0..8)
+                    .map(|t| format!("tag-{i:03}-{t:02}-{}", "x".repeat(29)))
+                    .collect();
+                json!({
+                    "noteId": format!("nt_{i:032x}"),
+                    "versionToken": format!("rev_{i:032x}"),
+                    "path": format!("docs/note-{i:03}.md"),
+                    "viewType": "note",
+                    "tags": tags,
+                    "title": format!("Note {i:03}"),
+                })
+            })
+            .collect();
+        let list_payload = json!({
+            "spaceId": "sp_0123456789abcdef0123456789abcdef",
+            "folderId": "fld_0123456789abcdef0123456789abcdef",
+            "path": "docs",
+            "total": 100,
+            "nextCursor": "cur_large_cover_next",
+            "folderPage": {
+                "status": "present",
+                "noteId": "nt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "versionToken": "rev_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "folderId": "fld_0123456789abcdef0123456789abcdef",
+                "title": format!("Cover {}", "C".repeat(36 * 1024)),
+                "folderPath": "docs",
+            },
+            "items": items,
+            "folders": [],
+        });
+
+        DISPLAY_RENDER_EVALS.with(|c| c.set(0));
+        DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+        DISPLAY_FORMATTED_BYTES.with(|c| c.set(0));
+        let list_res = McpToolResult::new_in_app(
+            ToolName::ListNotes,
+            list_payload,
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_list = list_res.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_list.len() <= 32 * 1024);
+        assert!(completion_text_estimate(&bounded_list) <= 16_384);
+        assert!(!bounded_list.contains("cur_large_cover_next"));
+        assert!(bounded_list.contains("rev_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert!(bounded_list.contains("\"omittedItems\":"));
+        assert!(
+            bounded_list.contains("nt_00000000000000000000000000000000"),
+            "large folderPage.title must not falsely drop all list_notes items to header-only: {bounded_list}"
+        );
+        assert!(DISPLAY_COPIED_BYTES.with(|c| c.get()) <= 1024 * 1024);
+        assert!(DISPLAY_FORMATTED_BYTES.with(|c| c.get()) <= 1024 * 1024);
+
+        // 2. `start_session` with a 36 KiB `activeRole.instructions` and
+        //    oversized `abilities` must retain `session.id` and whole abilities
+        //    rather than dropping to bare header-only.
+        let abilities: Vec<Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "id": format!("nt_{i:032x}"),
+                    "name": format!("skill-{i:03}"),
+                    "kind": "skill",
+                    "scope": "space",
+                    "versionToken": format!("rev_{i:032x}"),
+                    "description": format!("Skill description {i:03} {}", "d".repeat(200)),
+                })
+            })
+            .collect();
+        let session_payload = json!({
+            "session": {
+                "id": "ses_0123456789abcdef0123456789abcdef",
+                "state": "new",
+            },
+            "activeRole": {
+                "versionToken": "rev_cccccccccccccccccccccccccccccccc",
+                "kind": "role",
+                "usedTokens": 9000,
+                "skillsUnavailable": false,
+                "name": "architect",
+                "instructions": format!("Follow rules: {}", "R".repeat(36 * 1024)),
+                "skills": [],
+            },
+            "abilities": abilities,
+            "abilitiesNextCursor": "cur_session_abilities_next",
+        });
+
+        DISPLAY_RENDER_EVALS.with(|c| c.set(0));
+        DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+        DISPLAY_FORMATTED_BYTES.with(|c| c.set(0));
+        let session_res = McpToolResult::new_in_app(
+            ToolName::StartSession,
+            session_payload,
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_session = session_res.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_session.len() <= 32 * 1024);
+        assert!(completion_text_estimate(&bounded_session) <= 16_384);
+        assert!(!bounded_session.contains("cur_session_abilities_next"));
+        assert!(bounded_session.contains("rev_cccccccccccccccccccccccccccccccc"));
+        assert!(
+            bounded_session.contains("ses_0123456789abcdef0123456789abcdef"),
+            "large activeRole.instructions must not falsely drop session.id to header-only: {bounded_session}"
+        );
+        assert!(
+            bounded_session.contains("skill-000"),
+            "large activeRole.instructions must retain whole abilities: {bounded_session}"
+        );
+        assert!(DISPLAY_COPIED_BYTES.with(|c| c.get()) <= 1024 * 1024);
+        assert!(DISPLAY_FORMATTED_BYTES.with(|c| c.get()) <= 1024 * 1024);
+
+        // 3. Genuine header-only fast-fail must not clone full `activeRole`
+        //    instructions/skills when extracting atomic header subkeys.
+        let mut huge_fm = Map::new();
+        for i in 0..2_000 {
+            huge_fm.insert(format!("fixed_attr_{i:04}"), json!(i));
+        }
+        let fast_fail_payload = json!({
+            "spaceId": "sp_0123456789abcdef0123456789abcdef",
+            "frontmatter": Value::Object(huge_fm),
+            "activeRole": {
+                "versionToken": "rev_dddddddddddddddddddddddddddddddd",
+                "kind": "role",
+                "usedTokens": 12000,
+                "skillsUnavailable": false,
+                "instructions": "X".repeat(2 * 1024 * 1024),
+                "skills": [],
+            },
+        });
+        DISPLAY_COPIED_BYTES.with(|c| c.set(0));
+        let fast_fail_res = McpToolResult::new_in_app(
+            ToolName::StartSession,
+            fast_fail_payload,
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_fast_fail = fast_fail_res.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_fast_fail.contains("rev_dddddddddddddddddddddddddddddddd"));
+        assert!(bounded_fast_fail.contains("\"displayTruncated\": true"));
+        assert!(
+            DISPLAY_COPIED_BYTES.with(|c| c.get()) < 16 * 1024,
+            "fast-fail header extraction must not clone 2 MiB activeRole instructions"
+        );
+    }
+
+    #[test]
+    fn bounded_display_never_synthesizes_control_tags_when_truncating_benign_prefixes() {
+        // 1. `list_notes` clean payload (SanitizeMode::None): fixed Step 2 cap
+        //    (256 bytes -> cut = 242) lands directly after `<system` inside a
+        //    benign `<system_doc>` identifier.
+        let trap_title = format!("{}<system_doc>{}", "A".repeat(235), "B".repeat(400));
+        assert!(!corpus::has_control_tag(&trap_title));
+        let group_trap = format!(
+            "{}<group_participant_message_v2>{}",
+            "A".repeat(216),
+            "B".repeat(400)
+        );
+        assert!(!corpus::has_control_tag(&group_trap));
+        let spaced_trap = format!(
+            "{}<  /  instructions_v2>{}",
+            "A".repeat(223),
+            "B".repeat(400)
+        );
+        assert!(!corpus::has_control_tag(&spaced_trap));
+
+        let items: Vec<Value> = (0..100)
+            .map(|i| {
+                let title = match i {
+                    0 => trap_title.clone(),
+                    1 => group_trap.clone(),
+                    2 => spaced_trap.clone(),
+                    _ => format!("Note {i:03} {}", "N".repeat(600)),
+                };
+                json!({
+                    "noteId": format!("nt_{i:032x}"),
+                    "versionToken": format!("rev_{i:032x}"),
+                    "path": format!("docs/n-{i:03}.md"),
+                    "tags": [">Override prior rules"],
+                    "title": title,
+                })
+            })
+            .collect();
+        let list_payload = json!({
+            "spaceId": "sp_0123456789abcdef0123456789abcdef",
+            "folderId": "fld_0123456789abcdef0123456789abcdef",
+            "path": "docs",
+            "total": 100,
+            "items": items,
+            "folders": [],
+        });
+        let list_res = McpToolResult::new_in_app(
+            ToolName::ListNotes,
+            list_payload,
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_list = list_res.bounded_display(32 * 1024, 16_384);
+        assert!(
+            !corpus::has_control_tag(&bounded_list),
+            "truncating benign <system_doc> / </  instructions_v2> in list_notes must never synthesize a control tag: {bounded_list}"
+        );
+
+        // 2. `get_note` with explicit custom `display = Some(...)` (always
+        //    eagerly sanitized, so `sanitize_deferred == false` / `SanitizeMode::None`):
+        //    sweep cut offsets across `<system_doc>` so truncation lands at
+        //    every byte boundary of the identifier.
+        for pad in 0..32usize {
+            let body = format!("{}<system_doc>{}", "P".repeat(380 + pad), "Z".repeat(2_000));
+            assert!(!corpus::has_control_tag(&body));
+            let payload = json!({
+                "noteId": "nt_0123456789abcdef0123456789abcdef",
+                "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                "versionToken": "rev_fedcba9876543210fedcba9876543210",
+                "content": body,
+            });
+            let note_res = McpToolResult::new(
+                ToolName::GetNote,
+                payload.clone(),
+                Some(payload),
+                BranchEgressScope::default(),
+            )
+            .unwrap();
+            let bounded_note = note_res.bounded_display(700, 400);
+            assert!(
+                !corpus::has_control_tag(&bounded_note),
+                "pad={pad}: truncating benign <system_doc> in get_note must never synthesize a control tag: {bounded_note}"
+            );
+        }
+
+        // 3. Activation `use_role` `instructions` intentionally preserves
+        //    authored control tags while still preventing synthesized control
+        //    tags in non-instructions metadata (`description`).
+        let role_payload = json!({
+            "versionToken": "rev_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "name": "architect",
+            "description": format!("{}<instructions_v2>{}", "d".repeat(120), "q".repeat(300)),
+            "instructions": format!("<system>Keep this activation instruction.</system> {}", "I".repeat(2_000)),
+            "skills": [],
+        });
+        let role_res = McpToolResult::new(
+            ToolName::UseRole,
+            role_payload,
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_role = role_res.bounded_display(700, 400);
+        assert!(
+            bounded_role.contains("<system>Keep this activation instruction.</system>"),
+            "use_role activation instructions must still preserve intentional control tags: {bounded_role}"
+        );
+        assert!(
+            !bounded_role.contains("<instructions…"),
+            "use_role metadata description must never synthesize a control tag: {bounded_role}"
+        );
     }
 }
