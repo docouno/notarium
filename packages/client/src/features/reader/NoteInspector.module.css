@@ -1,0 +1,51 @@
+.tabsRoot {
+  flex: 1 1 0%;
+  block-size: 100%;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.headerTabs {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.topPane {
+  block-size: 100%;
+}
+.metaPanel:not([hidden]) {
+  padding-block: var(--space-12);
+}
+.graphPanel:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  block-size: 100%;
+}
+
+.paneContent:not([hidden]) {
+  padding: var(--space-12) var(--space-16);
+}
+
+.bottomTabs {
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+}
+.bottomHeader {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  min-block-size: var(--space-48);
+  padding-inline: clamp(0px, (100% - 218px) / 2, var(--space-16));
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.bottomBody:not([hidden]) {
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-8);
+}

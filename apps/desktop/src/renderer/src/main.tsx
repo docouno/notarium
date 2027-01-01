@@ -1,18 +1,22 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ClientApp } from '@notarium/package-client';
-import { greet } from './api.js';
+import { NotariumApp } from '@notarium/package-client';
+import { createMockDataPort } from '@notarium/package-client/mock';
 import '@notarium/package-client/style.css';
+
 const element = document.getElementById('root');
 if (!element) {
   throw new Error('Missing application root.');
 }
+
 const root = createRoot(element);
+const dataPort = createMockDataPort();
+
 window.desktop.getCapabilities().then(
-  ({ apiEnabled }) =>
+  () =>
     root.render(
       <StrictMode>
-        <ClientApp platform="desktop" {...(apiEnabled ? { api: { greet } } : {})} />
+        <NotariumApp platform="desktop" routing="hash" dataPort={dataPort} />
       </StrictMode>,
     ),
   (error: unknown) =>

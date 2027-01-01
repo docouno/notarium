@@ -1,0 +1,119 @@
+.conversation {
+  --chat-inset: var(--space-24);
+  --chat-section-gap: var(--space-8);
+  --chat-measure: 740px;
+  container: chat-viewport / inline-size;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+  block-size: 100%;
+  min-block-size: 0;
+  min-inline-size: 0;
+  color: var(--fg-primary);
+  font-size: var(--text-size-body-m);
+  line-height: var(--text-size-body-m-lh);
+}
+.conversation[data-compact] {
+  --chat-inset: var(--space-16);
+  font-size: var(--text-size-body-s);
+  line-height: var(--text-size-body-s-lh);
+}
+.history {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  min-block-size: 0;
+}
+.history > ol {
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  block-size: 100%;
+  /* Keep the native scrollbar in the outer gutter, clear of the reading column. */
+  --gutter: calc(max(0px, (100cqi - var(--chat-measure)) / 2) + var(--chat-inset));
+  grid-template-columns: minmax(0, min(100%, 100cqi - 2 * var(--gutter)));
+  padding-inline: var(--gutter) 0;
+  padding-block: var(--space-16);
+}
+.dock {
+  box-sizing: border-box;
+  inline-size: min(100%, var(--chat-measure));
+  margin-inline: auto;
+  padding: var(--space-8) var(--chat-inset) max(var(--chat-inset), env(safe-area-inset-bottom));
+  min-inline-size: 0;
+}
+.queue,
+.meta,
+.source,
+.date,
+.empty {
+  color: var(--fg-muted);
+  font-size: var(--text-size-body-xs);
+  line-height: var(--text-size-body-xs-lh);
+}
+.queue {
+  margin-block-end: var(--space-8);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.empty {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-12);
+}
+.attachment {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-8);
+}
+.response {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--chat-section-gap);
+}
+.empty {
+  justify-items: center;
+  text-align: center;
+  margin-block-start: 18dvh;
+  overflow-wrap: anywhere;
+}
+.empty strong {
+  font-size: var(--text-size-body-m);
+  line-height: var(--text-size-body-m-lh);
+  color: var(--fg-primary);
+}
+.source,
+.meta,
+.date {
+  display: flex;
+  gap: var(--space-8);
+  align-items: center;
+}
+.source {
+  min-inline-size: 0;
+  gap: var(--space-4);
+  color: var(--fg-secondary);
+}
+.source > svg,
+.meta > svg {
+  flex: none;
+}
+.date::after,
+.date::before {
+  content: '';
+  border-block-start: 1px solid var(--border-default);
+  flex: 1;
+}
+.text {
+  white-space: pre-wrap;
+}
+@container chat-viewport (width < 560px) {
+  .history,
+  .dock {
+    --chat-inset: var(--space-16);
+    font-size: var(--text-size-body-s);
+    line-height: var(--text-size-body-s-lh);
+  }
+}

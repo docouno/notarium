@@ -73,6 +73,9 @@ jobs:
         run: |
           docker load -i "$RUNNER_TEMP/docker-cache/desktop.tar"
           rm -f "$RUNNER_TEMP/docker-cache/desktop.tar"
+      # Devkit validates local workspace files before checking any component.
+      - &setup_unica
+        run: make setup-unica
       - run: sh .devkit/runtime/devkit.sh cli doctor .
       - run: make setup app=desktop
       - name: Export the desktop image
@@ -99,7 +102,7 @@ jobs:
                 .details.receipts.nodeWorkspaceReady == true and
                 .details.receipts.desktopImageReady == true)'
       - name: Check, test and build the Node workspace
-        run: make check-web check-desktop test/packages/api-contract test/packages/client test-web test-desktop build-web build-desktop
+        run: make check-web check-desktop test/packages/api-contract test/packages/editor test/packages/client test-web test-desktop build-web build-desktop
 
   api-check:
     needs: plan
@@ -131,6 +134,7 @@ jobs:
       - &validate_vendor
         name: Validate the vendored parser cache
         run: python3 scripts/ci-prune-rust-target.py --stabilize-vendor-mtime apps/api/vendor/pulldown-cmark --target-dir apps/api/target
+      - *setup_unica
       - run: sh .devkit/runtime/devkit.sh cli doctor .
       - &setup_api_without_fixtures
         run: make setup app=api
@@ -190,6 +194,7 @@ jobs:
         with: *rust_registry
       - *restore_target
       - *validate_vendor
+      - *setup_unica
       - run: sh .devkit/runtime/devkit.sh cli doctor .
       - *setup_api_without_fixtures
       - *verify_rust
@@ -237,6 +242,7 @@ jobs:
         run: |
           docker load -i "$RUNNER_TEMP/docker-cache/storage-fixtures.tar"
           rm -f "$RUNNER_TEMP/docker-cache/storage-fixtures.tar"
+      - *setup_unica
       - run: sh .devkit/runtime/devkit.sh cli doctor .
       - run: make setup app=api
       - uses: actions/cache/save@v6.1.0

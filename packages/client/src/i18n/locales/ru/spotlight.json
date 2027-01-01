@@ -1,0 +1,17 @@
+{
+  "placeholder": "Поиск по названию, пути или тексту…",
+  "defaultPlaceholder": "Поиск…",
+  "ariaLabel": "Поиск заметок",
+  "defaultAriaLabel": "Быстрый переход",
+  "clearSearch": "Очистить поиск",
+  "sectionRecent": "Недавние",
+  "sectionNotes": "Заметки",
+  "emptyNoMatchesTitle": "Ничего не найдено",
+  "emptyNoMatchesBody": "В этом пространстве нет совпадений для «{{query}}».",
+  "emptyInitialTitle": "Поиск по заметкам",
+  "emptyInitialBody": "Введите название, путь к папке, тег или фразу для быстрого перехода.",
+  "hintNavigate": "Выбор",
+  "hintOpen": "Открыть",
+  "hintNewTab": "В новой вкладке",
+  "hintClose": "Закрыть"
+}

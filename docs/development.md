@@ -18,10 +18,17 @@ automatically launches and tears down isolated Unix-domain-socket PostgreSQL 16
 and MinIO Community fixtures for `apps/api` without network access; integration
 tests fail closed if fixtures are absent (see [canonical storage](storage.md)).
 
+On #30, run `make setup-unica` before the first Devkit preflight, including
+API-only checkouts. Devkit validates local files across the whole workspace.
+Setup also runs this prerequisite and builds a pinned revision on a cache miss.
+For a local clone, set `UNICA_REPOSITORY` to its absolute path. The
+generated archive is ignored and checked by SHA-256. See the [public beta
+migration checklist](../packages/client/vendor/README.md) before merging #30.
+
 | Command | Purpose |
 | --- | --- |
 | `sh .devkit/runtime/devkit.sh cli doctor .` | Lock-free preflight of host, Docker, Compose, cgroups and checkout (before `make setup`) |
-| `make setup` | Prepare all five components, pinned `pnpm`, derived images and API fixtures |
+| `make setup` | Prepare all six components, pinned `pnpm`, derived images and API fixtures |
 | `make doctor` | Verify prepared images, locks and checkout readiness (after `make setup`) |
 | `make info` / `make info json=1` | Inspect checkout readiness, sticky port leases and observed services (`make status` is a quiet alias) |
 | `make check` | Formatting, lint and types, including all Cargo targets |
@@ -69,11 +76,11 @@ sources and ecosystem manifests are product-owned. There is no root Cargo.toml.
 Declare external Rust dependencies in `[workspace.dependencies]` and inherit
 them through `{ workspace = true }` in owning crates so setup fetches them.
 
-The four Node components share one root `pnpm` workspace (`pnpm-workspace.yaml` and
+The five Node components share one root `pnpm` workspace (`pnpm-workspace.yaml` and
 `pnpm-lock.yaml`, `nodeLinker: isolated`, `packageImportMethod: hardlink`). Internal
-`workspace:*` dependencies connect web and desktop to client and all three to
-api-contract. Every component has independent checks and builds. Unpublished
-design-system packages are not dependencies of this scaffold.
+`workspace:*` dependencies connect web and desktop to client, client to editor, and
+web, desktop and client to api-contract. Every component has independent checks and
+builds.
 
 Change dependencies through the pinned container with `make exec`, then run
 `make setup` (and `make sync` after direct edits to `package.json`, `Cargo.toml`
@@ -158,7 +165,7 @@ configuration checks first. For a verified docs-only PR, the workflow skips
 the code jobs. The allowlist covers `docs/**`, `README.md`, `AGENTS.md`, and
 `LICENSE`. Every push and every other PR runs the full workflow.
 
-- `node` checks, tests and builds the four Node components in their workspace.
+- `node` checks, tests and builds the five Node components in their workspace.
 - `api-check` checks Rust formatting, lints all targets and runs
   `make build app=api`.
 - `api-discovery` enumerates tests across the Cargo workspace and rejects
@@ -261,11 +268,15 @@ make exec app=api command='cargo build --locked --offline -p notarium-vault --ex
 )
 ```
 
-Enter `Test` and select **Ask API**. The API connection panel should show
-`Hello, Test!` from the local child. Close the window and check that the
-launcher exits successfully. Remove the printed data directory and staged
-copy after inspection. This check covers the packaged client and the fixture
-protocol.
+Confirm that the packaged workspace client loads over `app://local`, close the
+window and check that the launcher exits successfully. Remove the printed data
+directory and staged copy after inspection. On the `#30` workspace branch, the
+renderer runs against offline mock fixtures, so this manual launch covers
+packaged `sidecar_fixture` startup, the readiness handshake, `app://local`
+loading, `desktop:capabilities` IPC and clean shutdown; direct sidecar HTTP and
+WebSocket authentication remain verified by
+`apps/desktop/src/renderer/src/api.test.ts` until live API transport wiring
+lands.
 
 Native data defaults to `$XDG_DATA_HOME/notarium` (or
 `$HOME/.local/share/notarium`) on Linux, `~/Library/Application Support/ai.notarium.desktop`

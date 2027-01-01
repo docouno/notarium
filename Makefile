@@ -1,5 +1,11 @@
 include .devkit/runtime/devkit.mk
 
+# Temporary until the public Unica beta is connected in #30.
+.PHONY: setup-unica
+setup-node-workspace setup-api: setup-unica
+setup-unica:
+	@sh scripts/setup-unica.sh
+
 # Add a disposable, socket-only PostgreSQL fixture around the pinned API runner.
 devkit_loader := scripts/devkit-with-control-db.sh
 

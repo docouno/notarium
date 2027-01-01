@@ -7,6 +7,11 @@
   `make check`, `make test`, `make build`, `make info` (`make info json=1`),
   and `make update`. Setup needs networking; later gates run offline with
   read-only sources. Use `make help` for selectors and lifecycle targets.
+- On #30, build Unica locally via `make setup`. Never add, commit or push a
+  Unica archive or compiled distribution. Before merging #30 into `v1`, switch
+  both the client and editor to the public npm beta, update the editor peer
+  range, remove the temporary setup step and verify a clean install. See
+  [the migration checklist](packages/client/vendor/README.md).
 - Keep the Cargo workspace in `apps/api`, with 14 explicit members. Inherit
   workspace dependencies and lints. Preserve `unsafe_code = "deny"`, the DAG
   allowlist, banned-dependency gates, Rust TLS and the Rust-only server image.

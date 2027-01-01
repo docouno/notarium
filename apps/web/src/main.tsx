@@ -1,15 +1,18 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ClientApp } from '@notarium/package-client';
-import { greet } from './api.js';
+import { NotariumApp } from '@notarium/package-client';
+import { createMockDataPort } from '@notarium/package-client/mock';
 import '@notarium/package-client/style.css';
+
 const element = document.getElementById('root');
 if (!element) {
   throw new Error('Missing application root.');
 }
-const api = import.meta.env.VITE_API_ENABLED === 'true' ? { greet } : undefined;
+
+const dataPort = createMockDataPort();
+
 createRoot(element).render(
   <StrictMode>
-    <ClientApp platform="web" {...(api ? { api } : {})} />
+    <NotariumApp platform="web" routing="browser" dataPort={dataPort} />
   </StrictMode>,
 );
