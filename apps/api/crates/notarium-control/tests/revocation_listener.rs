@@ -59,6 +59,33 @@ where
     }
 }
 
+async fn close_after_listener_drain(mut fixture: Fixture) {
+    // `spawn_pg_revocation_listener_with_fallback` spawns detached `UNLISTEN *`
+    // cleanup on `PgListener::drop` when `shutdown` is already cancelled; wait
+    // for those backends to exit this database before `DROP DATABASE`.
+    fixture.store.clone().close().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let others = fixture
+            .observer
+            .count(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid()",
+            )
+            .await;
+        if others == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {others} lingering PG backend(s) before DROP DATABASE"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    fixture.close().await;
+}
+
 #[tokio::test]
 async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
@@ -89,7 +116,8 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     };
 
     let socket = fixture.socket().expect("postgres fixture socket");
-    let listener_pool = connect_listener_pool(socket, fixture.database()).await;
+    let database = fixture.database().expect("postgres fixture database");
+    let listener_pool = connect_listener_pool(socket, database).await;
     let secondary = CancellationRegistry::new();
     let shutdown = Cancellation::default();
     // Use a 1-hour fallback interval so step 2 proves live PostgreSQL `LISTEN/NOTIFY`
@@ -171,7 +199,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         &sqlx::postgres::PgConnectOptions::new()
             .socket(socket)
             .username("postgres")
-            .database(fixture.database()),
+            .database(database),
     )
     .await
     .unwrap();
@@ -269,7 +297,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         &sqlx::postgres::PgConnectOptions::new()
             .socket(socket)
             .username("postgres")
-            .database(fixture.database()),
+            .database(database),
     )
     .await
     .unwrap();
@@ -350,7 +378,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     .await
     .unwrap();
     sqlx::query("COMMIT").execute(&mut locker).await.unwrap();
-    drop(locker);
+    locker.close().await.unwrap();
 
     // 4. After reconnect + catch-up restores health, registering with an older
     //    authority version (< 5) must be cancelled immediately because catch-up
@@ -402,7 +430,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     killer.close().await.unwrap();
     listener_pool.close().await;
     drop(control);
-    fixture.close().await;
+    close_after_listener_drain(fixture).await;
 }
 
 #[tokio::test]
@@ -437,7 +465,7 @@ async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_
     let options = sqlx::postgres::PgConnectOptions::new()
         .socket(socket)
         .username("postgres")
-        .database(fixture.database());
+        .database(fixture.database().expect("postgres fixture database"));
     let single_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -507,7 +535,7 @@ async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_
     );
 
     drop(control);
-    fixture.close().await;
+    close_after_listener_drain(fixture).await;
 }
 
 #[tokio::test]
@@ -533,7 +561,7 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
     let principal_selector = RevocationSelector::Principal(boot.account.id.clone());
     let pool = connect_listener_pool(
         fixture.socket().expect("postgres fixture socket"),
-        fixture.database(),
+        fixture.database().expect("postgres fixture database"),
     )
     .await;
 
@@ -810,5 +838,5 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
 
     pool.close().await;
     drop(control);
-    fixture.close().await;
+    close_after_listener_drain(fixture).await;
 }

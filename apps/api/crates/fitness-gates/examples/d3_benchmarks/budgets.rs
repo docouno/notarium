@@ -6,10 +6,6 @@ use notarium_core::{error::PortError, ids::SpaceSeq};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
-#[allow(
-    dead_code,
-    reason = "constructed by d3_benchmarks and referenced by WriterRunMetrics in tests"
-)]
 pub(crate) struct PercentilesUs {
     pub(crate) samples: usize,
     pub(crate) min_us: f64,
@@ -30,10 +26,6 @@ pub(crate) struct WriterErrors {
 }
 
 #[derive(Clone, Debug, Serialize)]
-#[allow(
-    dead_code,
-    reason = "populated by d3_benchmarks and serialized in WriterErrors"
-)]
 pub(crate) struct WriterErrorExample {
     pub(crate) worker: usize,
     pub(crate) start_phase: usize,
@@ -44,10 +36,8 @@ pub(crate) struct WriterErrorExample {
 }
 
 impl WriterErrors {
-    #[allow(dead_code, reason = "used by d3_benchmarks example")]
     const EXAMPLE_LIMIT: usize = 8;
 
-    #[allow(dead_code, reason = "used by d3_benchmarks example")]
     pub(crate) fn record(
         &mut self,
         worker: usize,
@@ -193,7 +183,6 @@ pub(crate) fn within_rollback_limit(p95_us: f64, limit_us: Option<u32>) -> bool 
 }
 
 #[derive(Clone, Debug, Serialize)]
-#[allow(dead_code, reason = "used by d3_benchmarks example")]
 pub(crate) struct MoveFailure {
     pub(crate) stage: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,7 +193,6 @@ pub(crate) struct MoveFailure {
 }
 
 impl MoveFailure {
-    #[allow(dead_code, reason = "used by d3_benchmarks example")]
     pub(crate) fn new(
         stage: &'static str,
         move_number: Option<usize>,
@@ -219,7 +207,6 @@ impl MoveFailure {
         }
     }
 
-    #[allow(dead_code, reason = "used by d3_benchmarks example")]
     pub(crate) fn port(
         stage: &'static str,
         move_number: Option<usize>,

@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[allow(
+    dead_code,
+    reason = "only budget and writer metrics helpers are exercised in this unit test target"
+)]
 #[path = "../examples/d3_benchmarks/budgets.rs"]
 mod budgets;
 #[path = "../examples/d3_benchmarks/chat_seed.rs"]

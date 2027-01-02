@@ -2041,7 +2041,6 @@ async fn reject_creation_payloads(fixture: &Fixture, operation: &TargetRecord) {
 }
 
 async fn recover_pending_operations(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "recover_pending_operations").await;
     let owner = PrincipalId::from_bytes([1; 16]);
     let perimeter = || PerimeterAttestation::attest_checked().with_human_management();
@@ -2463,7 +2462,6 @@ async fn postgres_recover_pending_operations() {
 }
 
 async fn restore_instance_space(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "restore_instance_space").await;
     let owner = PrincipalId::from_bytes([1; 16]);
     let mode = AuthenticationMode::TrustedNone {

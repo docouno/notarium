@@ -62,10 +62,6 @@ fn validate_fixture_label(label: &str) {
     );
 }
 
-#[allow(
-    dead_code,
-    reason = "called by Fixture::new and unit-tested directly in auth_service"
-)]
 pub fn format_postgres_database_name(label: &str, nonce: u64, seq: u64) -> String {
     const PREFIX: &str = "auth_";
     const PG_MAX_IDENT_BYTES: usize = 63;
@@ -90,10 +86,6 @@ pub fn format_postgres_database_name(label: &str, nonce: u64, seq: u64) -> Strin
     database
 }
 
-#[allow(
-    dead_code,
-    reason = "called by Fixture::new and unit-tested directly in auth_service"
-)]
 pub fn next_postgres_database_name(label: &str) -> String {
     format_postgres_database_name(
         label,
@@ -1025,7 +1017,7 @@ pub struct Fixture {
     pub root: Option<PathBuf>,
     socket: Option<PathBuf>,
     admin: Option<sqlx::PgConnection>,
-    database: String,
+    database: Option<String>,
     // Keep the semaphore permit last: Rust drops struct fields in declaration
     // order, so `store`, `observer`, and `admin` close before releasing the
     // PostgreSQL concurrency slot even when unwinding on panic.
@@ -1074,7 +1066,7 @@ impl Fixture {
                 None,
                 Some(socket),
                 Some(admin),
-                database,
+                Some(database),
                 Some(pg_permit),
             )
         } else {
@@ -1103,7 +1095,7 @@ impl Fixture {
                 Some(root),
                 None,
                 None,
-                String::new(),
+                None,
                 None,
             )
         };
@@ -1129,8 +1121,8 @@ impl Fixture {
         dead_code,
         reason = "only tests opening extra connections to the fixture database call this"
     )]
-    pub fn database(&self) -> &str {
-        &self.database
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
     }
 
     #[allow(
@@ -1217,20 +1209,18 @@ impl Fixture {
     pub async fn set_postgres_default_repeatable_read(&mut self) {
         let admin = self.admin.as_mut().expect("postgres fixture");
         let socket = self.socket.clone().expect("postgres socket");
+        let database = self.database.as_deref().expect("postgres database");
         sqlx::QueryBuilder::<sqlx::Postgres>::new("ALTER DATABASE ")
-            .push(&self.database)
+            .push(database)
             .push(" SET default_transaction_isolation = 'repeatable read'")
             .build()
             .execute(admin)
             .await
             .unwrap();
-        let next = ControlStore::postgres(PostgresConfig::unix_socket(
-            socket,
-            &self.database,
-            "postgres",
-        ))
-        .await
-        .unwrap();
+        let next =
+            ControlStore::postgres(PostgresConfig::unix_socket(socket, database, "postgres"))
+                .await
+                .unwrap();
         let old = std::mem::replace(&mut self.store, next);
         old.close().await;
     }
@@ -1241,9 +1231,9 @@ impl Fixture {
         if let Some(root) = self.root {
             std::fs::remove_dir_all(root).unwrap();
         }
-        if let Some(mut admin) = self.admin.take() {
+        if let (Some(mut admin), Some(database)) = (self.admin.take(), self.database.as_deref()) {
             sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP DATABASE ")
-                .push(&self.database)
+                .push(database)
                 .build()
                 .execute(&mut admin)
                 .await

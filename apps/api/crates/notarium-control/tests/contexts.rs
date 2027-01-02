@@ -1453,7 +1453,6 @@ async fn postgres_context_references_and_pagination() {
 }
 
 async fn context_set_visibility_batches(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let fixture = Fixture::new(pg, "context_visibility").await;
     let service = fixture
         .service(AuthenticationMode::TrustedNone {

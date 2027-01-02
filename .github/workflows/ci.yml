@@ -132,8 +132,7 @@ jobs:
         name: Validate the vendored parser cache
         run: python3 scripts/ci-prune-rust-target.py --stabilize-vendor-mtime apps/api/vendor/pulldown-cmark --target-dir apps/api/target
       - run: sh .devkit/runtime/devkit.sh cli doctor .
-      - &setup_api_without_fixtures
-        run: make setup app=api
+      - run: make setup app=api
         env:
           NOTARIUM_SKIP_API_FIXTURES: '1'
       - &verify_rust

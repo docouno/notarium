@@ -2113,7 +2113,6 @@ async fn postgres_role_placement_scope_and_run_inspection_access() {
 }
 
 async fn terminal_slots_and_migrated_folds(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "schedule_civil_windows").await;
     let mode = AuthenticationMode::TrustedNone {
         owner: PrincipalId::from_bytes([177; 16]),

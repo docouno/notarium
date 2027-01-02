@@ -129,7 +129,6 @@ impl ProviderEgressCatalogPort for Egress {
     }
 }
 struct Setup {
-    fixture: Fixture,
     provider: ProviderService,
     other: ProviderService,
     other_store: ControlStore,
@@ -142,6 +141,9 @@ struct Setup {
     credential: ProviderCredentialInfo,
     session: SecretString,
     revoker: Arc<TaintOnRegistration>,
+    // Keep last so dependent services and secondary stores drop before releasing
+    // the fixture's PostgreSQL semaphore permit on unwind.
+    fixture: Fixture,
 }
 
 struct TaintOnRegistration {
@@ -434,7 +436,7 @@ impl Setup {
                     .socket()
                     .expect("postgres fixture socket")
                     .to_path_buf(),
-                fixture.database(),
+                fixture.database().expect("postgres fixture database"),
                 "postgres",
             ))
             .await

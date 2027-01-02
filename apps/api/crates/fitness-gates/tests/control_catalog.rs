@@ -149,7 +149,10 @@ async fn exercise(pg: bool) {
                 },
                 username: "postgres".into(),
                 password: String::new(),
-                database: fixture.database().to_owned(),
+                database: fixture
+                    .database()
+                    .expect("postgres fixture database")
+                    .to_owned(),
             },
             "v1_canonical",
         );

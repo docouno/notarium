@@ -159,22 +159,22 @@ async fn shared_test_s3_config(prefix: &str) -> S3Config {
 }
 
 /// Bounds concurrent `RuntimeFixture` instances inside this binary by their
-/// file-descriptor footprint so parallel SQLite fixtures (`CanonicalRuntime`
-/// pools + `LocalBlobStore` shard dirfd cache + `ControlStore` + optional
-/// `ProjectorRuntime`/`SearchEngine`, ~80-270 FDs each) never exhaust the
+/// file-descriptor footprint so heavy SQLite tests (`CanonicalRuntime` pools +
+/// `LocalBlobStore` shard dirfd cache up to 264 dirs + `ControlStore` + optional
+/// `ProjectorRuntime`/`SearchEngine`, up to ~360 FDs each) never exhaust the
 /// default Linux container soft limit (`RLIMIT_NOFILE = 1024`), while PG
-/// fixtures (~30 FDs each) retain up to 6-way parallelism (`PG_TEST_SEMAPHORE`).
+/// fixtures (~30-50 FDs each) retain up to 6-way parallelism (`PG_TEST_SEMAPHORE`).
 ///
-/// Budget 10 (`PG = 1`, `SQLite = 3`) caps every concurrent mix (`6 PG + 1 SQLite`,
-/// `4 PG + 2 SQLite`, `1 PG + 3 SQLite`) well below 1024 FDs without throttling
-/// PG and SQLite into mutual starvation.
+/// Budget 10 (`PG = 1`, `SQLite = 4`; dual-stack restore test `PG = 2`,
+/// `SQLite = 8`) caps every concurrent mix (`2 SQLite + 2 PG`, `1 SQLite + 6 PG`,
+/// `1 dual-stack SQLite + 2 PG`) safely below 1024 FDs without throttling PG
+/// and SQLite into mutual starvation.
 ///
 /// Lock ordering: always acquire `RUNTIME_FD_SEMAPHORE` before `Fixture::new`
 /// (`PG_TEST_SEMAPHORE`); no test holds more than one `RuntimeFixture`.
 static RUNTIME_FD_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(10);
 
 struct RuntimeFixture {
-    storage: Fixture,
     canonical: CanonicalStore,
     canonical_config: CanonicalConfig,
     keyring: Arc<Keyring>,
@@ -187,8 +187,9 @@ struct RuntimeFixture {
     projections: Arc<ProjectionFixtures>,
     human: AccountContext,
     temporary_blob_root: Option<PathBuf>,
-    // Keep last so all runtimes, pools, and temp roots close before releasing
-    // the file-descriptor budget even on panic unwind.
+    // Keep `storage` (owns `_pg_permit`) immediately before `_fd_permit` so all
+    // dependent runtimes and pools drop before releasing PG and FD permits on unwind.
+    storage: Fixture,
     _fd_permit: tokio::sync::SemaphorePermit<'static>,
 }
 
@@ -198,7 +199,11 @@ impl RuntimeFixture {
     }
 
     async fn open_named(pg: bool, fixture_name: &str) -> Self {
-        Self::open_named_with_pg_pool(pg, fixture_name, None).await
+        Self::open_named_with_options(pg, fixture_name, None, if pg { 1 } else { 4 }).await
+    }
+
+    async fn open_named_dual_stack(pg: bool, fixture_name: &str) -> Self {
+        Self::open_named_with_options(pg, fixture_name, None, if pg { 2 } else { 8 }).await
     }
 
     async fn open_named_with_pg_pool(
@@ -206,10 +211,16 @@ impl RuntimeFixture {
         fixture_name: &str,
         pg_pool_size: Option<u32>,
     ) -> Self {
-        let _fd_permit = RUNTIME_FD_SEMAPHORE
-            .acquire_many(if pg { 1 } else { 3 })
-            .await
-            .unwrap();
+        Self::open_named_with_options(pg, fixture_name, pg_pool_size, if pg { 1 } else { 4 }).await
+    }
+
+    async fn open_named_with_options(
+        pg: bool,
+        fixture_name: &str,
+        pg_pool_size: Option<u32>,
+        fd_weight: u32,
+    ) -> Self {
+        let _fd_permit = RUNTIME_FD_SEMAPHORE.acquire_many(fd_weight).await.unwrap();
         let mut storage = Fixture::new(pg, fixture_name).await;
         let keyring = fixture_keyring(&mut storage).await;
         let root = storage.root.clone().unwrap_or_else(|| {
@@ -235,7 +246,10 @@ impl RuntimeFixture {
                     },
                     username: "postgres".into(),
                     password: String::new(),
-                    database: storage.database().to_owned(),
+                    database: storage
+                        .database()
+                        .expect("postgres fixture database")
+                        .to_owned(),
                 },
                 "v1_canonical",
             );
@@ -370,7 +384,10 @@ impl RuntimeFixture {
     }
 
     async fn reopen_fenced(self, scope: &notarium_core::model::HistoryScope) -> Self {
+        // Bind `_fd_permit` and `storage` first so LIFO unwinding drops all
+        // dependent runtimes and pools before releasing permits.
         let Self {
+            _fd_permit,
             storage,
             canonical,
             canonical_config,
@@ -383,7 +400,6 @@ impl RuntimeFixture {
             registry,
             projections,
             temporary_blob_root,
-            _fd_permit,
             ..
         } = self;
         let epoch = canonical
@@ -505,7 +521,10 @@ impl RuntimeFixture {
     }
 
     async fn close(self) {
+        // Bind `_fd_permit` and `storage` first so LIFO unwinding drops all
+        // dependent runtimes and pools before releasing permits.
         let Self {
+            _fd_permit,
             storage,
             canonical,
             runtime,
@@ -514,7 +533,6 @@ impl RuntimeFixture {
             control_plane,
             registry,
             temporary_blob_root,
-            _fd_permit,
             ..
         } = self;
         collab.shutdown(&budget()).await.unwrap();

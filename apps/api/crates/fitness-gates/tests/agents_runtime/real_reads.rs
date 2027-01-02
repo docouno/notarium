@@ -991,7 +991,12 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
             .socket(socket)
             .port(5432)
             .username("postgres")
-            .database(fixture.storage.database());
+            .database(
+                fixture
+                    .storage
+                    .database()
+                    .expect("postgres fixture database"),
+            );
         let pool = sqlx::PgPool::connect_with(options).await.unwrap();
         let proj = ProjectorRuntime::start_postgres_ephemeral(
             fixture.canonical.clone(),

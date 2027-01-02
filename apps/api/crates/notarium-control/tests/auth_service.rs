@@ -2503,13 +2503,20 @@ fn postgres_database_name_is_unique_bounded_and_ascii_safe() {
     assert!(long_label.len() >= 50);
 
     let formatted = format_postgres_database_name(long_label, u64::MAX, u64::MAX);
-    assert!(formatted.starts_with("auth_"));
-    assert!(formatted.ends_with(&format!("_{:016x}_{}", u64::MAX, u64::MAX)));
-    assert!(formatted.len() <= 63);
+    assert_eq!(formatted.len(), 63);
+    assert_eq!(
+        formatted,
+        format!("auth_{}_{:016x}_{}", &long_label[..20], u64::MAX, u64::MAX)
+    );
     assert!(
         formatted
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+
+    assert_eq!(
+        format_postgres_database_name("oauth_v2_1", 0, 0),
+        "auth_oauth_v2_1_0000000000000000_0"
     );
 
     let first = next_postgres_database_name(long_label);
