@@ -289,12 +289,14 @@ fn copy_callback(request: &FinishOidcCallback) -> FinishOidcCallback {
     }
 }
 struct Setup {
-    f: Fixture,
     control: Arc<ControlService>,
     oidc: Arc<OidcService>,
     session: IssuedSession,
     idp: Arc<Idp>,
     server: HttpsFixture,
+    // Keep `f` last so services holding cloned `ControlStore` pools drop
+    // before releasing the PostgreSQL semaphore permit on panic unwind.
+    f: Fixture,
 }
 impl Setup {
     async fn new(pg: bool, label: &str) -> Self {

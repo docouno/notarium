@@ -195,8 +195,7 @@ async fn collect(
     panic!("continuation made no bounded progress")
 }
 async fn exercise(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "contexts").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "contexts").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(

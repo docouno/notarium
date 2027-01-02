@@ -158,6 +158,10 @@ async fn shared_test_s3_config(prefix: &str) -> S3Config {
     cfg
 }
 
+const RUNTIME_FD_BUDGET: usize = 10;
+const RUNTIME_FD_WEIGHT_PG: u32 = 1;
+const RUNTIME_FD_WEIGHT_SQLITE: u32 = 4;
+
 /// Bounds concurrent `RuntimeFixture` instances inside this binary by their
 /// file-descriptor footprint so heavy SQLite tests (`CanonicalRuntime` pools +
 /// `LocalBlobStore` shard dirfd cache up to 264 dirs + `ControlStore` + optional
@@ -165,14 +169,47 @@ async fn shared_test_s3_config(prefix: &str) -> S3Config {
 /// default Linux container soft limit (`RLIMIT_NOFILE = 1024`), while PG
 /// fixtures (~30-50 FDs each) retain up to 6-way parallelism (`PG_TEST_SEMAPHORE`).
 ///
-/// Budget 10 (`PG = 1`, `SQLite = 4`; dual-stack restore test `PG = 2`,
-/// `SQLite = 8`) caps every concurrent mix (`2 SQLite + 2 PG`, `1 SQLite + 6 PG`,
+/// Budget 10 (`PG = 1`, `SQLite = 4`; dual-stack restore test `stacks = 2` ->
+/// `PG = 2`, `SQLite = 8`, plus symmetric `pg_slots = 2` in `PG_TEST_SEMAPHORE`)
+/// caps every concurrent mix (`2 SQLite + 2 PG`, `1 SQLite + 6 PG`,
 /// `1 dual-stack SQLite + 2 PG`) safely below 1024 FDs without throttling PG
 /// and SQLite into mutual starvation.
 ///
-/// Lock ordering: always acquire `RUNTIME_FD_SEMAPHORE` before `Fixture::new`
+/// Lock ordering: always acquire `RUNTIME_FD_SEMAPHORE` before `Fixture`
 /// (`PG_TEST_SEMAPHORE`); no test holds more than one `RuntimeFixture`.
-static RUNTIME_FD_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(10);
+static RUNTIME_FD_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(RUNTIME_FD_BUDGET);
+
+fn runtime_fd_weight(pg: bool, stacks: u32) -> u32 {
+    assert!(stacks >= 1, "RuntimeFixture requires at least 1 stack");
+    let per_stack = if pg {
+        RUNTIME_FD_WEIGHT_PG
+    } else {
+        RUNTIME_FD_WEIGHT_SQLITE
+    };
+    let weight = per_stack
+        .checked_mul(stacks)
+        .expect("RuntimeFixture FD weight overflow");
+    assert!(
+        usize::try_from(weight).is_ok_and(|w| w <= RUNTIME_FD_BUDGET),
+        "RuntimeFixture FD weight {weight} (pg={pg}, stacks={stacks}) exceeds budget {RUNTIME_FD_BUDGET}"
+    );
+    weight
+}
+
+struct RuntimeOptions {
+    pg_pool_size: Option<u32>,
+    stacks: u32,
+}
+
+impl Default for RuntimeOptions {
+    fn default() -> Self {
+        Self {
+            pg_pool_size: None,
+            stacks: 1,
+        }
+    }
+}
 
 struct RuntimeFixture {
     canonical: CanonicalStore,
@@ -199,29 +236,13 @@ impl RuntimeFixture {
     }
 
     async fn open_named(pg: bool, fixture_name: &str) -> Self {
-        Self::open_named_with_options(pg, fixture_name, None, if pg { 1 } else { 4 }).await
+        Self::open_named_with(pg, fixture_name, RuntimeOptions::default()).await
     }
 
-    async fn open_named_dual_stack(pg: bool, fixture_name: &str) -> Self {
-        Self::open_named_with_options(pg, fixture_name, None, if pg { 2 } else { 8 }).await
-    }
-
-    async fn open_named_with_pg_pool(
-        pg: bool,
-        fixture_name: &str,
-        pg_pool_size: Option<u32>,
-    ) -> Self {
-        Self::open_named_with_options(pg, fixture_name, pg_pool_size, if pg { 1 } else { 4 }).await
-    }
-
-    async fn open_named_with_options(
-        pg: bool,
-        fixture_name: &str,
-        pg_pool_size: Option<u32>,
-        fd_weight: u32,
-    ) -> Self {
+    async fn open_named_with(pg: bool, fixture_name: &str, options: RuntimeOptions) -> Self {
+        let fd_weight = runtime_fd_weight(pg, options.stacks);
         let _fd_permit = RUNTIME_FD_SEMAPHORE.acquire_many(fd_weight).await.unwrap();
-        let mut storage = Fixture::new(pg, fixture_name).await;
+        let mut storage = Fixture::new_with_pg_slots(pg, fixture_name, options.stacks).await;
         let keyring = fixture_keyring(&mut storage).await;
         let root = storage.root.clone().unwrap_or_else(|| {
             let mut nonce = [0_u8; 16];
@@ -253,7 +274,7 @@ impl RuntimeFixture {
                 },
                 "v1_canonical",
             );
-            if let Some(size) = pg_pool_size
+            if let Some(size) = options.pg_pool_size
                 && let SqlBackendConfig::Postgres { pool_size, .. } = &mut sql
             {
                 *pool_size = size;

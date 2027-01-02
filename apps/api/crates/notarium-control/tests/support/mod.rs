@@ -23,23 +23,21 @@ use std::{
     time::Duration,
 };
 
+const PG_TEST_MAX_CONCURRENT: usize = 6;
+
 /// Bounds concurrent PostgreSQL fixture databases inside one test binary so
 /// parallel connection pools stay well below `max_connections` in
 /// `scripts/control-db-fixture.sh`.
-static PG_TEST_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+static PG_TEST_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PG_TEST_MAX_CONCURRENT);
 
 /// Bounds concurrent password-KDF tests inside one test binary so parallel
 /// Argon2id (1 credit) and scrypt (2 credits) calls never exceed production
 /// `password::ADMISSION = 4` (`2 * 2 = 4`).
 ///
-/// Lock ordering: always acquire `KDF_TEST_SEMAPHORE` before `Fixture::new`
-/// (`PG_TEST_SEMAPHORE`) so deadlocks between KDF and PostgreSQL slots cannot
-/// occur.
-#[allow(
-    dead_code,
-    reason = "shared test support; only password-KDF binaries acquire it"
-)]
-pub static KDF_TEST_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Encapsulated inside `Fixture::open` so lock ordering is always strictly
+/// `KDF_TEST_SEMAPHORE -> PG_TEST_SEMAPHORE` (and inverse drop order on unwind).
+static KDF_TEST_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1018,16 +1016,52 @@ pub struct Fixture {
     socket: Option<PathBuf>,
     admin: Option<sqlx::PgConnection>,
     database: Option<String>,
-    // Keep the semaphore permit last: Rust drops struct fields in declaration
+    // Keep semaphore permits last: Rust drops struct fields in declaration
     // order, so `store`, `observer`, and `admin` close before releasing the
-    // PostgreSQL concurrency slot even when unwinding on panic.
+    // PostgreSQL slot, and `_pg_permit` releases before `_kdf_permit` (exact
+    // inverse of `KDF -> PG` acquisition order) even when unwinding on panic.
     _pg_permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    _kdf_permit: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 impl Fixture {
+    #[allow(
+        dead_code,
+        reason = "only non-KDF integration suites open a fixture without KDF admission"
+    )]
     pub async fn new(pg: bool, label: &str) -> Self {
+        Self::open(pg, label, false, 1).await
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only password-KDF integration suites acquire KDF admission"
+    )]
+    pub async fn new_with_kdf(pg: bool, label: &str) -> Self {
+        Self::open(pg, label, true, 1).await
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only multi-stack PostgreSQL suites reserve extra PG slots"
+    )]
+    pub async fn new_with_pg_slots(pg: bool, label: &str, pg_slots: u32) -> Self {
+        Self::open(pg, label, false, pg_slots).await
+    }
+
+    async fn open(pg: bool, label: &str, kdf: bool, pg_slots: u32) -> Self {
         validate_fixture_label(label);
+        assert!(
+            pg_slots >= 1
+                && usize::try_from(pg_slots).is_ok_and(|slots| slots <= PG_TEST_MAX_CONCURRENT),
+            "postgres fixture pg_slots {pg_slots} must be within 1..={PG_TEST_MAX_CONCURRENT}"
+        );
+        let kdf_permit = if kdf {
+            Some(KDF_TEST_SEMAPHORE.acquire().await.unwrap())
+        } else {
+            None
+        };
         let (store, observer, root, socket, admin, database, pg_permit) = if pg {
-            let pg_permit = PG_TEST_SEMAPHORE.acquire().await.unwrap();
+            let pg_permit = PG_TEST_SEMAPHORE.acquire_many(pg_slots).await.unwrap();
             let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../../.artifacts/control-db-fixture/active.json");
             let descriptor: serde_json::Value =
@@ -1110,6 +1144,7 @@ impl Fixture {
             revoker: Arc::default(),
             clock: Arc::default(),
             _pg_permit: pg_permit,
+            _kdf_permit: kdf_permit,
         };
         // The composition fixture owns paired-root publication. Auth never
         // infers readiness from an empty control schema.

@@ -164,8 +164,15 @@ async fn postgres_seam_hardening() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_keeper_single_connection_pool_no_deadlock() {
-    let fixture =
-        RuntimeFixture::open_named_with_pg_pool(true, "keeper_pg_pool_one", Some(1)).await;
+    let fixture = RuntimeFixture::open_named_with(
+        true,
+        "keeper_pg_pool_one",
+        super::RuntimeOptions {
+            pg_pool_size: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
     assert!(matches!(
         fixture.canonical_config.sql,
         SqlBackendConfig::Postgres { pool_size: 1, .. }

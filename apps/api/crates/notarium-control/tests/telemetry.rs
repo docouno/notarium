@@ -63,8 +63,7 @@ fn finish(id: u8, detail: AgentCallDetail) -> FinishAgentCall {
     }
 }
 async fn exercise(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "telemetry").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "telemetry").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = service
         .bootstrap(
@@ -712,8 +711,7 @@ async fn postgres_only_schedule_receipts_hold_schedule_tombstones() {
 }
 
 async fn cleanup_operational_tables(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "telemetry_retention").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "telemetry_retention").await;
     let _keys = keyring(&mut fixture).await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control

@@ -142,8 +142,7 @@ async fn project_pages_and_memory(
 }
 
 async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "control_plane_concurrency").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "control_plane_concurrency").await;
     let keys = keyring(&mut fixture).await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control

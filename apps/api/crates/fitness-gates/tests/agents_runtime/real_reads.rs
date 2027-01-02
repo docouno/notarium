@@ -89,7 +89,11 @@ impl ProjectorHarness {
         match &config.sql {
             SqlBackendConfig::Postgres { connect, .. } => {
                 let options = notarium_canonical::build_pg_connect_options(connect);
-                let pool = sqlx::PgPool::connect_with(options).await.unwrap();
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect_with(options)
+                    .await
+                    .unwrap();
                 let projector = ProjectorRuntime::start_postgres_ephemeral(
                     canonical.clone(),
                     MaintenanceContext {
@@ -985,49 +989,44 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
             .unwrap(),
     );
     let mut pg_pool = None;
-    let projector = if pg {
-        let socket = fixture.storage.socket().expect("postgres fixture socket");
-        let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
-            .socket(socket)
-            .port(5432)
-            .username("postgres")
-            .database(
-                fixture
-                    .storage
-                    .database()
-                    .expect("postgres fixture database"),
-            );
-        let pool = sqlx::PgPool::connect_with(options).await.unwrap();
-        let proj = ProjectorRuntime::start_postgres_ephemeral(
-            fixture.canonical.clone(),
-            MaintenanceContext {
-                authority: ServiceAuthority::admit(ServicePurpose::Projection),
-                budget: budget(),
-            },
-            pool.clone(),
-            "proj_inc_cover",
-            root.clone(),
-            ProjectionGeneration::new(1).unwrap(),
-            ProjectionConfig::default(),
-        )
-        .await
-        .unwrap();
-        pg_pool = Some(pool);
-        proj
-    } else {
-        ProjectorRuntime::start_sqlite(
-            fixture.canonical.clone(),
-            MaintenanceContext {
-                authority: ServiceAuthority::admit(ServicePurpose::Projection),
-                budget: budget(),
-            },
-            root.clone(),
-            ProjectionGeneration::new(1).unwrap(),
-            ProjectionConfig::default(),
-        )
-        .await
-        .unwrap()
-    };
+    let projector =
+        if let SqlBackendConfig::Postgres { connect, .. } = &fixture.canonical_config.sql {
+            let options = notarium_canonical::build_pg_connect_options(connect);
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let proj = ProjectorRuntime::start_postgres_ephemeral(
+                fixture.canonical.clone(),
+                MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                    budget: budget(),
+                },
+                pool.clone(),
+                "proj_inc_cover",
+                root.clone(),
+                ProjectionGeneration::new(1).unwrap(),
+                ProjectionConfig::default(),
+            )
+            .await
+            .unwrap();
+            pg_pool = Some(pool);
+            proj
+        } else {
+            ProjectorRuntime::start_sqlite(
+                fixture.canonical.clone(),
+                MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                    budget: budget(),
+                },
+                root.clone(),
+                ProjectionGeneration::new(1).unwrap(),
+                ProjectionConfig::default(),
+            )
+            .await
+            .unwrap()
+        };
     let projection = projector.engine();
     let search = Arc::new(SearchEngine::start(
         SearchConfig::new(root, VectorMode::Disabled),

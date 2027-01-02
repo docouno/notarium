@@ -41,7 +41,15 @@ async fn postgres_rebuilds_root_and_nested_projects_after_paired_restore() {
 }
 
 async fn exercise(pg: bool) {
-    let fixture = Box::pin(RuntimeFixture::open_named_dual_stack(pg, "project_restore")).await;
+    let fixture = Box::pin(RuntimeFixture::open_named_with(
+        pg,
+        "project_restore",
+        RuntimeOptions {
+            stacks: 2,
+            ..Default::default()
+        },
+    ))
+    .await;
     let personal = fixture.personal_scope().await;
     let shared = shared_history(&fixture).await;
     let ctx = owner(&fixture.control, personal.scope().clone()).await;

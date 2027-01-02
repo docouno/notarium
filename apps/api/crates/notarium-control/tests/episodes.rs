@@ -82,8 +82,7 @@ async fn update(
         .value
 }
 async fn exercise(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "episodes").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "episodes").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(

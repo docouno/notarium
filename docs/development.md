@@ -168,8 +168,9 @@ the code jobs. The allowlist covers `docs/**`, `README.md`, `AGENTS.md`, and
   stacks. Each workspace crate belongs to exactly one shard. Before executing
   its compiled test binaries, each shard enumerates them with `--list` and
   `--list --ignored` and fails closed if any test is ignored or zero tests are
-  found. The `fitness` shard also builds the workspace binaries and performs
-  the same zero-ignored discovery and execution for `--workspace --doc`.
+  found. The `fitness` shard also builds the workspace binaries and executes
+  `--workspace --doc` in a single pass, failing closed if any doc-test fails,
+  is ignored, or if zero doc-tests run.
   [Shard manifest](../scripts/ci-api-shards.json)
 - The required `verify` job passes only when the planning job and all required
   jobs (`node`, `api-check`, `api-test`) succeed, or when planning confirms a
@@ -183,8 +184,8 @@ caches. The `api-check` job sets `NOTARIUM_SKIP_API_FIXTURES=1` on
 `make setup app=api` to omit fixture images and the ONNX Runtime test library.
 Test runs require the regular setup.
 
-Shard builds enable all workspace crate `test-support` features uniformly so
-feature unification matches `cargo test --workspace --no-run`. When changing
+Shard builds derive and enable all workspace dev-dependency `test-support`
+features uniformly so feature unification matches `cargo test --workspace --no-run`. When changing
 Cargo features or shard membership, compare the test executables with those
 selected by `cargo test --workspace --no-run`.
 

@@ -25,8 +25,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use support::*;
 
 async fn instance_space_and_ability_mutes(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "abilities_mutes_instance").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "abilities_mutes_instance").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
 
     let boot = service
@@ -827,8 +826,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
 }
 
 async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "narrow_provider_auth").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "narrow_provider_auth").await;
     let keys = keyring(&mut fixture).await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let provider = ProviderService::new(
@@ -2365,8 +2363,7 @@ async fn postgres_narrow_auth_for_provider() {
 
 async fn episode_role_revalidation_inside_write_tx(pg: bool) {
     use std::sync::atomic::Ordering;
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
-    let mut fixture = Fixture::new(pg, "episode_role_reval").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "episode_role_reval").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
 
     let boot = service
