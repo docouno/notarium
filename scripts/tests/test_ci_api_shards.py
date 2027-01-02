@@ -224,17 +224,17 @@ class RunTestsShellTests(unittest.TestCase):
             "set -eu\n"
             'case " $* " in\n'
             '  *" --ignored "*)\n'
-            f'    printf "{name}\\tignored\\t%s\\t%s\\t%s\\t%s\\n" "$PWD" "${{LD_LIBRARY_PATH:-}}" "${{CARGO_TERM_COLOR:-}}" "$*" >> {shlex.quote(str(self.bin_events))}\n'
+            f'    printf "%s\\tignored\\t%s\\t%s\\t%s\\t%s\\n" {shlex.quote(name)} "$PWD" "${{LD_LIBRARY_PATH:-}}" "${{CARGO_TERM_COLOR:-}}" "$*" >> {shlex.quote(str(self.bin_events))}\n'
             f"    printf '%s' {shlex.quote(ignored)}\n"
             f"    exit {ignored_rc}\n"
             "    ;;\n"
             '  *" --list "*)\n'
-            f'    printf "{name}\\tlist\\t%s\\t%s\\t%s\\t%s\\n" "$PWD" "${{LD_LIBRARY_PATH:-}}" "${{CARGO_TERM_COLOR:-}}" "$*" >> {shlex.quote(str(self.bin_events))}\n'
+            f'    printf "%s\\tlist\\t%s\\t%s\\t%s\\t%s\\n" {shlex.quote(name)} "$PWD" "${{LD_LIBRARY_PATH:-}}" "${{CARGO_TERM_COLOR:-}}" "$*" >> {shlex.quote(str(self.bin_events))}\n'
             f"    printf '%s' {shlex.quote(listed)}\n"
             f"    exit {list_rc}\n"
             "    ;;\n"
             "  *)\n"
-            f'    printf "{name}\\trun\\t%s\\t%s\\t%s\\t%s\\n" "$PWD" "${{LD_LIBRARY_PATH:-}}" "${{CARGO_TERM_COLOR:-}}" "$*" >> {shlex.quote(str(self.bin_events))}\n'
+            f'    printf "%s\\trun\\t%s\\t%s\\t%s\\t%s\\n" {shlex.quote(name)} "$PWD" "${{LD_LIBRARY_PATH:-}}" "${{CARGO_TERM_COLOR:-}}" "$*" >> {shlex.quote(str(self.bin_events))}\n'
             f'    printf "%s\\n" {shlex.quote(name)} >> {shlex.quote(str(self.exec_log))}\n'
             "    exit 0\n"
             "    ;;\n"
@@ -302,7 +302,6 @@ class RunTestsShellTests(unittest.TestCase):
         self.assertEqual(self.read_events(self.cargo_events), [])
 
         expected_ld = self.expected_ld_library_path(linked_paths=linked, inherited_ld=inherited)
-        self.assertNotIn("::", expected_ld)
         events = self.read_events(self.bin_events)
         self.assertEqual(len(events), 6)
         for event in events:
@@ -323,6 +322,40 @@ class RunTestsShellTests(unittest.TestCase):
                 ("suite_real", self.work_dir_b.resolve()),
             ],
         )
+
+    def test_ld_library_path_omits_empty_segments_for_empty_linked_or_inherited(self):
+        self.write_mock_cargo(doc_listed="", doc_ignored="")
+        exe = self.write_mock_test_bin("suite_ld", listed="alpha: test\n")
+        for linked_paths, inherited_ld in [
+            ("", ""),
+            ("", str(self.inherited_ld)),
+            (str(self.linked_dir), ""),
+            (str(self.linked_dir), str(self.inherited_ld)),
+        ]:
+            with self.subTest(linked_paths=linked_paths, inherited_ld=inherited_ld):
+                self.bin_events.unlink(missing_ok=True)
+                self.exec_log.unlink(missing_ok=True)
+                result = self.invoke_runner(
+                    False,
+                    str(self.work_dir),
+                    str(exe),
+                    linked_paths=linked_paths,
+                    inherited_ld=inherited_ld,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected_ld = self.expected_ld_library_path(
+                    linked_paths=linked_paths,
+                    inherited_ld=inherited_ld,
+                )
+                events = self.read_events(self.bin_events)
+                self.assertEqual([e["phase"] for e in events], ["list", "ignored", "run"])
+                for event in events:
+                    actual_ld = event["ld_library_path"]
+                    self.assertEqual(actual_ld, expected_ld)
+                    self.assertNotIn("::", actual_ld)
+                    self.assertFalse(actual_ld.startswith(":"))
+                    self.assertFalse(actual_ld.endswith(":"))
+                    self.assertEqual(event["cargo_term_color"], "never")
 
     def test_rejects_ignored_test_in_second_binary_before_executing_first(self):
         self.write_mock_cargo(doc_listed="", doc_ignored="")

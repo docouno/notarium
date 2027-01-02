@@ -604,7 +604,6 @@ fn assert_invalid_state(error: PortError) {
 }
 
 async fn schedule_receipt_retention(pg: bool) {
-    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "schedule_receipt_retention").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let db = &mut fixture.observer;
