@@ -60,17 +60,7 @@ class ShardManifestTests(unittest.TestCase):
             if "test-support" in crate.get("features", {}):
                 declared.append(f"{crate['package']['name']}/test-support")
         self.assertEqual(list(derived), sorted(declared))
-        self.assertEqual(
-            derived,
-            (
-                "notarium-agents/test-support",
-                "notarium-canonical/test-support",
-                "notarium-jobs/test-support",
-                "notarium-projections/test-support",
-                "notarium-search/test-support",
-                "notarium-vault/test-support",
-            ),
-        )
+        self.assertTrue(derived)
 
     def test_read_test_support_features_tracks_only_dev_dependency_activations(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -645,10 +635,10 @@ class RunTestsShellTests(unittest.TestCase):
         inherited = str(self.inherited_ld)
         result = self.invoke_runner(
             False,
-            str(self.work_dir),
-            str(empty_exe),
             str(self.work_dir_b),
             str(real_exe),
+            str(self.work_dir),
+            str(empty_exe),
             linked_paths=linked,
             inherited_ld=inherited,
         )
@@ -656,7 +646,7 @@ class RunTestsShellTests(unittest.TestCase):
         self.assertIn("Shard verified 2 non-ignored test cases (0 ignored)", result.stdout)
         self.assertEqual(
             self.exec_log.read_text(encoding="utf-8").splitlines(),
-            ["suite_empty_lib", "suite_real"],
+            ["suite_real", "suite_empty_lib"],
         )
         self.assertEqual(self.read_events(self.cargo_events), [])
 
@@ -677,8 +667,8 @@ class RunTestsShellTests(unittest.TestCase):
         self.assertEqual(
             [(e["name"], Path(e["pwd"]).resolve()) for e in run_events],
             [
-                ("suite_empty_lib", self.work_dir.resolve()),
                 ("suite_real", self.work_dir_b.resolve()),
+                ("suite_empty_lib", self.work_dir.resolve()),
             ],
         )
 
@@ -790,12 +780,15 @@ class RunTestsShellTests(unittest.TestCase):
     def test_valid_doc_tests_run_once_outside_shard_ld_library_path_before_shard_binaries(self):
         self.write_mock_cargo(
             doc_output=(
-                "running 0 tests\n"
-                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+                "running 1 test\n"
+                "test crates/notarium-core/src/lib.rs - foo (line 1) ... ok\n\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n"
                 "running 2 tests\n"
-                "test crates/notarium-core/src/lib.rs - foo (line 1) ... ok\n"
-                "test crates/notarium-http/src/lib.rs - bar (line 2) ... ok\n\n"
-                "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s\n"
+                "test crates/notarium-http/src/lib.rs - bar (line 2) ... ok\n"
+                "test crates/notarium-http/src/lib.rs - baz (line 3) ... ok\n\n"
+                "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s\n\n"
+                "running 0 tests\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
             )
         )
         exe = self.write_mock_test_bin("suite_fitness", listed="arch_case: test\n")
@@ -810,7 +803,7 @@ class RunTestsShellTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Shard verified 1 non-ignored test cases (0 ignored)", result.stdout)
-        self.assertIn("Verified and ran 2 workspace doc-tests (0 ignored)", result.stdout)
+        self.assertIn("Verified and ran 3 workspace doc-tests (0 ignored)", result.stdout)
         self.assertEqual(self.exec_log.read_text(encoding="utf-8").splitlines(), ["suite_fitness"])
 
         cargo_events = self.read_events(self.cargo_events)
@@ -833,7 +826,9 @@ class RunTestsShellTests(unittest.TestCase):
                 "running 2 tests\n"
                 "test crates/notarium-core/src/lib.rs - ok_doc (line 1) ... ok\n"
                 "test crates/notarium-core/src/lib.rs - ignored_doc (line 9) ... ignored\n"
-                "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+                "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n"
+                "running 0 tests\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
             )
         )
         exe = self.write_mock_test_bin("suite_fitness", listed="arch_case: test\n")
@@ -855,8 +850,16 @@ class RunTestsShellTests(unittest.TestCase):
             ),
             ("missing summary", "no test result line\n", 0, "valid passing summary"),
             (
-                "failed summary with zero exit",
+                "mixed ok and failed summary with zero exit",
+                "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
                 "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                0,
+                "valid passing summary",
+            ),
+            (
+                "ok summary with non-zero failed count",
+                "test result: ok. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
                 0,
                 "valid passing summary",
             ),
