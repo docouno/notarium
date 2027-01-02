@@ -221,7 +221,7 @@ async fn concurrent_selection(
 }
 
 async fn offers(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "provider_offers").await;
     let keys = keyring(&mut fixture).await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
@@ -1157,7 +1157,7 @@ async fn postgres_offers_support_first_consent_without_management_authority() {
 }
 
 async fn preferences_by_model_kind(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "provider_preferences_by_kind").await;
     let keys = keyring(&mut fixture).await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();

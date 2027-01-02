@@ -8,13 +8,11 @@ use notarium_core::{classes::DocClass, model::FolderRef, receipt::AwaitWatermark
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_nested_project_reads() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_nested_project_reads() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(true)).await;
 }
 

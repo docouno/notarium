@@ -57,7 +57,6 @@ async fn folder_pages(fixture: &RuntimeFixture, project: Option<&str>) -> Vec<St
 }
 
 async fn exercise(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let fixture = RuntimeFixture::open_named(pg, "directory_contracts").await;
     let ctx = fixture.personal_scope().await;
     let (harness, _, search) =

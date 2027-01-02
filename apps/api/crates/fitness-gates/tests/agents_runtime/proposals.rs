@@ -17,13 +17,11 @@ use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
 #[tokio::test]
 async fn sqlite_supervised_proposals_on_tainted_branch() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(supervised_proposals_on_tainted_branch(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_supervised_proposals_on_tainted_branch() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(supervised_proposals_on_tainted_branch(true)).await;
 }
 

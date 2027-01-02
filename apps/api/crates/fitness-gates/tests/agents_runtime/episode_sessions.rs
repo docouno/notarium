@@ -2,13 +2,11 @@ use super::{runtime_ability_cases::identity, *};
 
 #[tokio::test]
 async fn sqlite_episode_target_commands_replay_old_receipts_and_survive_account_changes() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_episode_target_commands_replay_old_receipts_and_survive_account_changes(false).await;
 }
 
 #[tokio::test]
 async fn postgres_episode_target_commands_replay_old_receipts_and_survive_account_changes() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_episode_target_commands_replay_old_receipts_and_survive_account_changes(true).await;
 }
 
@@ -117,13 +115,11 @@ async fn exercise_episode_target_commands_replay_old_receipts_and_survive_accoun
 
 #[tokio::test]
 async fn sqlite_ordinary_mcp_calls_resume_flat_session_in_place() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_ordinary_mcp_calls_resume_flat_session_in_place(false).await;
 }
 
 #[tokio::test]
 async fn postgres_ordinary_mcp_calls_resume_flat_session_in_place() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_ordinary_mcp_calls_resume_flat_session_in_place(true).await;
 }
 

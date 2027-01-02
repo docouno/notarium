@@ -41,7 +41,6 @@ async fn postgres_rebuilds_root_and_nested_projects_after_paired_restore() {
 }
 
 async fn exercise(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let fixture = Box::pin(RuntimeFixture::open_named(pg, "project_restore")).await;
     let personal = fixture.personal_scope().await;
     let shared = shared_history(&fixture).await;

@@ -158,6 +158,21 @@ async fn shared_test_s3_config(prefix: &str) -> S3Config {
     cfg
 }
 
+/// Bounds concurrent `RuntimeFixture` instances inside this binary by their
+/// file-descriptor footprint so parallel SQLite fixtures (`CanonicalRuntime`
+/// pools + `LocalBlobStore` shard dirfd cache + `ControlStore` + optional
+/// `ProjectorRuntime`/`SearchEngine`, ~80-270 FDs each) never exhaust the
+/// default Linux container soft limit (`RLIMIT_NOFILE = 1024`), while PG
+/// fixtures (~30 FDs each) retain up to 6-way parallelism (`PG_TEST_SEMAPHORE`).
+///
+/// Budget 10 (`PG = 1`, `SQLite = 3`) caps every concurrent mix (`6 PG + 1 SQLite`,
+/// `4 PG + 2 SQLite`, `1 PG + 3 SQLite`) well below 1024 FDs without throttling
+/// PG and SQLite into mutual starvation.
+///
+/// Lock ordering: always acquire `RUNTIME_FD_SEMAPHORE` before `Fixture::new`
+/// (`PG_TEST_SEMAPHORE`); no test holds more than one `RuntimeFixture`.
+static RUNTIME_FD_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(10);
+
 struct RuntimeFixture {
     storage: Fixture,
     canonical: CanonicalStore,
@@ -172,6 +187,9 @@ struct RuntimeFixture {
     projections: Arc<ProjectionFixtures>,
     human: AccountContext,
     temporary_blob_root: Option<PathBuf>,
+    // Keep last so all runtimes, pools, and temp roots close before releasing
+    // the file-descriptor budget even on panic unwind.
+    _fd_permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl RuntimeFixture {
@@ -188,6 +206,10 @@ impl RuntimeFixture {
         fixture_name: &str,
         pg_pool_size: Option<u32>,
     ) -> Self {
+        let _fd_permit = RUNTIME_FD_SEMAPHORE
+            .acquire_many(if pg { 1 } else { 3 })
+            .await
+            .unwrap();
         let mut storage = Fixture::new(pg, fixture_name).await;
         let keyring = fixture_keyring(&mut storage).await;
         let root = storage.root.clone().unwrap_or_else(|| {
@@ -202,19 +224,18 @@ impl RuntimeFixture {
             DataRoot::new(&root),
         );
         if pg {
-            let descriptor = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../../.artifacts/control-db-fixture/active.json");
-            let fixture: Value =
-                serde_json::from_slice(&std::fs::read(descriptor).unwrap()).unwrap();
             let mut sql = SqlBackendConfig::postgres_default(
                 PgConnectConfig {
                     transport: PgTransport::UnixSocket {
-                        socket_dir: fixture["socket"].as_str().unwrap().into(),
+                        socket_dir: storage
+                            .socket()
+                            .expect("postgres fixture socket")
+                            .to_path_buf(),
                         port: 5432,
                     },
                     username: "postgres".into(),
                     password: String::new(),
-                    database: format!("auth_{fixture_name}"),
+                    database: storage.database().to_owned(),
                 },
                 "v1_canonical",
             );
@@ -261,6 +282,7 @@ impl RuntimeFixture {
             projections,
             human,
             temporary_blob_root: pg.then_some(root),
+            _fd_permit,
         }
     }
 
@@ -361,6 +383,7 @@ impl RuntimeFixture {
             registry,
             projections,
             temporary_blob_root,
+            _fd_permit,
             ..
         } = self;
         let epoch = canonical
@@ -416,6 +439,7 @@ impl RuntimeFixture {
             projections,
             human,
             temporary_blob_root,
+            _fd_permit,
         }
     }
 
@@ -490,6 +514,7 @@ impl RuntimeFixture {
             control_plane,
             registry,
             temporary_blob_root,
+            _fd_permit,
             ..
         } = self;
         collab.shutdown(&budget()).await.unwrap();
@@ -505,6 +530,7 @@ impl RuntimeFixture {
         {
             std::fs::remove_dir_all(root).unwrap();
         }
+        drop(_fd_permit);
     }
 }
 
@@ -810,12 +836,10 @@ async fn append_note(fixture: &RuntimeFixture, scope: &SpaceContext, tag: u8) ->
 
 #[tokio::test]
 async fn sqlite_external_registry_and_memory() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(external_registry_and_memory(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_external_registry_and_memory() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(external_registry_and_memory(true)).await;
 }

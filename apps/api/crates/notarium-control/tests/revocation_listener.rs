@@ -15,17 +15,12 @@ use notarium_core::{
     },
 };
 use sqlx::{Connection, postgres::PgPoolOptions};
-use std::{path::PathBuf, time::Duration};
+use std::{path::Path, time::Duration};
 use support::*;
 
-async fn connect_listener_pool(database: &str) -> sqlx::PgPool {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../.artifacts/control-db-fixture/active.json");
-    let descriptor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(file).expect("run with database fixture")).unwrap();
-    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
+async fn connect_listener_pool(socket: &Path, database: &str) -> sqlx::PgPool {
     let options = sqlx::postgres::PgConnectOptions::new()
-        .socket(&socket)
+        .socket(socket)
         .username("postgres")
         .database(database);
     PgPoolOptions::new()
@@ -66,7 +61,7 @@ where
 
 #[tokio::test]
 async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let fixture = Fixture::new(true, "pg_revocation_listener").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
@@ -93,7 +88,8 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         other => panic!("expected session credential, got {other:?}"),
     };
 
-    let listener_pool = connect_listener_pool("auth_pg_revocation_listener").await;
+    let socket = fixture.socket().expect("postgres fixture socket");
+    let listener_pool = connect_listener_pool(socket, fixture.database()).await;
     let secondary = CancellationRegistry::new();
     let shutdown = Cancellation::default();
     // Use a 1-hour fallback interval so step 2 proves live PostgreSQL `LISTEN/NOTIFY`
@@ -171,16 +167,11 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         .await
         .unwrap();
 
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../.artifacts/control-db-fixture/active.json");
-    let descriptor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
     let mut killer = sqlx::PgConnection::connect_with(
         &sqlx::postgres::PgConnectOptions::new()
-            .socket(&socket)
+            .socket(socket)
             .username("postgres")
-            .database("auth_pg_revocation_listener"),
+            .database(fixture.database()),
     )
     .await
     .unwrap();
@@ -276,9 +267,9 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
 
     let mut locker = sqlx::PgConnection::connect_with(
         &sqlx::postgres::PgConnectOptions::new()
-            .socket(&socket)
+            .socket(socket)
             .username("postgres")
-            .database("auth_pg_revocation_listener"),
+            .database(fixture.database()),
     )
     .await
     .unwrap();
@@ -310,7 +301,9 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         let blocked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks l
              JOIN pg_class c ON c.oid = l.relation
-             WHERE c.relname = 'revocation_events' AND NOT l.granted",
+             WHERE c.relname = 'revocation_events'
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND NOT l.granted",
         )
         .fetch_one(&mut killer)
         .await
@@ -414,7 +407,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
 
 #[tokio::test]
 async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_on_close() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let fixture = Fixture::new(true, "pg_revocation_listener_single").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
@@ -440,15 +433,11 @@ async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_
         other => panic!("expected session credential, got {other:?}"),
     };
 
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../.artifacts/control-db-fixture/active.json");
-    let descriptor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(file).expect("run with database fixture")).unwrap();
-    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
+    let socket = fixture.socket().expect("postgres fixture socket");
     let options = sqlx::postgres::PgConnectOptions::new()
-        .socket(&socket)
+        .socket(socket)
         .username("postgres")
-        .database("auth_pg_revocation_listener_single");
+        .database(fixture.database());
     let single_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -525,7 +514,7 @@ async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_
 async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_even_when_seen() {
     use notarium_control::REVOCATION_PG_CHANNEL;
 
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let fixture = Fixture::new(true, "pg_revocation_listener_reject_legacy").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
@@ -542,7 +531,11 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
         .await
         .unwrap();
     let principal_selector = RevocationSelector::Principal(boot.account.id.clone());
-    let pool = connect_listener_pool("auth_pg_revocation_listener_reject_legacy").await;
+    let pool = connect_listener_pool(
+        fixture.socket().expect("postgres fixture socket"),
+        fixture.database(),
+    )
+    .await;
 
     // 1. Live NOTIFY with legacy 12-char, legacy 16-hex event_id, authority_version = 0
     //    (with a valid v1 RequestId), missing/wrong schema version, or legacy selector ID

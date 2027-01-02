@@ -17,6 +17,14 @@ DEBUG = APP / "target/debug"
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 CARGO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 DOC_PATH = re.compile(r"docs/.+|README\.md|AGENTS\.md|LICENSE")
+TEST_SUPPORT_FEATURES = (
+    "notarium-agents/test-support",
+    "notarium-canonical/test-support",
+    "notarium-jobs/test-support",
+    "notarium-projections/test-support",
+    "notarium-search/test-support",
+    "notarium-vault/test-support",
+)
 
 
 def require(condition, message):
@@ -181,21 +189,73 @@ def select_binaries(events, selected):
 
 RUN_TESTS = r"""
 run_doc_tests=$1
-run_bench_tests=$2
-linked_paths=$3
-shift 3
+linked_paths=$2
+shift 2
+if [ $(( $# % 2 )) -ne 0 ]; then
+    echo 'Shard runner expected (dir, executable) argument pairs' >&2
+    exit 2
+fi
+export CARGO_TERM_COLOR=never
 sysroot_libdir=$(rustc --print target-libdir)
-(
-    export LD_LIBRARY_PATH="$CARGO_TARGET_DIR/debug/deps:$CARGO_TARGET_DIR/debug:$sysroot_libdir${linked_paths:+:$linked_paths}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+count_tests() {
+    awk '/: test$/ { count++ } END { print count+0 }'
+}
+
+verify_shard_tests() {
+    shard_total=0
+    while [ "$#" -gt 0 ]; do
+        exe=$2
+        listed=$("$exe" --list --format=terse --color never)
+        ignored=$("$exe" --list --ignored --format=terse --color never)
+        exe_count=$(printf '%s\n' "$listed" | count_tests)
+        exe_ignored=$(printf '%s\n' "$ignored" | count_tests)
+        if [ "$exe_ignored" -ne 0 ]; then
+            printf 'Shard test binary %s has ignored tests:\n%s\n' "$exe" "$ignored" >&2
+            exit 1
+        fi
+        shard_total=$((shard_total + exe_count))
+        shift 2
+    done
+    if [ "$shard_total" -eq 0 ]; then
+        echo 'Shard test discovery found no test cases' >&2
+        exit 1
+    fi
+    printf 'Shard verified %s non-ignored test cases (0 ignored)\n' "$shard_total"
+}
+
+verify_doc_tests() {
+    doc_listed=$(cargo test --locked --offline --workspace --doc -- --list --format=terse --color never)
+    doc_ignored=$(cargo test --locked --offline --workspace --doc -- --list --ignored --format=terse --color never)
+    doc_count=$(printf '%s\n' "$doc_listed" | count_tests)
+    doc_ignored_count=$(printf '%s\n' "$doc_ignored" | count_tests)
+    if [ "$doc_ignored_count" -ne 0 ]; then
+        printf 'Workspace doc-test discovery found ignored tests:\n%s\n' "$doc_ignored" >&2
+        exit 1
+    fi
+    if [ "$doc_count" -eq 0 ]; then
+        echo 'Workspace doc-test discovery found no test cases' >&2
+        exit 1
+    fi
+    printf 'Verified %s workspace doc-tests (0 ignored)\n' "$doc_count"
+}
+
+run_shard_tests() {
     while [ "$#" -gt 0 ]; do
         printf 'Running %s\n' "$2"
         (cd "$1" && "$2")
         shift 2
     done
+}
+
+(
+    export LD_LIBRARY_PATH="$CARGO_TARGET_DIR/debug/deps:$CARGO_TARGET_DIR/debug:$sysroot_libdir${linked_paths:+:$linked_paths}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    verify_shard_tests "$@"
+    if [ "$run_doc_tests" = true ]; then
+        verify_doc_tests
+    fi
+    run_shard_tests "$@"
 )
-if [ "$run_bench_tests" = true ]; then
-    cargo test --locked --offline --package fitness-gates --example d3_benchmarks --features storage-bench
-fi
 if [ "$run_doc_tests" = true ]; then
     cargo test --locked --offline --workspace --doc
 fi
@@ -223,8 +283,8 @@ def run_shard(data, members, shard_id):
     # Default test target selection also builds examples such as live_s3_acceptance.
     events = subprocess.check_output(
         [*devkit, "cargo", "test", "--locked", "--offline", "--no-run",
-         # Workspace-wide tests enable these through workspace dev-dependencies.
-         "--features", "notarium-canonical/test-support,notarium-projections/test-support,notarium-search/test-support",
+         # Workspace-wide tests enable all crate test-support features through dev-dependencies.
+         "--features", ",".join(TEST_SUPPORT_FEATURES),
          "--message-format=json-render-diagnostics", *package_flags([*shard["crates"], *anchors])],
         cwd=ROOT,
     )
@@ -237,7 +297,6 @@ def run_shard(data, members, shard_id):
          "sh", "scripts/control-db-fixture.sh", "run",
          *devkit, "sh", "-eu", "-c", RUN_TESTS, "sh",
          str(shard["runs_doc_tests"]).lower(),
-         str("fitness-gates" in shard["crates"]).lower(),
          ":".join(linked_dirs),
          *(arg for test in tests for arg in test)],
     )

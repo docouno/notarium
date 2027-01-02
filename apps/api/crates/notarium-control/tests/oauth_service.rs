@@ -222,7 +222,7 @@ async fn issue_authoring(
 }
 
 async fn oauth_authoring(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "oauth_authoring").await;
     let (control, oauth, session) = service(&mut fixture).await;
     let actor_no_aw = context(&control, session.token.expose()).await;
@@ -370,7 +370,7 @@ async fn authoring_rows(observer: &mut Observer) -> [i64; 3] {
 }
 
 async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "oauth_authoring_revocation").await;
     let (control, oauth, session) = service(&mut fixture).await;
     let actor = authoring_context(&control, session.token.expose()).await;
@@ -464,7 +464,7 @@ async fn postgres_revoked_oauth_family_cannot_bind_or_publish_a_trail() {
 }
 
 async fn lifecycle(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut f = Fixture::new(pg, "oauth_lifecycle").await;
     let (control, oauth, session) = service(&mut f).await;
     let ctx = context(&control, session.token.expose()).await;
@@ -817,7 +817,7 @@ async fn postgres_codes_rotation_reuse_revocation_and_consent() {
 
 #[tokio::test]
 async fn both_databases_bound_registration_and_expire_unactivated_clients() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     for pg in [false, true] {
         let mut f = Fixture::new(pg, "oauth_registration").await;
         let (control, oauth, _session) = service(&mut f).await;
@@ -863,7 +863,7 @@ async fn both_databases_bound_registration_and_expire_unactivated_clients() {
 
 #[tokio::test]
 async fn both_databases_imported_native_tokens_keep_their_verifiers_and_expiry() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let vectors: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/identity/native-token-vectors.json")).unwrap();
     let digest =
@@ -1019,7 +1019,7 @@ async fn both_databases_imported_native_tokens_keep_their_verifiers_and_expiry()
 }
 
 async fn refresh_tombstones_and_family_gc(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "oauth_tombstone_retention").await;
     let keys = keyring(&mut fixture).await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
@@ -1233,7 +1233,7 @@ async fn postgres_refresh_tombstones_survive_until_expiry_and_reap_expired_famil
 }
 
 async fn oidc_prevalidation_and_link_freshness(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "oidc_prevalidation").await;
     let keys = keyring(&mut fixture).await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
@@ -1320,7 +1320,7 @@ async fn postgres_oidc_prevalidation_and_link_freshness() {
 }
 
 async fn oauth_narrowing_guards(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut f = Fixture::new(pg, "oauth_narrowing").await;
     let (control, oauth, session) = service(&mut f).await;
     let ctx = context(&control, session.token.expose()).await;

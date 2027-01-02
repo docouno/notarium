@@ -1,0 +1,391 @@
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import stat
+import subprocess
+import tempfile
+import tomllib
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/ci-api-shards.py"
+MANIFEST = ROOT / "scripts/ci-api-shards.json"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("ci_api_shards", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SHARDS = load_module()
+
+
+def make_executable(path: Path, content: str) -> Path:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+class ShardManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.members = SHARDS.read_members(ROOT)
+        self.manifest = json.loads(
+            MANIFEST.read_text(encoding="utf-8"),
+            object_pairs_hook=SHARDS.unique_object,
+        )
+
+    def test_repo_manifest_is_valid_six_shard_cover(self):
+        SHARDS.validate_manifest(self.manifest, self.members)
+        ids = [shard["id"] for shard in self.manifest["shards"]]
+        self.assertEqual(
+            ids,
+            ["control", "canonical", "projections", "engine", "platform", "fitness"],
+        )
+
+    def test_test_support_features_match_workspace_manifests(self):
+        declared = []
+        api_root = ROOT / "apps/api"
+        workspace = tomllib.loads((api_root / "Cargo.toml").read_text(encoding="utf-8"))
+        for rel in workspace["workspace"]["members"]:
+            crate = tomllib.loads((api_root / rel / "Cargo.toml").read_text(encoding="utf-8"))
+            if "test-support" in crate.get("features", {}):
+                declared.append(f"{crate['package']['name']}/test-support")
+        self.assertEqual(sorted(SHARDS.TEST_SUPPORT_FEATURES), sorted(declared))
+        self.assertEqual(len(SHARDS.TEST_SUPPORT_FEATURES), len(set(SHARDS.TEST_SUPPORT_FEATURES)))
+
+    def test_rejects_invalid_manifests(self):
+        cases = []
+
+        missing_crate = copy.deepcopy(self.manifest)
+        missing_crate["shards"][4]["crates"].remove("notarium-migrate")
+        cases.append(("missing crate", missing_crate))
+
+        duplicate_crate = copy.deepcopy(self.manifest)
+        duplicate_crate["shards"][0]["crates"].append("notarium-canonical")
+        cases.append(("duplicate crate", duplicate_crate))
+
+        fitness_no_build = copy.deepcopy(self.manifest)
+        fitness_no_build["shards"][5]["needs_build_api"] = False
+        cases.append(("fitness without build-api", fitness_no_build))
+
+        zero_cache_writers = copy.deepcopy(self.manifest)
+        zero_cache_writers["shards"][1]["saves_fixture_cache"] = False
+        cases.append(("zero fixture cache writers", zero_cache_writers))
+
+        two_cache_writers = copy.deepcopy(self.manifest)
+        two_cache_writers["shards"][0]["saves_fixture_cache"] = True
+        cases.append(("two fixture cache writers", two_cache_writers))
+
+        zero_doc_runners = copy.deepcopy(self.manifest)
+        zero_doc_runners["shards"][5]["runs_doc_tests"] = False
+        cases.append(("zero doc test runners", zero_doc_runners))
+
+        two_doc_runners = copy.deepcopy(self.manifest)
+        two_doc_runners["shards"][4]["runs_doc_tests"] = True
+        cases.append(("two doc test runners", two_doc_runners))
+
+        bad_id = copy.deepcopy(self.manifest)
+        bad_id["shards"][0]["id"] = "../control"
+        cases.append(("invalid shard id", bad_id))
+
+        duplicate_id = copy.deepcopy(self.manifest)
+        duplicate_id["shards"][0]["id"] = "fitness"
+        cases.append(("duplicate shard id", duplicate_id))
+
+        bad_schema = copy.deepcopy(self.manifest)
+        bad_schema["schema_version"] = 2
+        cases.append(("unsupported schema version", bad_schema))
+
+        missing_anchor = copy.deepcopy(self.manifest)
+        missing_anchor["feature_anchor_crates"] = ["notarium-core"]
+        cases.append(("missing notarium-bin anchor", missing_anchor))
+
+        for label, invalid in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    SHARDS.validate_manifest(invalid, self.members)
+
+
+class RunTestsShellTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.target_dir = self.root / "target"
+        (self.target_dir / "debug/deps").mkdir(parents=True)
+        self.work_dir = self.root / "crate"
+        self.work_dir.mkdir()
+        self.exec_log = self.root / "executed.log"
+        self.cargo_log = self.root / "cargo.log"
+
+        make_executable(
+            self.bin_dir / "rustc",
+            "#!/bin/sh\n"
+            'if [ "${1:-}" = "--print" ] && [ "${2:-}" = "target-libdir" ]; then\n'
+            f'  printf "%s\\n" "{self.root}/sysroot-lib"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 2\n",
+        )
+
+    def write_mock_cargo(self, *, doc_listed: str, doc_ignored: str, list_rc: int = 0):
+        make_executable(
+            self.bin_dir / "cargo",
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f'printf "%s\\n" "$*" >> "{self.cargo_log}"\n'
+            'case " $* " in\n'
+            '  *" --ignored "*)\n'
+            f"    printf '%s' {shlex.quote(doc_ignored)}\n"
+            f"    exit {list_rc}\n"
+            "    ;;\n"
+            '  *" --list "*)\n'
+            f"    printf '%s' {shlex.quote(doc_listed)}\n"
+            f"    exit {list_rc}\n"
+            "    ;;\n"
+            "  *)\n"
+            '    printf "running doc tests\\n"\n'
+            "    exit 0\n"
+            "    ;;\n"
+            "esac\n",
+        )
+
+    def write_mock_test_bin(
+        self,
+        name: str,
+        *,
+        listed: str,
+        ignored: str = "",
+        list_rc: int = 0,
+    ) -> Path:
+        return make_executable(
+            self.target_dir / "debug/deps" / name,
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'case " $* " in\n'
+            '  *" --ignored "*)\n'
+            f"    printf '%s' {shlex.quote(ignored)}\n"
+            f"    exit {list_rc}\n"
+            "    ;;\n"
+            '  *" --list "*)\n'
+            f"    printf '%s' {shlex.quote(listed)}\n"
+            f"    exit {list_rc}\n"
+            "    ;;\n"
+            "  *)\n"
+            f'    printf "%s\\n" "{name}" >> "{self.exec_log}"\n'
+            "    exit 0\n"
+            "    ;;\n"
+            "esac\n",
+        )
+
+    def invoke_runner(self, run_doc_tests: bool, *args: str):
+        env = os.environ.copy()
+        env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
+        env["CARGO_TARGET_DIR"] = str(self.target_dir)
+        return subprocess.run(
+            [
+                "sh",
+                "-eu",
+                "-c",
+                SHARDS.RUN_TESTS,
+                "sh",
+                str(run_doc_tests).lower(),
+                "",
+                *args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_valid_shard_verifies_and_executes_without_doc_tests(self):
+        self.write_mock_cargo(doc_listed="", doc_ignored="")
+        exe = self.write_mock_test_bin(
+            "suite_a",
+            listed="alpha: test\nbeta: test\n",
+        )
+        result = self.invoke_runner(False, str(self.work_dir), str(exe))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Shard verified 2 non-ignored test cases (0 ignored)", result.stdout)
+        self.assertEqual(self.exec_log.read_text(encoding="utf-8").splitlines(), ["suite_a"])
+        self.assertFalse(self.cargo_log.exists())
+
+    def test_rejects_ignored_shard_test_before_execution(self):
+        self.write_mock_cargo(doc_listed="", doc_ignored="")
+        exe = self.write_mock_test_bin(
+            "suite_ignored",
+            listed="alpha: test\nskipped_case: test\n",
+            ignored="skipped_case: test\n",
+        )
+        result = self.invoke_runner(False, str(self.work_dir), str(exe))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("skipped_case: test", result.stderr)
+        self.assertFalse(self.exec_log.exists())
+
+    def test_rejects_zero_shard_tests_before_execution(self):
+        self.write_mock_cargo(doc_listed="", doc_ignored="")
+        exe = self.write_mock_test_bin("suite_empty", listed="")
+        result = self.invoke_runner(False, str(self.work_dir), str(exe))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("found no test cases", result.stderr)
+        self.assertFalse(self.exec_log.exists())
+
+    def test_propagates_list_command_failure_under_set_e(self):
+        self.write_mock_cargo(doc_listed="", doc_ignored="")
+        exe = self.write_mock_test_bin("suite_broken", listed="", list_rc=42)
+        result = self.invoke_runner(False, str(self.work_dir), str(exe))
+        self.assertEqual(result.returncode, 42)
+        self.assertFalse(self.exec_log.exists())
+
+    def test_valid_doc_tests_verify_before_running_and_execute_doc_suite(self):
+        self.write_mock_cargo(
+            doc_listed="crates/notarium-core/src/lib.rs - foo (line 1): test\n"
+            "crates/notarium-core/src/lib.rs - bar (line 2): test\n",
+            doc_ignored="",
+        )
+        exe = self.write_mock_test_bin("suite_fitness", listed="arch_case: test\n")
+        result = self.invoke_runner(True, str(self.work_dir), str(exe))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Shard verified 1 non-ignored test cases (0 ignored)", result.stdout)
+        self.assertIn("Verified 2 workspace doc-tests (0 ignored)", result.stdout)
+        self.assertEqual(self.exec_log.read_text(encoding="utf-8").splitlines(), ["suite_fitness"])
+        cargo_calls = self.cargo_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(cargo_calls), 3)
+        self.assertEqual(cargo_calls[-1], "test --locked --offline --workspace --doc")
+
+    def test_rejects_ignored_doc_test_before_running_shard_or_doc_tests(self):
+        self.write_mock_cargo(
+            doc_listed="crates/notarium-core/src/lib.rs - ignored_doc (line 9): test\n",
+            doc_ignored="crates/notarium-core/src/lib.rs - ignored_doc (line 9): test\n",
+        )
+        exe = self.write_mock_test_bin("suite_fitness", listed="arch_case: test\n")
+        result = self.invoke_runner(True, str(self.work_dir), str(exe))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ignored_doc", result.stderr)
+        self.assertFalse(self.exec_log.exists())
+        cargo_calls = self.cargo_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(cargo_calls), 2)
+
+    def test_rejects_zero_doc_tests_before_running_shard_or_doc_tests(self):
+        self.write_mock_cargo(doc_listed="", doc_ignored="")
+        exe = self.write_mock_test_bin("suite_fitness", listed="arch_case: test\n")
+        result = self.invoke_runner(True, str(self.work_dir), str(exe))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("doc-test discovery found no test cases", result.stderr)
+        self.assertFalse(self.exec_log.exists())
+        cargo_calls = self.cargo_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(cargo_calls), 2)
+
+    def test_rejects_odd_argument_count(self):
+        self.write_mock_cargo(doc_listed="", doc_ignored="")
+        result = self.invoke_runner(False, str(self.work_dir))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("argument pairs", result.stderr)
+
+
+class CodeChecksPlanTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.repo = Path(scratch.name)
+        self.git_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        self.git("init", "-b", "v1")
+        self.write_and_commit({"README.md": "hello\n", "src/lib.rs": "pub fn f() {}\n"}, "base")
+
+    def git(self, *args: str) -> str:
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=CI",
+                "-c",
+                "user.email=ci@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=self.repo,
+            env=self.git_env,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+
+    def write_and_commit(self, files: dict[str, str], message: str) -> str:
+        for rel, body in files.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def make_pr_merge(self, branch_name: str, mutate) -> str:
+        self.git("checkout", "-b", branch_name, "v1")
+        mutate()
+        self.git("add", "-A")
+        self.git("commit", "-m", f"change {branch_name}")
+        pr_head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "v1")
+        self.git("merge", "--no-ff", "--no-edit", branch_name)
+        return pr_head
+
+    def test_push_event_always_requires_code_checks(self):
+        head = self.git("rev-parse", "HEAD")
+        run_code, _ = SHARDS.code_checks(self.repo, "push", head)
+        self.assertTrue(run_code)
+
+    def test_docs_only_two_parent_pr_skips_code_checks(self):
+        def edit_docs():
+            (self.repo / "docs").mkdir(exist_ok=True)
+            (self.repo / "docs/guide.md").write_text("# Guide\n", encoding="utf-8")
+            (self.repo / "README.md").write_text("updated\n", encoding="utf-8")
+
+        pr_head = self.make_pr_merge("docs-only", edit_docs)
+        run_code, _ = SHARDS.code_checks(self.repo, "pull_request", pr_head)
+        self.assertFalse(run_code)
+
+    def test_code_change_pr_requires_code_checks(self):
+        def edit_code():
+            (self.repo / "src/lib.rs").write_text("pub fn g() {}\n", encoding="utf-8")
+
+        pr_head = self.make_pr_merge("code-change", edit_code)
+        run_code, _ = SHARDS.code_checks(self.repo, "pull_request", pr_head)
+        self.assertTrue(run_code)
+
+    def test_move_from_code_to_docs_requires_code_checks(self):
+        def move_code_to_docs():
+            (self.repo / "docs").mkdir(exist_ok=True)
+            self.git("mv", "src/lib.rs", "docs/lib.md")
+
+        pr_head = self.make_pr_merge("mv-code-docs", move_code_to_docs)
+        run_code, _ = SHARDS.code_checks(self.repo, "pull_request", pr_head)
+        self.assertTrue(run_code)
+
+    def test_non_merge_or_mismatched_head_requires_code_checks(self):
+        head = self.git("rev-parse", "HEAD")
+        run_code, _ = SHARDS.code_checks(self.repo, "pull_request", head)
+        self.assertTrue(run_code)
+
+        def edit_docs():
+            (self.repo / "README.md").write_text("again\n", encoding="utf-8")
+
+        self.make_pr_merge("docs-mismatch", edit_docs)
+        run_code, _ = SHARDS.code_checks(self.repo, "pull_request", "0" * 40)
+        self.assertTrue(run_code)
+
+
+if __name__ == "__main__":
+    unittest.main()

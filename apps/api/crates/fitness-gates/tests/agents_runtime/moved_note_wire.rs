@@ -24,7 +24,6 @@ async fn postgres_provider_rejects_note_carried_from_old_project() {
 }
 
 async fn exercise(pg: bool) {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     let fixture = RuntimeFixture::open_named(pg, "moved_note_wire").await;
     Box::pin(moved_note_history(&fixture)).await;
     fixture.close().await;

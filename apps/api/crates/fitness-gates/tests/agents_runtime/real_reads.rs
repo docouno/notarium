@@ -179,13 +179,11 @@ impl ProjectorHarness {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_project_scoped_mcp_reads_follow_committed_changes() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_project_scoped_mcp_reads_follow_committed_changes(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_project_scoped_mcp_reads_follow_committed_changes() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_project_scoped_mcp_reads_follow_committed_changes(true).await;
 }
 
@@ -967,13 +965,11 @@ async fn recipient_graph_paths(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_incremental_folder_cover_and_predicates() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_incremental_folder_cover_and_predicates(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_incremental_folder_cover_and_predicates() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_incremental_folder_cover_and_predicates(true).await;
 }
 
@@ -990,15 +986,12 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     );
     let mut pg_pool = None;
     let projector = if pg {
-        let descriptor = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../.artifacts/control-db-fixture/active.json");
-        let desc: Value = serde_json::from_slice(&std::fs::read(descriptor).unwrap()).unwrap();
-        let socket = desc["socket"].as_str().unwrap();
+        let socket = fixture.storage.socket().expect("postgres fixture socket");
         let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
             .socket(socket)
             .port(5432)
             .username("postgres")
-            .database("auth_mcp_incremental_cover");
+            .database(fixture.storage.database());
         let pool = sqlx::PgPool::connect_with(options).await.unwrap();
         let proj = ProjectorRuntime::start_postgres_ephemeral(
             fixture.canonical.clone(),

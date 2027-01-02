@@ -61,7 +61,7 @@ async fn identity(
     )
 }
 async fn exercise(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "schedules").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
@@ -1131,7 +1131,7 @@ async fn postgres_schedule_claims_and_authority() {
 }
 
 async fn role_placement_scope_and_run_inspection_access(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "schedules_role_scope").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
@@ -2113,7 +2113,7 @@ async fn postgres_role_placement_scope_and_run_inspection_access() {
 }
 
 async fn terminal_slots_and_migrated_folds(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "schedule_civil_windows").await;
     let mode = AuthenticationMode::TrustedNone {
         owner: PrincipalId::from_bytes([177; 16]),
@@ -2662,7 +2662,7 @@ async fn postgres_terminal_slots_and_migrated_folds() {
 }
 
 async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let fixture = Fixture::new(pg, "schedules_pinned_cursors").await;
     let t0 = 1_767_225_600_000_i64; // 2026-01-01T00:00:00Z
     fixture.clock.0.store(t0, Ordering::SeqCst);
@@ -3304,7 +3304,7 @@ async fn postgres_pinned_schedule_cursors_and_control_next_slot() {
 }
 
 async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(pg, "schedules_instance_and_empty_read").await;
     let t0 = 1_767_225_600_000_i64;
     fixture.clock.0.store(t0, Ordering::SeqCst);
@@ -5253,6 +5253,7 @@ async fn postgres_delete_schedule_replay_survives_short_compact_retention() {
 }
 
 async fn filtered_revalidation_enforces_max_auth_spaces_budget(postgres: bool) {
+    let _kdf = KDF_TEST_SEMAPHORE.acquire().await.unwrap();
     let mut fixture = Fixture::new(postgres, "filtered_revalidation_budget").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service

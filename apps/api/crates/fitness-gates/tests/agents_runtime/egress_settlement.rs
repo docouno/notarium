@@ -188,7 +188,6 @@ async fn append_egress_entry(
 }
 
 async fn exercise(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let mut fixture = RuntimeFixture::open_named(pg, "egress_settlement").await;
     let shared = owner(&fixture.control, shared_history(&fixture).await).await;
     fixture.human = AccountContext::new(shared.auth().clone(), budget());

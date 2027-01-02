@@ -20,7 +20,6 @@ async fn postgres_project_abilities() {
 }
 
 async fn check(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let fixture = Box::pin(RuntimeFixture::open_named(pg, "project_abilities")).await;
     let ctx = fixture.personal_scope().await;
     let slug = fixture

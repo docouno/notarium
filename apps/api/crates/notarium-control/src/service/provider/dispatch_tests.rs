@@ -429,17 +429,12 @@ impl Setup {
         let other_store = if let Some(root) = &fixture.root {
             ControlStore::sqlite(&DataRoot::new(root)).await.unwrap()
         } else {
-            let value: Value = serde_json::from_slice(
-                &std::fs::read(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../../.artifacts/control-db-fixture/active.json"),
-                )
-                .unwrap(),
-            )
-            .unwrap();
             ControlStore::postgres(PostgresConfig::unix_socket(
-                PathBuf::from(value["socket"].as_str().unwrap()),
-                &format!("auth_{label}"),
+                fixture
+                    .socket()
+                    .expect("postgres fixture socket")
+                    .to_path_buf(),
+                fixture.database(),
                 "postgres",
             ))
             .await
@@ -762,7 +757,6 @@ fn completion_reply(kind: ProviderWireKind, mode: u8) -> Reply {
     }
 }
 async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let _network = crate::TEST_RESOURCE_LOCK.lock().await;
     let requests = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
     let seen = requests.clone();
@@ -1627,6 +1621,7 @@ async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
 }
 
 async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
+    let _network = crate::TEST_RESOURCE_LOCK.lock().await;
     let server = HttpsFixture::start(|_| {
         Reply::json(json!({
             "model": "fixture-embedding",

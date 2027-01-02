@@ -11,13 +11,11 @@ enum ReceiptForm {
 
 #[tokio::test]
 async fn sqlite_rollback_receipt_after_purging_a_skipped_note() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise(false).await;
 }
 
 #[tokio::test]
 async fn postgres_rollback_receipt_after_purging_a_skipped_note() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise(true).await;
 }
 

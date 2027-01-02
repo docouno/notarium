@@ -4,6 +4,10 @@
 //!
 //! Run with the checkout fixture launcher for a tree-attributed JSON report.
 
+#[path = "d3_benchmarks/budgets.rs"]
+mod budgets;
+#[path = "d3_benchmarks/chat_seed.rs"]
+mod chat_seed;
 #[path = "d3_benchmarks/folders.rs"]
 mod folders;
 #[path = "d3_benchmarks/interactive.rs"]
@@ -11,11 +15,18 @@ mod interactive;
 #[path = "d3_benchmarks/writer_samples.rs"]
 mod writer_samples;
 
+use budgets::{
+    D3Budgets, MoveFailure, PercentilesUs, WriterErrors, WriterRunMetrics, within_rollback_limit,
+};
+use chat_seed::{
+    CHAT_WINDOW, agent_run_ctx, build_owner_auth, fast_space_ctx, make_budget, next_mutation,
+    owner_auth, owner_ctx, random_16, seed_chat_windows,
+};
 use folders::{FolderSamples, Topology};
 use writer_samples::WriterEditSamples;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     sync::{
@@ -38,28 +49,27 @@ use notarium_control::{
     store::{ControlStore, PostgresConfig},
 };
 use notarium_core::{
-    auth::{ChatAudience, EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+    auth::{EngineAuthContext, SpaceKind},
     classes::DocClass,
     epoch::{DataRoot, EpochClassification, EpochReason, StorageEpochState},
     error::PortError,
     ids::{
-        AgentRunId, BackupId, ChatThreadId, CommandKey, ContentDigest, FolderId, GrantId,
-        HistoryIncarnation, InstallationId, LeaseEpoch, LineageEpoch, NoteId, PrincipalId,
-        RequestId, RevisionId, SpaceId, SpaceSeq, ThreadEntrySeq, ViewKey,
+        AgentRunId, BackupId, ChatThreadId, ContentDigest, FolderId, HistoryIncarnation,
+        InstallationId, LeaseEpoch, LineageEpoch, NoteId, PrincipalId, RevisionId, SpaceId,
+        SpaceSeq, ViewKey,
     },
     model::HistoryScope,
     patch::{CarrierEditOrigin, CarrierPatchPlan, CarrierSplice},
     ports::{
-        AppendChat, BackupParticipantPort, BoardGroupFieldKind, BoardMoveFacts, BoardMoveFactsSpec,
-        BoardMutationFactsProvider, BoardPlannerAuthority, CallBudget, Cancellation, ChatEntryKind,
-        ChatInputBody, ChatPort, ChatRead, ChatRunRequest, ChatThreadKind, ClaimChatRun,
-        ClaimChatRunOutcome, CreateChat, CreateNote, DeleteDisposition, DeleteNote, EditNote,
-        EmptyRootAuthorization, EvaluatedBoardGroup, EvaluatedBoardRow, FinishChatRunOutcome,
-        GetNote, GroupKey, MaintenanceContext, MoveBoardCard, MoveFolder, Mutation, NoteRevision,
-        NoteWritePort, PageLimit, PortFuture, Preconditions, RankExpectation, RankNeighbor,
-        SemanticPlacement, ServiceAuthority, ServicePurpose, SpaceContext, ViewRef,
+        BackupParticipantPort, BoardGroupFieldKind, BoardMoveFacts, BoardMoveFactsSpec,
+        BoardMutationFactsProvider, BoardPlannerAuthority, ChatEntryKind, ChatPort, ChatRead,
+        ChatThreadKind, CreateChat, CreateNote, DeleteDisposition, DeleteNote, EditNote,
+        EmptyRootAuthorization, EvaluatedBoardGroup, EvaluatedBoardRow, GetNote, GroupKey,
+        MaintenanceContext, MoveBoardCard, MoveFolder, NoteRevision, NoteWritePort, PageLimit,
+        PortFuture, RankExpectation, RankNeighbor, SemanticPlacement, ServiceAuthority,
+        ServicePurpose, SpaceContext, ViewRef,
     },
-    receipt::{CausalBasis, CommandIdentity, ReceiptSet},
+    receipt::{CausalBasis, ReceiptSet},
     span::{ByteSpan, CarrierByteSpan, CarrierUtf16Span, Utf16Span},
     value::ScalarValue,
 };
@@ -227,17 +237,6 @@ impl BenchFixtures {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct PercentilesUs {
-    samples: usize,
-    min_us: f64,
-    p50_us: f64,
-    p95_us: f64,
-    p99_us: f64,
-    max_us: f64,
-    mean_us: f64,
-}
-
 fn format_p95(value: Option<&PercentilesUs>) -> String {
     value.map_or_else(
         || "unavailable".to_owned(),
@@ -302,173 +301,6 @@ struct EnvironmentAttribution {
     smoke_mode: bool,
 }
 
-// Each operation and error code has one counter per start/finish phase. The workload
-// only transitions from warmup (0) to measurement (1) to drain (2).
-#[derive(Clone, Debug, Default, Serialize)]
-struct WriterErrors {
-    total: u64,
-    counts_by_code_and_phase: BTreeMap<&'static str, [[u64; 3]; 3]>,
-    examples: Vec<WriterErrorExample>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct WriterErrorExample {
-    worker: usize,
-    start_phase: usize,
-    finish_phase: usize,
-    elapsed_ns: u64,
-    code: &'static str,
-    detail: String,
-}
-
-impl WriterErrors {
-    const EXAMPLE_LIMIT: usize = 8;
-
-    fn record(
-        &mut self,
-        worker: usize,
-        start: u64,
-        finish: u64,
-        elapsed_ns: u64,
-        error: PortError,
-    ) {
-        let start_phase = start as usize;
-        let finish_phase = finish as usize;
-        let code = error.code();
-        self.total += 1;
-        self.counts_by_code_and_phase.entry(code).or_default()[start_phase][finish_phase] += 1;
-        if self.examples.len() < Self::EXAMPLE_LIMIT {
-            self.examples.push(WriterErrorExample {
-                worker,
-                start_phase,
-                finish_phase,
-                elapsed_ns,
-                code,
-                detail: MoveFailure::port("writer_profile", None, None, error).detail,
-            });
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[cfg_attr(test, derive(Default))]
-struct WriterRunMetrics {
-    run_index: usize,
-    concurrent_writers: usize,
-    concurrent_readers: usize,
-    warmup_secs: u64,
-    measured_secs: f64,
-    measured_mutations: u64,
-    unique_carrier_digests: usize,
-    measured_reads_completed: u64,
-    sqlite_writer_synchronous: i64,
-    sqlite_writer_journal_limit_before: i64,
-    sqlite_writer_journal_limit_after: i64,
-    sqlite_read_timeouts: u64,
-    max_reset_reader_gate_ns: u64,
-    reset_gate_overruns: u64,
-    throughput_mut_per_sec: f64,
-    leaked_sqlite_busy: u64,
-    writer_errors: u64,
-    reader_errors: u64,
-    failed_reads: WriterErrors,
-    failed_edits: WriterErrors,
-    admission_to_receipt: Option<PercentilesUs>,
-    all_measured_edit_attempts: Option<PercentilesUs>,
-    phase2_batch_commit: Option<PercentilesUs>,
-    phase2_batch_count: usize,
-    mean_batch_items: f64,
-}
-
-impl WriterRunMetrics {
-    fn met_targets(&self, writer_floor: u32) -> bool {
-        self.throughput_mut_per_sec > f64::from(writer_floor)
-            && self.reader_errors == 0
-            && self.writer_errors == 0
-            && self.leaked_sqlite_busy == 0
-            && self.measured_mutations > 0
-            && self.unique_carrier_digests as u64 == self.measured_mutations
-            && self.phase2_batch_count > 0
-            && (self.concurrent_readers == 0 || self.measured_reads_completed > 0)
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct D3Budgets {
-    #[serde(skip)]
-    tier: &'static str,
-    #[serde(rename = "sqlite_rollback_p95_limit_us")]
-    sqlite_us: u32,
-    #[serde(rename = "postgres_rollback_p95_limit_us")]
-    postgres_us: Option<u32>,
-    writer_throughput_floor_mut_per_sec: u32,
-    chat_read_p95_limit_us: u32,
-    sqlite_confirmed_pause_p95_limit_us: u32,
-    postgres_confirmed_pause_p95_limit_us: u32,
-}
-
-impl D3Budgets {
-    fn from_args(args: &[String]) -> Self {
-        let mut flags = args.iter().enumerate().filter(|(_, arg)| *arg == "--tier");
-        let selected = flags.next().map(|(index, _)| {
-            assert!(
-                flags.next().is_none()
-                    && !args.iter().any(|arg| matches!(
-                        arg.as_str(),
-                        "--smoke" | "--paired-only" | "--interactions" | "--interaction-series"
-                    )),
-                "--tier selects a full D3 series"
-            );
-            args.get(index + 1).expect("missing --tier value").as_str()
-        });
-        let default = Self {
-            tier: "default",
-            sqlite_us: 25_000,
-            postgres_us: None,
-            writer_throughput_floor_mut_per_sec: 500,
-            chat_read_p95_limit_us: 1_000,
-            sqlite_confirmed_pause_p95_limit_us: 1_000,
-            postgres_confirmed_pause_p95_limit_us: 3_500,
-        };
-        match selected {
-            None => default,
-            Some("high") => Self {
-                tier: "high",
-                sqlite_us: 15_000,
-                chat_read_p95_limit_us: 500,
-                postgres_confirmed_pause_p95_limit_us: 2_000,
-                ..default
-            },
-            Some("medium") => Self {
-                tier: "medium",
-                sqlite_us: 25_000,
-                postgres_us: None,
-                writer_throughput_floor_mut_per_sec: 400,
-                postgres_confirmed_pause_p95_limit_us: 3_500,
-                ..default
-            },
-            Some(_) => panic!("--tier expects high or medium"),
-        }
-    }
-
-    fn chat_read_passes(&self, p95_us: f64) -> bool {
-        p95_us < f64::from(self.chat_read_p95_limit_us)
-    }
-
-    fn confirmed_pause_passes(&self, backend: &str, p95_us: f64) -> bool {
-        let limit = match backend {
-            "sqlite_control_canonical" => self.sqlite_confirmed_pause_p95_limit_us,
-            "postgres16_control_canonical" => self.postgres_confirmed_pause_p95_limit_us,
-            _ => return false,
-        };
-        p95_us < f64::from(limit)
-    }
-}
-
-fn within_rollback_limit(p95_us: f64, limit_us: Option<u32>) -> bool {
-    limit_us.is_none_or(|limit| p95_us < f64::from(limit))
-}
-
 #[derive(Clone, Debug, Serialize)]
 struct RollbackProfileMetrics {
     backend: &'static str,
@@ -494,56 +326,6 @@ struct ChatReadProfileMetrics {
     min_parent_gaps_with_128_foreign_turns: usize,
     sql_writes_during_reads: u64,
     latency: PercentilesUs,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct MoveFailure {
-    stage: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    move_number: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    receipt_seq: Option<SpaceSeq>,
-    detail: String,
-}
-
-impl MoveFailure {
-    fn new(
-        stage: &'static str,
-        move_number: Option<usize>,
-        receipt_seq: Option<SpaceSeq>,
-        detail: String,
-    ) -> Self {
-        Self {
-            stage,
-            move_number,
-            receipt_seq,
-            detail,
-        }
-    }
-
-    fn port(
-        stage: &'static str,
-        move_number: Option<usize>,
-        receipt_seq: Option<SpaceSeq>,
-        err: PortError,
-    ) -> Self {
-        let code = err.code();
-        let detail = match err {
-            PortError::Domain(err) => format!("{code}: {err:?}"),
-            PortError::DeadlineExceeded(failure)
-            | PortError::Internal(failure)
-            | PortError::Unavailable(failure)
-            | PortError::Cancelled(failure) => {
-                format!(
-                    "{code}: {} ({:?}, {:?})",
-                    failure.diagnostic_ref().to_hex(),
-                    failure.effect(),
-                    failure.retry()
-                )
-            }
-        };
-        Self::new(stage, move_number, receipt_seq, detail)
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -614,130 +396,10 @@ struct D3BenchmarkReport {
 // Common helpers
 // ============================================================================
 
-fn fill_buffered_rng(dst: &mut [u8]) {
-    struct RngBuf {
-        buf: [u8; 512],
-        pos: usize,
-    }
-    thread_local! {
-        static RNG: std::cell::RefCell<RngBuf> = const {
-            std::cell::RefCell::new(RngBuf {
-                buf: [0u8; 512],
-                pos: 512,
-            })
-        };
-    }
-    RNG.with(|cell| {
-        let mut r = cell.borrow_mut();
-        let mut written = 0usize;
-        while written < dst.len() {
-            if r.pos >= r.buf.len() {
-                getrandom::fill(&mut r.buf).unwrap();
-                r.pos = 0;
-            }
-            let avail = r.buf.len() - r.pos;
-            let take = avail.min(dst.len() - written);
-            dst[written..written + take].copy_from_slice(&r.buf[r.pos..r.pos + take]);
-            r.pos += take;
-            written += take;
-        }
-    });
-}
-
-fn random_16() -> [u8; 16] {
-    let mut b = [0u8; 16];
-    fill_buffered_rng(&mut b);
-    b
-}
-
-fn make_budget() -> CallBudget {
-    CallBudget {
-        request: RequestId::from_bytes(random_16()),
-        remaining: Duration::from_secs(30),
-        cancellation: Cancellation::default(),
-    }
-}
-
 fn maintenance_ctx(purpose: ServicePurpose) -> MaintenanceContext {
     MaintenanceContext {
         authority: ServiceAuthority::admit(purpose),
         budget: make_budget(),
-    }
-}
-
-fn build_owner_auth(scope: &HistoryScope, principal: PrincipalId) -> EngineAuthContext {
-    owner_auth(scope, principal, DocClass::all(), false)
-}
-
-fn owner_auth(
-    scope: &HistoryScope,
-    principal: PrincipalId,
-    write_classes: BTreeSet<DocClass>,
-    management: bool,
-) -> EngineAuthContext {
-    let grant = SpaceGrant {
-        role: SpaceRole::Owner,
-        read_classes: DocClass::all(),
-        write_classes,
-        project_root: None,
-    };
-    let verified = VerifiedHuman::attest(
-        principal,
-        GrantId::from_bytes([7u8; 16]),
-        BTreeMap::from([(scope.space_id.clone(), grant)]),
-        true,
-    );
-    EngineAuthContext::for_human(verified.with_human_management(management))
-}
-
-fn fast_space_ctx(auth: &EngineAuthContext, scope: &HistoryScope) -> SpaceContext {
-    SpaceContext::new(auth.clone(), scope.clone(), make_budget()).expect("owner SpaceContext")
-}
-
-fn owner_ctx(scope: &HistoryScope, principal: PrincipalId) -> SpaceContext {
-    let auth = build_owner_auth(scope, principal);
-    fast_space_ctx(&auth, scope)
-}
-
-fn agent_run_ctx(base_human: &SpaceContext, run: AgentRunId) -> SpaceContext {
-    let auth = base_human
-        .auth()
-        .for_agent_run(
-            run,
-            base_human.scope().space_id.clone(),
-            ChatAudience::Personal,
-            base_human.auth().spaces().clone(),
-        )
-        .expect("for_agent_run");
-    SpaceContext::new(auth, base_human.scope().clone(), make_budget()).expect("run SpaceContext")
-}
-
-fn ordered_16() -> [u8; 16] {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let mut b = [0u8; 16];
-    fill_buffered_rng(&mut b[8..16]);
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let ms_be = ms.to_be_bytes();
-    b[0..6].copy_from_slice(&ms_be[2..8]);
-    let s = (SEQ.fetch_add(1, Ordering::Relaxed) as u16).to_be_bytes();
-    b[6..8].copy_from_slice(&s);
-    b
-}
-
-fn next_mutation<T>(scope: &HistoryScope, actor: &PrincipalId, input: T) -> Mutation<T> {
-    let kb = ordered_16();
-    Mutation {
-        identity: CommandIdentity {
-            scope: scope.clone(),
-            actor: actor.clone(),
-            key: CommandKey::from_bytes(kb),
-            hash: ContentDigest::from_bytes(*blake3::hash(&kb).as_bytes()),
-        },
-        preconditions: Preconditions::default(),
-        input,
     }
 }
 
@@ -1695,119 +1357,6 @@ async fn observed_row_writes(store: &CanonicalStore) -> Result<u64, PortError> {
             .await?,
     )
     .expect("write counter is nonnegative"))
-}
-
-const CHAT_WINDOW: usize = 50;
-
-// Remember the expected parent path from append receipts before any reads.
-// Rotating runs of 16 on nine branches leave 128 foreign turns in each gap.
-async fn seed_chat_windows(
-    store: &CanonicalStore,
-    scope: &HistoryScope,
-    owner: &PrincipalId,
-    thread: &ChatThreadId,
-    turns: usize,
-    branches: usize,
-) -> Vec<VecDeque<ThreadEntrySeq>> {
-    let mut windows = vec![VecDeque::with_capacity(CHAT_WINDOW); branches];
-    for turn in 0..turns {
-        let branch = (turn.saturating_sub(CHAT_WINDOW) / 16) % branches;
-        let parent = windows[branch]
-            .back()
-            .copied()
-            .unwrap_or(ThreadEntrySeq::ZERO);
-        let human_ctx = owner_ctx(scope, owner.clone());
-        let result = if turn % 2 == 0 {
-            store
-                .append_chat(
-                    human_ctx,
-                    next_mutation(
-                        scope,
-                        owner,
-                        AppendChat {
-                            tool_calls: Vec::new(),
-                            compacts_through: None,
-                            egress_delta: None,
-                            interruption: None,
-                            proposed_diff: None,
-                            proposed_effect: None,
-                            thread: thread.clone(),
-                            parent,
-                            kind: ChatEntryKind::Human,
-                            body: ChatInputBody::Text(format!("turn {turn}")),
-                            referenced_notes: Vec::new(),
-                            tainted: false,
-                        },
-                    ),
-                )
-                .await
-                .unwrap()
-        } else {
-            let run_id = AgentRunId::from_bytes(ordered_16());
-            let run_ctx = agent_run_ctx(&human_ctx, run_id.clone());
-            let claimed = store
-                .claim_active_run(
-                    run_ctx.clone(),
-                    ClaimChatRun {
-                        thread: thread.clone(),
-                        run: run_id.clone(),
-                        expected_leaf: parent,
-                        previous_run: None,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(claimed, ClaimChatRunOutcome::Claimed);
-            let appended = store
-                .append_chat(
-                    run_ctx.clone(),
-                    next_mutation(
-                        scope,
-                        owner,
-                        AppendChat {
-                            tool_calls: Vec::new(),
-                            compacts_through: None,
-                            egress_delta: None,
-                            interruption: None,
-                            proposed_diff: None,
-                            proposed_effect: None,
-                            thread: thread.clone(),
-                            parent,
-                            kind: ChatEntryKind::Model,
-                            body: ChatInputBody::Text(format!("turn {turn}")),
-                            referenced_notes: Vec::new(),
-                            tainted: false,
-                        },
-                    ),
-                )
-                .await
-                .unwrap();
-            let finished = store
-                .finish_run_if_queue_empty(
-                    run_ctx,
-                    ChatRunRequest {
-                        thread: thread.clone(),
-                        expected_run: run_id,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(finished.outcome, FinishChatRunOutcome::Cleared);
-            appended
-        };
-        let paths = if turn < CHAT_WINDOW {
-            0..branches
-        } else {
-            branch..branch + 1
-        };
-        for path in &mut windows[paths] {
-            if path.len() == CHAT_WINDOW {
-                path.pop_front();
-            }
-            path.push_back(result.value.seq);
-        }
-    }
-    windows
 }
 
 async fn run_chat_read_benchmarks_for_store(
@@ -3558,227 +3107,4 @@ async fn d3(budgets: D3Budgets) {
     };
 
     write_report(&report, &out_file, met_targets);
-}
-
-#[cfg(test)]
-mod rollback_budget_tests {
-    use super::*;
-
-    #[test]
-    fn rollback_limits_are_strict_and_selected_explicitly() {
-        for (selected, name, sqlite, postgres) in [
-            (None, "default", 25_000, None),
-            (Some("high"), "high", 15_000, None),
-            (Some("medium"), "medium", 25_000, None),
-        ] {
-            let args = selected.map_or_else(Vec::new, |tier| vec!["--tier".into(), tier.into()]);
-            let budgets = D3Budgets::from_args(&args);
-            assert_eq!(
-                (budgets.tier, budgets.sqlite_us, budgets.postgres_us),
-                (name, sqlite, postgres)
-            );
-            assert!(within_rollback_limit(
-                f64::from(budgets.sqlite_us) - 0.001,
-                Some(budgets.sqlite_us)
-            ));
-            assert!(!within_rollback_limit(
-                f64::from(budgets.sqlite_us),
-                Some(budgets.sqlite_us)
-            ));
-            assert!(within_rollback_limit(50_000.0, budgets.postgres_us));
-            let serialized = serde_json::to_value(&budgets).expect("serialize D3Budgets");
-            assert_eq!(serialized["sqlite_rollback_p95_limit_us"], sqlite);
-            assert!(serialized["postgres_rollback_p95_limit_us"].is_null());
-        }
-    }
-
-    #[tokio::test]
-    async fn chat_seeding_builds_branched_human_and_model_turns() {
-        let dir = std::env::temp_dir().join(format!(
-            "notarium-d3-chat-seed-test-{}",
-            hex::encode(random_16())
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let cfg = CanonicalConfig::local_default(
-            InstallationId::from_bytes(random_16()),
-            DataRoot::new(&dir),
-        );
-        let (store, runtime) = CanonicalRuntime::open(cfg)
-            .await
-            .expect("open sqlite store");
-        let owner = PrincipalId::from_bytes([0x61; 16]);
-        let space = store
-            .create_space(CreateSpaceSpec {
-                space_id: SpaceId::from_bytes([0x62; 16]),
-                incarnation: HistoryIncarnation::from_bytes([0x63; 16]),
-                root_folder_id: FolderId::from_bytes([0x64; 16]),
-                slug: "d3-chat-seed-test".to_owned(),
-                kind: SpaceKind::Personal,
-                owner: owner.clone(),
-                active_epoch: LeaseEpoch::new(1).unwrap(),
-                initial_last_seq: SpaceSeq::ZERO,
-                created_at: None,
-            })
-            .await
-            .unwrap();
-        let thread = ChatThreadId::from_bytes([0x65; 16]);
-        store
-            .create_chat(
-                owner_ctx(&space.scope, owner.clone()),
-                next_mutation(
-                    &space.scope,
-                    &owner,
-                    CreateChat {
-                        thread: thread.clone(),
-                        kind: ChatThreadKind::Personal,
-                        owner: owner.clone(),
-                        project_folder: None,
-                        title: "seed-test".to_owned(),
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        let windows = seed_chat_windows(&store, &space.scope, &owner, &thread, 100, 3).await;
-        assert_eq!(windows.len(), 3);
-        let mut distinct_leaves = std::collections::BTreeSet::new();
-        let mut roots = std::collections::BTreeSet::new();
-        let mut branch_sets: Vec<(ThreadEntrySeq, std::collections::BTreeSet<ThreadEntrySeq>)> =
-            Vec::new();
-        let mut union_seqs = std::collections::BTreeSet::new();
-        let full_limit = PageLimit::new(200).unwrap();
-        for window in &windows {
-            assert_eq!(window.len(), CHAT_WINDOW);
-            let leaf = *window.back().unwrap();
-            assert!(
-                distinct_leaves.insert(leaf),
-                "each seeded branch must terminate at a distinct leaf"
-            );
-            let full_branch = store
-                .read_chat(
-                    owner_ctx(&space.scope, owner.clone()),
-                    ChatRead {
-                        thread: thread.clone(),
-                        leaf,
-                        before: None,
-                        after: None,
-                        max_entries: full_limit,
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(full_branch.entries.len() >= CHAT_WINDOW);
-            let tail: Vec<_> = full_branch
-                .entries
-                .iter()
-                .rev()
-                .take(CHAT_WINDOW)
-                .rev()
-                .map(|e| e.seq)
-                .collect();
-            assert!(
-                tail.iter().copied().eq(window.iter().copied()),
-                "stored branch tail must match seeded window"
-            );
-            // Verify contiguous parent links and record common root ancestor.
-            assert_eq!(full_branch.entries[0].parent, None);
-            roots.insert(full_branch.entries[0].seq);
-            for pair in full_branch.entries.windows(2) {
-                assert_eq!(
-                    pair[1].parent,
-                    Some(pair[0].seq),
-                    "branch entries must form a valid parent chain"
-                );
-            }
-            assert!(
-                full_branch
-                    .entries
-                    .iter()
-                    .any(|e| matches!(e.kind, ChatEntryKind::Human)),
-                "seeded branch must contain Human entries"
-            );
-            assert!(
-                full_branch
-                    .entries
-                    .iter()
-                    .any(|e| matches!(e.kind, ChatEntryKind::Model)),
-                "seeded branch must contain Model entries"
-            );
-            let seqs: std::collections::BTreeSet<_> =
-                full_branch.entries.iter().map(|e| e.seq).collect();
-            union_seqs.extend(seqs.iter().copied());
-            branch_sets.push((leaf, seqs));
-        }
-        assert_eq!(
-            roots.len(),
-            1,
-            "all seeded branches must share a single common root ancestor"
-        );
-        // Verify true tree branching (not sliding windows over a single linear chain):
-        // no branch leaf may appear inside any other branch, and the union covers all 100 entries.
-        for (i, (leaf, _)) in branch_sets.iter().enumerate() {
-            for (j, (_, other_seqs)) in branch_sets.iter().enumerate() {
-                if i != j {
-                    assert!(
-                        !other_seqs.contains(leaf),
-                        "branch {i} leaf {leaf:?} must not be an ancestor inside branch {j}"
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            union_seqs.len(),
-            100,
-            "union across all 3 seeded branches must cover all 100 entries"
-        );
-        for (i, (_, seqs)) in branch_sets.iter().enumerate() {
-            assert!(
-                seqs.len() < union_seqs.len(),
-                "branch {i} length ({}) must be strictly smaller than total seeded entries ({})",
-                seqs.len(),
-                union_seqs.len()
-            );
-        }
-        runtime.shutdown().await.unwrap();
-        let _ = fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn full_series_checks_strict_writer_chat_and_pause_limits() {
-        for (selected, writer_floor, chat_us, pg_pause_us) in [
-            (None, 500, 1_000, 3_500),
-            (Some("high"), 500, 500, 2_000),
-            (Some("medium"), 400, 1_000, 3_500),
-        ] {
-            let args = selected.map_or_else(Vec::new, |tier| vec!["--tier".into(), tier.into()]);
-            let budgets = D3Budgets::from_args(&args);
-            assert_eq!(budgets.writer_throughput_floor_mut_per_sec, writer_floor);
-            let mut run = WriterRunMetrics {
-                concurrent_readers: 200,
-                measured_reads_completed: 1,
-                measured_mutations: 1,
-                unique_carrier_digests: 1,
-                phase2_batch_count: 1,
-                throughput_mut_per_sec: f64::from(writer_floor),
-                ..Default::default()
-            };
-            assert!(!run.met_targets(budgets.writer_throughput_floor_mut_per_sec));
-            run.throughput_mut_per_sec += 0.001;
-            assert!(run.met_targets(budgets.writer_throughput_floor_mut_per_sec));
-            run.reader_errors = 1;
-            assert!(!run.met_targets(budgets.writer_throughput_floor_mut_per_sec));
-            run.reader_errors = 0;
-            run.measured_reads_completed = 0;
-            assert!(!run.met_targets(budgets.writer_throughput_floor_mut_per_sec));
-            assert!(budgets.chat_read_passes(f64::from(chat_us) - 0.001));
-            assert!(!budgets.chat_read_passes(f64::from(chat_us)));
-            for (backend, limit) in [
-                ("sqlite_control_canonical", 1_000),
-                ("postgres16_control_canonical", pg_pause_us),
-            ] {
-                assert!(budgets.confirmed_pause_passes(backend, f64::from(limit) - 0.001));
-                assert!(!budgets.confirmed_pause_passes(backend, f64::from(limit)));
-            }
-            assert!(!budgets.confirmed_pause_passes("unknown", 0.0));
-        }
-    }
 }

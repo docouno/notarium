@@ -29,7 +29,6 @@ async fn settled(setup: &mut Setup, count: i64) {
     .unwrap();
 }
 async fn lifecycle(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let _network = crate::TEST_RESOURCE_LOCK.lock().await;
     let entered = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
