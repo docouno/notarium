@@ -15,14 +15,82 @@ use notarium_core::{
 use sqlx::Connection;
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
-pub static AUTH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const PG_TEST_MAX_CONCURRENT: usize = 6;
+
+/// Bounds concurrent PostgreSQL fixture databases inside one test binary so
+/// parallel connection pools stay well below `max_connections` in
+/// `scripts/control-db-fixture.sh`.
+static PG_TEST_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PG_TEST_MAX_CONCURRENT);
+
+/// Bounds concurrent password-KDF tests inside one test binary so parallel
+/// Argon2id (1 credit) and scrypt (2 credits) calls never exceed production
+/// `password::ADMISSION = 4` (`2 * 2 = 4`).
+///
+/// Encapsulated inside `Fixture::open` so lock ordering is always strictly
+/// `KDF_TEST_SEMAPHORE -> PG_TEST_SEMAPHORE` (and inverse drop order on unwind).
+static KDF_TEST_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn process_nonce() -> u64 {
+    static PROCESS_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PROCESS_NONCE.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("fixture nonce entropy");
+        u64::from_le_bytes(bytes)
+    })
+}
+
+fn validate_fixture_label(label: &str) {
+    assert!(
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid fixture label: {label:?}"
+    );
+}
+
+pub fn format_postgres_database_name(label: &str, nonce: u64, seq: u64) -> String {
+    const PREFIX: &str = "auth_";
+    const PG_MAX_IDENT_BYTES: usize = 63;
+    validate_fixture_label(label);
+    let suffix = format!("_{nonce:016x}_{seq}");
+    let max_label_len = PG_MAX_IDENT_BYTES
+        .checked_sub(PREFIX.len() + suffix.len())
+        .expect("postgres fixture suffix exceeds 63-byte identifier limit");
+    assert!(
+        max_label_len > 0,
+        "postgres fixture label prefix must remain non-empty"
+    );
+    let prefix_len = label.len().min(max_label_len);
+    // Labels are validated ASCII-only above, so byte slicing is valid UTF-8.
+    let database = format!("{PREFIX}{}{suffix}", &label[..prefix_len]);
+    assert!(database.len() <= PG_MAX_IDENT_BYTES);
+    assert!(
+        database
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+    database
+}
+
+pub fn next_postgres_database_name(label: &str) -> String {
+    format_postgres_database_name(
+        label,
+        process_nonce(),
+        FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed),
+    )
+}
 
 pub fn project_info(folder: FolderRef, name: &str, slug: impl Into<String>) -> ProjectInfo {
     let project_slug = slug.into();
@@ -947,11 +1015,53 @@ pub struct Fixture {
     pub root: Option<PathBuf>,
     socket: Option<PathBuf>,
     admin: Option<sqlx::PgConnection>,
-    database: String,
+    database: Option<String>,
+    // Keep semaphore permits last: Rust drops struct fields in declaration
+    // order, so `store`, `observer`, and `admin` close before releasing the
+    // PostgreSQL slot, and `_pg_permit` releases before `_kdf_permit` (exact
+    // inverse of `KDF -> PG` acquisition order) even when unwinding on panic.
+    _pg_permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    _kdf_permit: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 impl Fixture {
+    #[allow(
+        dead_code,
+        reason = "only non-KDF integration suites open a fixture without KDF admission"
+    )]
     pub async fn new(pg: bool, label: &str) -> Self {
-        let (store, observer, root, socket, admin, database) = if pg {
+        Self::open(pg, label, false, 1).await
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only password-KDF integration suites acquire KDF admission"
+    )]
+    pub async fn new_with_kdf(pg: bool, label: &str) -> Self {
+        Self::open(pg, label, true, 1).await
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only multi-stack PostgreSQL suites reserve extra PG slots"
+    )]
+    pub async fn new_with_pg_slots(pg: bool, label: &str, pg_slots: u32) -> Self {
+        Self::open(pg, label, false, pg_slots).await
+    }
+
+    async fn open(pg: bool, label: &str, kdf: bool, pg_slots: u32) -> Self {
+        validate_fixture_label(label);
+        assert!(
+            pg_slots >= 1
+                && usize::try_from(pg_slots).is_ok_and(|slots| slots <= PG_TEST_MAX_CONCURRENT),
+            "postgres fixture pg_slots {pg_slots} must be within 1..={PG_TEST_MAX_CONCURRENT}"
+        );
+        let kdf_permit = if kdf {
+            Some(KDF_TEST_SEMAPHORE.acquire().await.unwrap())
+        } else {
+            None
+        };
+        let (store, observer, root, socket, admin, database, pg_permit) = if pg {
+            let pg_permit = PG_TEST_SEMAPHORE.acquire_many(pg_slots).await.unwrap();
             let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../../.artifacts/control-db-fixture/active.json");
             let descriptor: serde_json::Value =
@@ -963,12 +1073,7 @@ impl Fixture {
                 .username("postgres")
                 .database("postgres");
             let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
-            let database = format!("auth_{label}");
-            assert!(
-                database
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'_')
-            );
+            let database = next_postgres_database_name(label);
             sqlx::QueryBuilder::<sqlx::Postgres>::new("CREATE DATABASE ")
                 .push(&database)
                 .build()
@@ -995,17 +1100,18 @@ impl Fixture {
                 None,
                 Some(socket),
                 Some(admin),
-                database,
+                Some(database),
+                Some(pg_permit),
             )
         } else {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root =
+            let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let parent =
                 PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("use pinned runner"))
-                    .join(format!("control-tests/auth-{label}-{unique}"));
-            std::fs::create_dir_all(root.join("v1")).unwrap();
+                    .join("control-tests");
+            std::fs::create_dir_all(&parent).unwrap();
+            let root = parent.join(format!("auth-{label}-{:016x}-{seq}", process_nonce()));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(root.join("v1")).unwrap();
             let store = ControlStore::sqlite(&DataRoot::new(&root)).await.unwrap();
             let mut observer = sqlx::SqliteConnection::connect(&format!(
                 "sqlite:{}",
@@ -1023,7 +1129,8 @@ impl Fixture {
                 Some(root),
                 None,
                 None,
-                String::new(),
+                None,
+                None,
             )
         };
         let mut result = Self {
@@ -1036,11 +1143,29 @@ impl Fixture {
             catalog: Arc::default(),
             revoker: Arc::default(),
             clock: Arc::default(),
+            _pg_permit: pg_permit,
+            _kdf_permit: kdf_permit,
         };
         // The composition fixture owns paired-root publication. Auth never
         // infers readiness from an empty control schema.
         result.observer.execute("INSERT INTO v1_storage_epoch(singleton,epoch_version,state,installation_id) VALUES(1,1,'ready','install_01010101010101010101010101010101')").await;
         result
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only tests opening extra connections to the fixture database call this"
+    )]
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only tests opening extra connections to the fixture socket call this"
+    )]
+    pub fn socket(&self) -> Option<&Path> {
+        self.socket.as_deref()
     }
     pub async fn service(
         &self,
@@ -1119,20 +1244,18 @@ impl Fixture {
     pub async fn set_postgres_default_repeatable_read(&mut self) {
         let admin = self.admin.as_mut().expect("postgres fixture");
         let socket = self.socket.clone().expect("postgres socket");
+        let database = self.database.as_deref().expect("postgres database");
         sqlx::QueryBuilder::<sqlx::Postgres>::new("ALTER DATABASE ")
-            .push(&self.database)
+            .push(database)
             .push(" SET default_transaction_isolation = 'repeatable read'")
             .build()
             .execute(admin)
             .await
             .unwrap();
-        let next = ControlStore::postgres(PostgresConfig::unix_socket(
-            socket,
-            &self.database,
-            "postgres",
-        ))
-        .await
-        .unwrap();
+        let next =
+            ControlStore::postgres(PostgresConfig::unix_socket(socket, database, "postgres"))
+                .await
+                .unwrap();
         let old = std::mem::replace(&mut self.store, next);
         old.close().await;
     }
@@ -1143,13 +1266,14 @@ impl Fixture {
         if let Some(root) = self.root {
             std::fs::remove_dir_all(root).unwrap();
         }
-        if let Some(admin) = &mut self.admin {
+        if let (Some(mut admin), Some(database)) = (self.admin.take(), self.database.as_deref()) {
             sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP DATABASE ")
-                .push(&self.database)
+                .push(database)
                 .build()
-                .execute(admin)
+                .execute(&mut admin)
                 .await
                 .unwrap();
+            admin.close().await.unwrap();
         }
     }
 }

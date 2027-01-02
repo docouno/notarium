@@ -138,19 +138,21 @@ async fn exercise(pg: bool) {
     let root = DataRoot::new(&path);
     let mut cfg = CanonicalConfig::local_default(InstallationId::from_bytes([1; 16]), root);
     if pg {
-        let descriptor = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../.artifacts/control-db-fixture/active.json");
-        let json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(descriptor).unwrap()).unwrap();
         cfg.sql = SqlBackendConfig::postgres_default(
             PgConnectConfig {
                 transport: PgTransport::UnixSocket {
-                    socket_dir: PathBuf::from(json["socket"].as_str().unwrap()),
+                    socket_dir: fixture
+                        .socket()
+                        .expect("postgres fixture socket")
+                        .to_path_buf(),
                     port: 5432,
                 },
                 username: "postgres".into(),
                 password: String::new(),
-                database: "auth_canonical_catalog".into(),
+                database: fixture
+                    .database()
+                    .expect("postgres fixture database")
+                    .to_owned(),
             },
             "v1_canonical",
         );

@@ -36,13 +36,11 @@ const CATEGORIES: [&str; 9] = [
 
 #[tokio::test]
 async fn sqlite_keeper_turn_reconsent() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise(false).await;
 }
 
 #[tokio::test]
 async fn postgres_keeper_turn_reconsent() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise(true).await;
 }
 

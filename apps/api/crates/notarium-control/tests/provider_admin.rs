@@ -21,8 +21,7 @@ use std::sync::Arc;
 use support::*;
 
 async fn administration(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(pg, "provider_admin").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "provider_admin").await;
     let keys = keyring(&mut fixture).await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = control

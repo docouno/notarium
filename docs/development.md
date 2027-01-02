@@ -159,27 +159,35 @@ the code jobs. The allowlist covers `docs/**`, `README.md`, `AGENTS.md`, and
 `LICENSE`. Every push and every other PR runs the full workflow.
 
 - `node` checks, tests and builds the four Node components in their workspace.
-- `api-check` checks Rust formatting, lints all targets and runs
+- `api-check` runs the CI script unit tests, checks Rust formatting, lints all
+  workspace targets (including `fitness-gates/storage-bench` and
+  `notarium-collab/collab-bench` in a workspace-unified pass), and runs
   `make build app=api`.
-- `api-discovery` enumerates tests across the Cargo workspace and rejects
-  ignored tests. It runs independently of lint and the build.
-- Five `api-test` shards run the offline Rust tests with isolated fixture
-  stacks. Each workspace crate belongs to exactly one shard. The platform
-  shard also runs all workspace doc tests. [Shard manifest](../scripts/ci-api-shards.json)
+- Six `api-test` shards (`control`, `canonical`, `projections`, `engine`,
+  `platform`, `fitness`) run the offline Rust tests with isolated fixture
+  stacks. Each workspace crate belongs to exactly one shard. Before executing
+  its compiled test binaries, each shard enumerates them with `--list` and
+  `--list --ignored` and fails closed if any test is ignored or zero tests are
+  found. The `fitness` shard also builds the workspace binaries and executes
+  `--workspace --doc` in a single pass, failing closed if any doc-test fails,
+  is ignored, or if zero doc-tests run.
+  [Shard manifest](../scripts/ci-api-shards.json)
 - The required `verify` job passes only when the planning job and all required
-  jobs succeed, or when planning confirms a docs-only PR and all code jobs
-  were skipped. For a code run, it also checks the latest result of each shard
-  through the GitHub Actions jobs API.
+  jobs (`node`, `api-check`, `api-test`) succeed, or when planning confirms a
+  docs-only PR and all code jobs were skipped. For a code run, it also checks
+  the latest result of each shard through the GitHub Actions jobs API.
 
 CI caches Node and Rust tooling separately. Only `api-check` saves the pruned
-Cargo dependency artifacts, which the shards can restore. The desktop image, storage fixture images and ONNX Runtime test library have
-separate recipe-keyed caches. The Rust check and discovery jobs set
-`NOTARIUM_SKIP_API_FIXTURES=1` on `make setup app=api` to omit fixture images
-and the ONNX Runtime test library. Test runs require the regular setup.
+Cargo dependency artifacts, which the shards can restore. The desktop image,
+storage fixture images and ONNX Runtime test library have separate recipe-keyed
+caches. The `api-check` job sets `NOTARIUM_SKIP_API_FIXTURES=1` on
+`make setup app=api` to omit fixture images and the ONNX Runtime test library.
+Test runs require the regular setup.
 
-Shard builds include the storage and search test-support features enabled by
-the full workspace. When changing Cargo features or shard membership, compare
-the test executables with those selected by `cargo test --workspace --no-run`.
+Shard builds derive and enable all workspace dev-dependency `test-support`
+features uniformly so feature unification matches `cargo test --workspace --no-run`. When changing
+Cargo features or shard membership, compare the test executables with those
+selected by `cargo test --workspace --no-run`.
 
 After making changes, run `make setup`, `make check`, `make test`, and
 `make build` locally. To reproduce one CI shard after setup, run

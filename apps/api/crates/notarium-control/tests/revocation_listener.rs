@@ -15,22 +15,20 @@ use notarium_core::{
     },
 };
 use sqlx::{Connection, postgres::PgPoolOptions};
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 use support::*;
 
-async fn connect_listener_pool(database: &str) -> sqlx::PgPool {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../.artifacts/control-db-fixture/active.json");
-    let descriptor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(file).expect("run with database fixture")).unwrap();
-    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
-    let options = sqlx::postgres::PgConnectOptions::new()
-        .socket(&socket)
+fn pg_options(fixture: &Fixture) -> sqlx::postgres::PgConnectOptions {
+    sqlx::postgres::PgConnectOptions::new()
+        .socket(fixture.socket().expect("postgres fixture socket"))
         .username("postgres")
-        .database(database);
+        .database(fixture.database().expect("postgres fixture database"))
+}
+
+async fn connect_listener_pool(fixture: &Fixture, max_connections: u32) -> sqlx::PgPool {
     PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
+        .max_connections(max_connections)
+        .connect_with(pg_options(fixture))
         .await
         .unwrap()
 }
@@ -64,10 +62,36 @@ where
     }
 }
 
+async fn close_after_listener_drain(mut fixture: Fixture) {
+    // `spawn_pg_revocation_listener_with_fallback` spawns detached `UNLISTEN *`
+    // cleanup on `PgListener::drop` when `shutdown` is already cancelled; wait
+    // for those backends to exit this database before `DROP DATABASE`.
+    fixture.store.clone().close().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let others = fixture
+            .observer
+            .count(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid()",
+            )
+            .await;
+        if others == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {others} lingering PG backend(s) before DROP DATABASE"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    fixture.close().await;
+}
+
 #[tokio::test]
 async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(true, "pg_revocation_listener").await;
+    let fixture = Fixture::new_with_kdf(true, "pg_revocation_listener").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
         .bootstrap(
@@ -93,7 +117,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         other => panic!("expected session credential, got {other:?}"),
     };
 
-    let listener_pool = connect_listener_pool("auth_pg_revocation_listener").await;
+    let listener_pool = connect_listener_pool(&fixture, 4).await;
     let secondary = CancellationRegistry::new();
     let shutdown = Cancellation::default();
     // Use a 1-hour fallback interval so step 2 proves live PostgreSQL `LISTEN/NOTIFY`
@@ -171,19 +195,9 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         .await
         .unwrap();
 
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../.artifacts/control-db-fixture/active.json");
-    let descriptor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
-    let mut killer = sqlx::PgConnection::connect_with(
-        &sqlx::postgres::PgConnectOptions::new()
-            .socket(&socket)
-            .username("postgres")
-            .database("auth_pg_revocation_listener"),
-    )
-    .await
-    .unwrap();
+    let mut killer = sqlx::PgConnection::connect_with(&pg_options(&fixture))
+        .await
+        .unwrap();
 
     let listener_pids: Vec<i32> = sqlx::query_scalar(
         "SELECT pid FROM pg_stat_activity
@@ -274,14 +288,9 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         "expected a reconnected LISTEN backend for phase B"
     );
 
-    let mut locker = sqlx::PgConnection::connect_with(
-        &sqlx::postgres::PgConnectOptions::new()
-            .socket(&socket)
-            .username("postgres")
-            .database("auth_pg_revocation_listener"),
-    )
-    .await
-    .unwrap();
+    let mut locker = sqlx::PgConnection::connect_with(&pg_options(&fixture))
+        .await
+        .unwrap();
     sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
     sqlx::query("LOCK TABLE v1_control.revocation_events IN ACCESS EXCLUSIVE MODE")
         .execute(&mut locker)
@@ -310,7 +319,9 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         let blocked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks l
              JOIN pg_class c ON c.oid = l.relation
-             WHERE c.relname = 'revocation_events' AND NOT l.granted",
+             WHERE c.relname = 'revocation_events'
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND NOT l.granted",
         )
         .fetch_one(&mut killer)
         .await
@@ -357,7 +368,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     .await
     .unwrap();
     sqlx::query("COMMIT").execute(&mut locker).await.unwrap();
-    drop(locker);
+    locker.close().await.unwrap();
 
     // 4. After reconnect + catch-up restores health, registering with an older
     //    authority version (< 5) must be cancelled immediately because catch-up
@@ -409,13 +420,12 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     killer.close().await.unwrap();
     listener_pool.close().await;
     drop(control);
-    fixture.close().await;
+    close_after_listener_drain(fixture).await;
 }
 
 #[tokio::test]
 async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_on_close() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(true, "pg_revocation_listener_single").await;
+    let fixture = Fixture::new_with_kdf(true, "pg_revocation_listener_single").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
         .bootstrap(
@@ -440,20 +450,7 @@ async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_
         other => panic!("expected session credential, got {other:?}"),
     };
 
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../.artifacts/control-db-fixture/active.json");
-    let descriptor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(file).expect("run with database fixture")).unwrap();
-    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
-    let options = sqlx::postgres::PgConnectOptions::new()
-        .socket(&socket)
-        .username("postgres")
-        .database("auth_pg_revocation_listener_single");
-    let single_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let single_pool = connect_listener_pool(&fixture, 1).await;
 
     let secondary = CancellationRegistry::new();
     let shutdown = Cancellation::default();
@@ -518,15 +515,14 @@ async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_
     );
 
     drop(control);
-    fixture.close().await;
+    close_after_listener_drain(fixture).await;
 }
 
 #[tokio::test]
 async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_even_when_seen() {
     use notarium_control::REVOCATION_PG_CHANNEL;
 
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(true, "pg_revocation_listener_reject_legacy").await;
+    let fixture = Fixture::new_with_kdf(true, "pg_revocation_listener_reject_legacy").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
         .bootstrap(
@@ -542,7 +538,7 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
         .await
         .unwrap();
     let principal_selector = RevocationSelector::Principal(boot.account.id.clone());
-    let pool = connect_listener_pool("auth_pg_revocation_listener_reject_legacy").await;
+    let pool = connect_listener_pool(&fixture, 4).await;
 
     // 1. Live NOTIFY with legacy 12-char, legacy 16-hex event_id, authority_version = 0
     //    (with a valid v1 RequestId), missing/wrong schema version, or legacy selector ID
@@ -817,5 +813,5 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
 
     pool.close().await;
     drop(control);
-    fixture.close().await;
+    close_after_listener_drain(fixture).await;
 }

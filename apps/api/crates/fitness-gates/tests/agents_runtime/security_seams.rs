@@ -25,13 +25,11 @@ use super::{
 
 #[tokio::test]
 async fn sqlite_security_seams_collab_ttfb_and_orphan_recovery() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_security_seams_collab_ttfb_and_orphan_recovery() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(true)).await;
 }
 

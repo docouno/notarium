@@ -42,13 +42,11 @@ yPC8DpksHoMx+2Y=\n\
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_encrypted_note_zero_leak_across_mcp_and_proposals() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_encrypted_note_zero_leak(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_encrypted_note_zero_leak_across_mcp_and_proposals() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_encrypted_note_zero_leak(true).await;
 }
 
@@ -471,13 +469,11 @@ async fn exercise_encrypted_note_zero_leak(pg: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_shared_space_proposals_indirect_abilities_and_viewer_logout() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_shared_proposals_abilities_and_viewer_logout(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_shared_space_proposals_indirect_abilities_and_viewer_logout() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_shared_proposals_abilities_and_viewer_logout(true).await;
 }
 
@@ -1347,13 +1343,11 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_ability_and_mcp_review_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_ability_and_mcp_review_regressions(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_ability_and_mcp_review_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_ability_and_mcp_review_regressions(true).await;
 }
 
@@ -2806,13 +2800,11 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_external_mcp_post_read_revocation_and_rollback_guard() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_external_mcp_post_read_revocation_and_rollback_guard(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_external_mcp_post_read_revocation_and_rollback_guard() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_external_mcp_post_read_revocation_and_rollback_guard(true).await;
 }
 
@@ -3494,13 +3486,11 @@ async fn exercise_external_mcp_post_read_revocation_and_rollback_guard(pg: bool)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_mcp_ability_preview_and_keeper_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_mcp_ability_preview_and_keeper_regressions(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_mcp_ability_preview_and_keeper_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_mcp_ability_preview_and_keeper_regressions(true)).await;
 }
 
@@ -4921,13 +4911,11 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_provider_cursor_role_replay_and_handoff_slot_bounds() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_provider_cursor_role_replay_and_handoff_slot_bounds(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_provider_cursor_role_replay_and_handoff_slot_bounds() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_provider_cursor_role_replay_and_handoff_slot_bounds(true)).await;
 }
 
@@ -5824,13 +5812,11 @@ async fn exercise_provider_cursor_role_replay_and_handoff_slot_bounds(pg: bool) 
 
 #[tokio::test]
 async fn sqlite_provider_reconciliation_egress_and_replay_invariants() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_reconciliation_egress_and_replay_invariants(false).await;
 }
 
 #[tokio::test]
 async fn postgres_provider_reconciliation_egress_and_replay_invariants() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_reconciliation_egress_and_replay_invariants(true).await;
 }
 
@@ -6741,13 +6727,11 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_provider_confinement_abilities_and_replay_invariants() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_confinement_abilities_and_replay_invariants(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_provider_confinement_abilities_and_replay_invariants() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_confinement_abilities_and_replay_invariants(true).await;
 }
 
@@ -8531,13 +8515,11 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_provider_egress_visibility_and_replay_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_egress_visibility_and_replay_hardening(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_provider_egress_visibility_and_replay_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_egress_visibility_and_replay_hardening(true).await;
 }
 
@@ -10108,13 +10090,11 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_provider_scope_overflow_and_ability_atomicity_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_scope_overflow_and_ability_atomicity_regressions(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_provider_scope_overflow_and_ability_atomicity_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_provider_scope_overflow_and_ability_atomicity_regressions(true).await;
 }
 
@@ -11069,13 +11049,11 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
 
 #[tokio::test]
 async fn sqlite_mcp_cursor_proposal_ability_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_mcp_cursor_proposal_ability_seams(false).await;
 }
 
 #[tokio::test]
 async fn postgres_mcp_cursor_proposal_ability_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_mcp_cursor_proposal_ability_seams(true).await;
 }
 
@@ -11922,13 +11900,11 @@ where
 
 #[tokio::test]
 async fn sqlite_replay_purge_primary_project_and_explicit_space_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     box_step(|| exercise_replay_purge_primary_project_and_explicit_space_seams(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_replay_purge_primary_project_and_explicit_space_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     box_step(|| exercise_replay_purge_primary_project_and_explicit_space_seams(true)).await;
 }
 
@@ -19354,13 +19330,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_mcp_schema_fence_mute_cas_and_recent_activity_pagination() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_mcp_schema_fence_mute_cas_and_recent_activity_pagination() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(true)).await;
 }
 
@@ -23931,13 +23905,11 @@ async fn check_ability_pagination(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_in_app_provider_live_revalidation_and_error_witness_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_in_app_provider_live_revalidation_and_error_witness_hardening(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_in_app_provider_live_revalidation_and_error_witness_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_in_app_provider_live_revalidation_and_error_witness_hardening(true)).await;
 }
 
@@ -26177,7 +26149,6 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_root_and_nested_witness_and_parity_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_root_and_nested_witness_and_parity_regressions(
         false,
     ))
@@ -26186,7 +26157,6 @@ async fn sqlite_root_and_nested_witness_and_parity_regressions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_root_and_nested_witness_and_parity_regressions() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_root_and_nested_witness_and_parity_regressions(
         true,
     ))

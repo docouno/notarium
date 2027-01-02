@@ -74,7 +74,6 @@ async fn fresh_human(fixture: &RuntimeFixture) -> AccountContext {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_chat_monotonic_taint_and_archived_closing_release() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_chat_monotonic_taint_and_archived_closing_release(
         false,
     ))
@@ -83,7 +82,6 @@ async fn sqlite_chat_monotonic_taint_and_archived_closing_release() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_chat_monotonic_taint_and_archived_closing_release() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_chat_monotonic_taint_and_archived_closing_release(
         true,
     ))
@@ -1262,13 +1260,11 @@ async fn exercise_chat_monotonic_taint_and_archived_closing_release(pg: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_two_phase_space_boundary_reads() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_two_phase_space_boundary_reads(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_two_phase_space_boundary_reads() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_two_phase_space_boundary_reads(true)).await;
 }
 
@@ -1688,13 +1684,11 @@ async fn exercise_two_phase_space_boundary_reads(pg: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_egress_approved_abilities_isolation_and_batch_queries() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_egress_approved_abilities_isolation_and_batch_queries(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_egress_approved_abilities_isolation_and_batch_queries() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_egress_approved_abilities_isolation_and_batch_queries(true)).await;
 }
 
@@ -2426,13 +2420,11 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_abandoned_claim_repeated_recovery() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_abandoned_claim_repeated_recovery(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_abandoned_claim_repeated_recovery() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_abandoned_claim_repeated_recovery(true)).await;
 }
 
@@ -2905,13 +2897,11 @@ async fn exercise_abandoned_claim_repeated_recovery(pg: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_authored_link_single_note_self_claim_and_in_app_error_collapse() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_authored_link_and_in_app_error_collapse(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_authored_link_single_note_self_claim_and_in_app_error_collapse() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_authored_link_and_in_app_error_collapse(true)).await;
 }
 
@@ -8004,13 +7994,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_session_role_catalog_budget() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_session_role_catalog_budget(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_session_role_catalog_budget() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_session_role_catalog_budget(true).await;
 }
 
@@ -9743,7 +9731,6 @@ async fn exercise_ability_egress_step_8(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_egress_overflow_aborts_create_notes_and_chat_turn() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_egress_overflow_aborts_create_notes_and_chat_turn(
         false,
     ))
@@ -9752,7 +9739,6 @@ async fn sqlite_egress_overflow_aborts_create_notes_and_chat_turn() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_egress_overflow_aborts_create_notes_and_chat_turn() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_egress_overflow_aborts_create_notes_and_chat_turn(
         true,
     ))

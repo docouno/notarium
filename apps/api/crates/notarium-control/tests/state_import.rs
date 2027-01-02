@@ -29,8 +29,7 @@ fn restore() -> MaintenanceContext {
 }
 
 async fn state_import(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut f = Fixture::new(pg, "state_import").await;
+    let mut f = Fixture::new_with_kdf(pg, "state_import").await;
     let service = f.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(

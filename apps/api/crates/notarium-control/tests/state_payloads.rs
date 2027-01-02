@@ -25,8 +25,7 @@ fn audit() -> ScheduleRunContext {
 }
 
 async fn payloads(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut f = Fixture::new(pg, "closed_payloads").await;
+    let mut f = Fixture::new_with_kdf(pg, "closed_payloads").await;
     let service = f.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(

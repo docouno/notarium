@@ -31,7 +31,6 @@ async fn nested_project_sessions_pg() {
 }
 
 async fn exercise(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let fixture = RuntimeFixture::open_named(pg, "mcp_nested_sessions").await;
     let ctx = fixture.personal_scope().await;
     let (harness, _, search) =

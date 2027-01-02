@@ -738,7 +738,9 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
                         .count(
                             "SELECT count(*) FROM pg_locks l \
                              JOIN pg_class c ON c.oid = l.relation \
-                             WHERE c.relname = 'agent_schedules' AND NOT l.granted",
+                             WHERE c.relname = 'agent_schedules' \
+                               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                               AND NOT l.granted",
                         )
                         .await;
                     if blocked >= 1 {
@@ -900,13 +902,11 @@ fn scheduler_context() -> MaintenanceContext {
 
 #[tokio::test]
 async fn sqlite_keeper_stops_reading_oversized_abilities() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(oversized_abilities(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_keeper_stops_reading_oversized_abilities() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(oversized_abilities(true)).await;
 }
 
@@ -1065,13 +1065,11 @@ async fn oversized_abilities(postgres: bool) {
 
 #[tokio::test]
 async fn sqlite_keeper_tick_skips_repeated_schedule() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(repeated_schedule(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_keeper_tick_skips_repeated_schedule() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(repeated_schedule(true)).await;
 }
 

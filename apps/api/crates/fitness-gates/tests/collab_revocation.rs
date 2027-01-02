@@ -361,7 +361,7 @@ async fn verify_archive_retry_after_delivered_at(
 }
 
 async fn logout_with_open_collaboration_session(pg: bool) {
-    let fixture = Fixture::new(pg, "collab_revocation").await;
+    let fixture = Fixture::new_with_kdf(pg, "collab_revocation").await;
     let storage = pg.then(StorageTestFixtures::load_required);
     let schema = storage.as_ref().map(StorageTestFixtures::fresh_pg_schema);
     let installation = InstallationId::from_bytes([1; 16]);
@@ -649,7 +649,7 @@ async fn postgres_logout_drains_admitted_session_leases_and_preserves_durable_ed
 
 #[tokio::test]
 async fn sqlite_aborted_logout_after_commit_still_closes_open_collab_session() {
-    let mut fixture = Fixture::new(false, "collab_revocation_aborted_logout").await;
+    let mut fixture = Fixture::new_with_kdf(false, "collab_revocation_aborted_logout").await;
     let installation = InstallationId::from_bytes([2; 16]);
     let config =
         CanonicalConfig::local_default(installation, DataRoot::new(fixture.root.as_ref().unwrap()));
@@ -874,7 +874,7 @@ async fn sqlite_pruned_revocation_event_resumes_pending_archive_and_avoids_doubl
         }
     }
 
-    let mut fixture = Fixture::new(false, "collab_revocation_pruned_archive").await;
+    let mut fixture = Fixture::new_with_kdf(false, "collab_revocation_pruned_archive").await;
     let installation = InstallationId::from_bytes([3; 16]);
     let config =
         CanonicalConfig::local_default(installation, DataRoot::new(fixture.root.as_ref().unwrap()));

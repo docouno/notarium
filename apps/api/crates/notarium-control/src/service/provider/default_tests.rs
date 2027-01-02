@@ -73,7 +73,6 @@ async fn other_resource(
 }
 
 async fn switch_default(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let _network = crate::TEST_RESOURCE_LOCK.lock().await;
     let seen = Arc::new(AtomicUsize::new(0));
     let registered = Arc::new(tokio::sync::Notify::new());
@@ -330,7 +329,6 @@ async fn set_owner_disabled(setup: &Setup, account: &PrincipalId, disabled: bool
 async fn project_activation(pg: bool) {
     use notarium_core::auth::{SpaceKind, SpaceRole};
 
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let _network = crate::TEST_RESOURCE_LOCK.lock().await;
     let seen = Arc::new(AtomicUsize::new(0));
     let registered = Arc::new(tokio::sync::Notify::new());

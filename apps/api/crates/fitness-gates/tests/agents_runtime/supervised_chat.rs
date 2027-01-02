@@ -22,13 +22,11 @@ use super::{
 
 #[tokio::test]
 async fn sqlite_supervised_chat_conflicts_and_revocation() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(supervised_chat_case(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_supervised_chat_conflicts_and_revocation() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(supervised_chat_case(true)).await;
 }
 
@@ -2086,7 +2084,6 @@ async fn stream_snapshots(mut stream: ChatSubscription) -> Vec<StreamSnapshot> {
 async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pending() {
     use notarium_core::error::{CommitEffect, OperationalFailure, RetryAdvice};
 
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let fixture = Box::pin(RuntimeFixture::open_named(
         false,
         "claim_settlement_uncertain",
@@ -2803,7 +2800,6 @@ async fn postgres_supervised_chat_cross_space_egress_and_referenced_notes() {
 }
 
 async fn supervised_chat_cross_space_egress_and_referenced_notes(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let fixture = Box::pin(RuntimeFixture::open_named(pg, "supervised_chat_cross")).await;
     let actor = fixture.human.auth().principal().clone();
     let personal = fixture

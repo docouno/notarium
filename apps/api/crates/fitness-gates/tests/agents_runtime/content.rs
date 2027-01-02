@@ -1002,13 +1002,11 @@ async fn replay_keeps_forward_link_receipt(
 
 #[tokio::test]
 async fn sqlite_session_profile_budget() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_session_profile_budget(false).await;
 }
 
 #[tokio::test]
 async fn postgres_session_profile_budget() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_session_profile_budget(true).await;
 }
 
@@ -1128,13 +1126,11 @@ async fn exercise_session_profile_budget(pg: bool) {
 
 #[tokio::test]
 async fn sqlite_get_note_outline_limit() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_get_note_outline_limit(false).await;
 }
 
 #[tokio::test]
 async fn postgres_get_note_outline_limit() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_get_note_outline_limit(true).await;
 }
 
@@ -1188,13 +1184,11 @@ async fn exercise_get_note_outline_limit(pg: bool) {
 
 #[tokio::test]
 async fn sqlite_session_relative_folder_mutations_target_the_listed_folder() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_session_relative_folder_mutations_target_the_listed_folder(false).await;
 }
 
 #[tokio::test]
 async fn postgres_session_relative_folder_mutations_target_the_listed_folder() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_session_relative_folder_mutations_target_the_listed_folder(true).await;
 }
 

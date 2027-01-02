@@ -89,7 +89,11 @@ impl ProjectorHarness {
         match &config.sql {
             SqlBackendConfig::Postgres { connect, .. } => {
                 let options = notarium_canonical::build_pg_connect_options(connect);
-                let pool = sqlx::PgPool::connect_with(options).await.unwrap();
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .connect_with(options)
+                    .await
+                    .unwrap();
                 let projector = ProjectorRuntime::start_postgres_ephemeral(
                     canonical.clone(),
                     MaintenanceContext {
@@ -179,13 +183,11 @@ impl ProjectorHarness {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_project_scoped_mcp_reads_follow_committed_changes() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_project_scoped_mcp_reads_follow_committed_changes(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_project_scoped_mcp_reads_follow_committed_changes() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_project_scoped_mcp_reads_follow_committed_changes(true).await;
 }
 
@@ -967,87 +969,19 @@ async fn recipient_graph_paths(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_incremental_folder_cover_and_predicates() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_incremental_folder_cover_and_predicates(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_incremental_folder_cover_and_predicates() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_incremental_folder_cover_and_predicates(true).await;
 }
 
 async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     let fixture = RuntimeFixture::open_named(pg, "mcp_incremental_cover").await;
     let space = fixture.personal_scope().await;
-    let root = DataRoot::new(
-        fixture
-            .storage
-            .root
-            .as_ref()
-            .or(fixture.temporary_blob_root.as_ref())
-            .unwrap(),
-    );
-    let mut pg_pool = None;
-    let projector = if pg {
-        let descriptor = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../.artifacts/control-db-fixture/active.json");
-        let desc: Value = serde_json::from_slice(&std::fs::read(descriptor).unwrap()).unwrap();
-        let socket = desc["socket"].as_str().unwrap();
-        let options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
-            .socket(socket)
-            .port(5432)
-            .username("postgres")
-            .database("auth_mcp_incremental_cover");
-        let pool = sqlx::PgPool::connect_with(options).await.unwrap();
-        let proj = ProjectorRuntime::start_postgres_ephemeral(
-            fixture.canonical.clone(),
-            MaintenanceContext {
-                authority: ServiceAuthority::admit(ServicePurpose::Projection),
-                budget: budget(),
-            },
-            pool.clone(),
-            "proj_inc_cover",
-            root.clone(),
-            ProjectionGeneration::new(1).unwrap(),
-            ProjectionConfig::default(),
-        )
-        .await
-        .unwrap();
-        pg_pool = Some(pool);
-        proj
-    } else {
-        ProjectorRuntime::start_sqlite(
-            fixture.canonical.clone(),
-            MaintenanceContext {
-                authority: ServiceAuthority::admit(ServicePurpose::Projection),
-                budget: budget(),
-            },
-            root.clone(),
-            ProjectionGeneration::new(1).unwrap(),
-            ProjectionConfig::default(),
-        )
-        .await
-        .unwrap()
-    };
-    let projection = projector.engine();
-    let search = Arc::new(SearchEngine::start(
-        SearchConfig::new(root, VectorMode::Disabled),
-        SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
-    ));
-    search.start_space(space.scope().clone()).unwrap();
-    assert!(
-        fixture
-            .projections
-            .real
-            .set(DerivedReads {
-                projection_calls: Default::default(),
-                notes: projection.note_reads(),
-                projection: projection.clone(),
-                search: search.clone(),
-            })
-            .is_ok()
-    );
+    let (proj_harness, projection, search) =
+        ProjectorHarness::bind_reads(&fixture, "proj_inc_cover", space.scope()).await;
 
     let home = fixture
         .canonical
@@ -1877,8 +1811,7 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         .unwrap();
     wait_projected(&fixture, &space).await;
 
-    let pause_proj = projector
-        .engine()
+    let pause_proj = projection
         .pause_before_projection_for_test(space.scope(), 1)
         .unwrap();
     let api_snap = fixture
@@ -1939,8 +1872,7 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         lagged_get.egress
     );
     // Directly assert `ViewResult.{source_folder, source_project}` on the paused lagging cut.
-    let direct_lagged_view = projector
-        .engine()
+    let direct_lagged_view = projection
         .query_view(
             space.clone(),
             notarium_core::query::ReadRequest::Open {
@@ -2038,8 +1970,7 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         .await
         .unwrap();
     wait_projected(&fixture, &space).await;
-    let pause_child_proj = projector
-        .engine()
+    let pause_child_proj = projection
         .pause_before_projection_for_test(space.scope(), 1)
         .unwrap();
     let child_snap = fixture
@@ -2104,8 +2035,7 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         },
         causal: CausalBasis::Await(Default::default()),
     };
-    let pinned_lag_err = projector
-        .engine()
+    let pinned_lag_err = projection
         .query_view(pinned_child_space.clone(), view_query())
         .await
         .expect_err("project_root-pinned lagging cut view_page must fail closed instead of leaking parent project_folder_id");
@@ -2115,8 +2045,7 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     );
     drop(pause_child_proj);
     wait_projected(&fixture, &space).await;
-    let caught_up_view = projector
-        .engine()
+    let caught_up_view = projection
         .query_view(pinned_child_space, view_query())
         .await
         .expect("once projection catches up, pinned Keeper must read its own view_page");
@@ -2124,15 +2053,6 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     assert_eq!(caught_up_view.source_project, Some(child_proj_id));
 
     search.shutdown().await;
-    projector.shutdown().await.unwrap();
-    if let Some(pool) = pg_pool {
-        for stmt in [
-            "DROP SCHEMA IF EXISTS \"proj_inc_cover_g1\" CASCADE",
-            "DROP SCHEMA IF EXISTS \"proj_inc_cover_ctrl\" CASCADE",
-        ] {
-            let _ = sqlx::query(stmt).execute(&pool).await;
-        }
-        pool.close().await;
-    }
+    proj_harness.shutdown().await;
     fixture.close().await;
 }

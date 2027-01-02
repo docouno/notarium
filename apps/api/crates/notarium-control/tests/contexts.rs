@@ -195,8 +195,7 @@ async fn collect(
     panic!("continuation made no bounded progress")
 }
 async fn exercise(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(pg, "contexts").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "contexts").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -1453,7 +1452,6 @@ async fn postgres_context_references_and_pagination() {
 }
 
 async fn context_set_visibility_batches(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let fixture = Fixture::new(pg, "context_visibility").await;
     let service = fixture
         .service(AuthenticationMode::TrustedNone {

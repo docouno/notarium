@@ -14,13 +14,11 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn sqlite_confirmed_notes_use_fixed_destinations_and_revisions() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_confirmed_notes_use_fixed_destinations_and_revisions() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(true)).await;
 }
 

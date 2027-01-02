@@ -1,7 +1,6 @@
 use super::*;
 
 async fn admissions(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let _network = crate::TEST_RESOURCE_LOCK.lock().await;
     let requests = Arc::new(AtomicUsize::new(0));
     let seen = requests.clone();

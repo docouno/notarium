@@ -45,8 +45,7 @@ async fn account_context(
 
 #[tokio::test]
 async fn postgres_archive_effect_rechecks_both_sessions_before_notify_arrives() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(true, "archive_revocation").await;
+    let mut fixture = Fixture::new_with_kdf(true, "archive_revocation").await;
     let worker = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = worker
         .bootstrap(
@@ -120,8 +119,7 @@ async fn postgres_archive_effect_rechecks_both_sessions_before_notify_arrives() 
 
 #[tokio::test]
 async fn postgres_archive_registration_reads_committed_under_repeatable_read_default() {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(true, "archive_read_committed").await;
+    let mut fixture = Fixture::new_with_kdf(true, "archive_read_committed").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -205,8 +203,7 @@ async fn postgres_archive_registration_reads_committed_under_repeatable_read_def
 }
 
 async fn verify_archive_lease_caller_cancellation_classification(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(
+    let fixture = Fixture::new_with_kdf(
         pg,
         if pg {
             "archive_caller_cancel_pg"
@@ -299,8 +296,7 @@ async fn postgres_archive_lease_caller_cancellation_is_not_authentication_failed
 }
 
 async fn lifecycle(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(pg, "lifecycle").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "lifecycle").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -760,8 +756,7 @@ async fn postgres_auth_lifecycle_and_recovery() {
 }
 
 async fn rbac(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(pg, "rbac").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "rbac").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -1091,10 +1086,9 @@ async fn postgres_space_rbac_and_lifecycle() {
 }
 
 async fn bounds(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use notarium_control::auth::token::{TokenKind, mint};
-    let mut fixture = Fixture::new(pg, "bounds").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "bounds").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -1355,8 +1349,7 @@ async fn second_account(
 }
 
 async fn committed_recovery(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(pg, "committed_recovery").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "committed_recovery").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -1598,9 +1591,8 @@ async fn postgres_committed_space_recovery() {
 }
 
 async fn bootstrap_revocation(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     for disable_cycle in [false, true] {
-        let mut fixture = Fixture::new(
+        let mut fixture = Fixture::new_with_kdf(
             pg,
             if disable_cycle {
                 "bootstrap_disable"
@@ -1760,8 +1752,7 @@ async fn postgres_bootstrap_concurrent_revocation() {
 }
 
 async fn interactive_management_and_account_guards(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(pg, "auth_management_guards").await;
+    let fixture = Fixture::new_with_kdf(pg, "auth_management_guards").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
         .bootstrap(
@@ -2236,8 +2227,7 @@ async fn postgres_interactive_management_attestation_and_account_guards() {
 }
 
 async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(pg, "replay_membership_no_refence").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "replay_membership_no_refence").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -2495,4 +2485,39 @@ async fn sqlite_replaying_membership_change_receipt_does_not_refence_active_work
 #[tokio::test]
 async fn postgres_replaying_membership_change_receipt_does_not_refence_active_work() {
     replaying_membership_change_receipt_does_not_refence_active_work(true).await;
+}
+
+#[test]
+fn postgres_database_name_is_unique_bounded_and_ascii_safe() {
+    let long_label = "provider_scope_overflow_and_ability_atomicity_extra";
+    assert!(long_label.len() >= 50);
+
+    let formatted = format_postgres_database_name(long_label, u64::MAX, u64::MAX);
+    assert_eq!(formatted.len(), 63);
+    assert_eq!(
+        formatted,
+        format!("auth_{}_{:016x}_{}", &long_label[..20], u64::MAX, u64::MAX)
+    );
+    assert!(
+        formatted
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    );
+
+    assert_eq!(
+        format_postgres_database_name("oauth_v2_1", 0, 0),
+        "auth_oauth_v2_1_0000000000000000_0"
+    );
+
+    let first = next_postgres_database_name(long_label);
+    let second = next_postgres_database_name(long_label);
+    assert_ne!(first, second);
+    assert!(first.len() <= 63 && second.len() <= 63);
+
+    for invalid in ["", "Upper", "has-dash", "../escape", "space name"] {
+        assert!(
+            std::panic::catch_unwind(|| format_postgres_database_name(invalid, 1, 1)).is_err(),
+            "must reject invalid fixture label {invalid:?}"
+        );
+    }
 }

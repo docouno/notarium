@@ -48,7 +48,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 rmp-serde = "1"
 thiserror = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip"] }
@@ -77,9 +77,6 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 age = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
-tonic = { version = "0.14", default-features = false, features = ["transport", "tls-ring", "router", "codegen"] }
-tonic-prost = "0.14"
-prost = "0.14"
 croaring = "=2.9.0"
 memmap2 = "0.9"
 arc-swap = "1"

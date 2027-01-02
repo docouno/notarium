@@ -154,21 +154,25 @@ fn deterministic_episode_id(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_seam_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_seams(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_seam_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise_seams(true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_keeper_single_connection_pool_no_deadlock() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
-    let fixture =
-        RuntimeFixture::open_named_with_pg_pool(true, "keeper_pg_pool_one", Some(1)).await;
+    let fixture = RuntimeFixture::open_named_with(
+        true,
+        "keeper_pg_pool_one",
+        super::RuntimeOptions {
+            pg_pool_size: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
     assert!(matches!(
         fixture.canonical_config.sql,
         SqlBackendConfig::Postgres { pool_size: 1, .. }
@@ -179,7 +183,6 @@ async fn postgres_keeper_single_connection_pool_no_deadlock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_authority_narrowing_chat_and_replay_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let mut fixture =
         box_step(|| RuntimeFixture::open_named(false, "authority_narrowing_seams")).await;
     let personal = fixture.personal_scope().await;
@@ -189,7 +192,6 @@ async fn sqlite_authority_narrowing_chat_and_replay_seams() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_authority_narrowing_chat_and_replay_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let mut fixture =
         box_step(|| RuntimeFixture::open_named(true, "authority_narrowing_seams")).await;
     let personal = fixture.personal_scope().await;
@@ -199,37 +201,31 @@ async fn postgres_authority_narrowing_chat_and_replay_seams() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_centralized_control_and_delta_taint_isolation() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(run_centralized_control_and_delta_taint_isolation(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_centralized_control_and_delta_taint_isolation() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(run_centralized_control_and_delta_taint_isolation(true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_control_replay_and_taint_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     box_step(|| run_control_replay_and_taint_hardening(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_control_replay_and_taint_hardening() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     box_step(|| run_control_replay_and_taint_hardening(true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_mcp_chat_replay_and_isolation_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     box_step(|| run_mcp_chat_replay_and_isolation_seams(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_mcp_chat_replay_and_isolation_seams() {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     box_step(|| run_mcp_chat_replay_and_isolation_seams(true)).await;
 }
 

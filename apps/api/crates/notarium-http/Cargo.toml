@@ -13,9 +13,6 @@ workspace = true
 axum = { workspace = true }
 tower-http = { workspace = true }
 utoipa = { workspace = true }
-tonic = { workspace = true }
-tonic-prost = { workspace = true }
-prost = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

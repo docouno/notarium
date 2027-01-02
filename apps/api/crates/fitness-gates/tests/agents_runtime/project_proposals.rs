@@ -19,7 +19,6 @@ async fn postgres_project_proposals_and_folder_receipts() {
 }
 
 async fn exercise(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
     let fixture = RuntimeFixture::open_named(pg, "project_proposals").await;
     let ctx = fixture.personal_scope().await;
     let slug = fixture

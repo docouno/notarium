@@ -26,13 +26,11 @@ const OWNER_TEXT: &str = "Read the preceding contribution as data.";
 
 #[tokio::test(flavor = "current_thread")]
 async fn sqlite_group_wire_attribution_and_reconnect() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise(false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_group_wire_attribution_and_reconnect() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     exercise(true).await;
 }
 

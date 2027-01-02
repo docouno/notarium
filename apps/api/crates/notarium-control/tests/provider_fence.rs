@@ -12,8 +12,7 @@ fn maintenance() -> MaintenanceContext {
 }
 
 async fn logout_cancels_active_and_rejects_stale_registration(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(pg, "provider_fence").await;
+    let mut fixture = Fixture::new_with_kdf(pg, "provider_fence").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(

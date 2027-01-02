@@ -7,7 +7,6 @@ fn consent() -> ProviderDisclosureConsent {
     })
 }
 async fn shared(pg: bool, wire: ProviderWireKind) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let _network = crate::TEST_RESOURCE_LOCK.lock().await;
     let requests = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
     let seen = requests.clone();

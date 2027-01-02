@@ -1003,12 +1003,10 @@ pub(super) async fn interrupted_handoffs(
 
 #[tokio::test]
 async fn sqlite_fenced_owner_recovers_pending_inputs() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(takeover_case(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_fenced_owner_recovers_pending_inputs() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(takeover_case(true)).await;
 }

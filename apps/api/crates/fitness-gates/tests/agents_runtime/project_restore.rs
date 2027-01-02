@@ -41,8 +41,15 @@ async fn postgres_rebuilds_root_and_nested_projects_after_paired_restore() {
 }
 
 async fn exercise(pg: bool) {
-    let _guard = support::AUTH_TEST_LOCK.lock().await;
-    let fixture = Box::pin(RuntimeFixture::open_named(pg, "project_restore")).await;
+    let fixture = Box::pin(RuntimeFixture::open_named_with(
+        pg,
+        "project_restore",
+        RuntimeOptions {
+            stacks: 2,
+            ..Default::default()
+        },
+    ))
+    .await;
     let personal = fixture.personal_scope().await;
     let shared = shared_history(&fixture).await;
     let ctx = owner(&fixture.control, personal.scope().clone()).await;
@@ -826,6 +833,7 @@ impl Restored {
                 .execute(&mut admin)
                 .await
                 .unwrap();
+            admin.close().await.unwrap();
         }
     }
 }
@@ -900,9 +908,10 @@ async fn restore(fixture: &RuntimeFixture, source: &DataRoot, moved: bool) -> Re
     let mut postgres = None;
     let target = match (&mut config.sql, &mut config.blobs) {
         (SqlBackendConfig::Postgres { connect, .. }, BlobBackendConfig::S3(s3)) => {
-            let mut admin = PgConnection::connect_with(&build_pg_connect_options(connect))
-                .await
-                .unwrap();
+            let mut admin =
+                PgConnection::connect_with(&build_pg_connect_options(connect).database("postgres"))
+                    .await
+                    .unwrap();
             connect.database = codec::new_prefixed_hex_id("project_restore_").unwrap();
             QueryBuilder::<Postgres>::new("CREATE DATABASE ")
                 .push(&connect.database)

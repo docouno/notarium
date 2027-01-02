@@ -115,7 +115,6 @@ fn exact(input: u64, output: u64) -> ProviderUsage {
     }
 }
 async fn accounting(pg: bool) {
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "provider_accounting").await;
     let now = 1_700_000_000_000;
     admit(&fixture.store, 1, 100, now).await.unwrap();
@@ -364,7 +363,6 @@ async fn recovery(pg: bool) {
     };
     use notarium_core::ports::control::ControlPageRequest;
     use std::{path::PathBuf, sync::atomic::Ordering};
-    let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "provider_recovery").await;
     let value: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/keyring/vectors.json")).unwrap();

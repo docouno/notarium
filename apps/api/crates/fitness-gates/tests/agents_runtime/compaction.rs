@@ -16,13 +16,11 @@ use super::{
 
 #[tokio::test]
 async fn sqlite_compaction_preserves_recent_context() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_compaction_preserves_recent_context() {
-    let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(exercise(true)).await;
 }
 
